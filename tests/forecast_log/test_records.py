@@ -34,11 +34,13 @@ from forecasting_tools.helpers.metaculus_client import MetaculusClient
 from forecast_log.records import (
     SCHEMA_VERSION,
     ForecastRecord,
+    LlmCall,
     LogEvent,
     MemberEntry,
     ResearchEntry,
     UnsupportedSchemaError,
     config_hash,
+    degraded_reasons,
     member_value,
     payload_problems,
     prediction_to_payload,
@@ -394,6 +396,84 @@ class TestRecordSerialization(unittest.TestCase):
         del data2["question_id"]
         with self.assertRaises(KeyError):
             ForecastRecord.from_json_dict(data2)
+
+    def test_old_member_format_still_parses_and_llm_calls_round_trip(self) -> None:
+        raw = self._sample_record().to_json_dict()
+        # Simulate pre-upgrade member dict without the 5 new optional fields
+        for key in ("member", "model", "link", "tries", "earlier_errors"):
+            raw["members"][0].pop(key, None)
+        parsed = ForecastRecord.from_json_dict(raw)
+        self.assertIsNone(parsed.members[0].member)
+        self.assertIsNone(parsed.members[0].model)
+        self.assertIsNone(parsed.members[0].link)
+        self.assertIsNone(parsed.members[0].tries)
+        self.assertIsNone(parsed.members[0].earlier_errors)
+        self.assertIsNone(parsed.llm_calls)
+
+        call = LlmCall(
+            role="default",
+            member=0,
+            member_try=1,
+            model="gemini/gemma-4-26b-a4b-it",
+            response_model="gemma-4-26b-a4b-it",
+            provider=None,
+            link=1,
+            attempt=1,
+            started_at="2026-12-22T00:00:01+00:00",
+            seconds=1.5,
+            outcome="ok",
+            finish_reason="stop",
+            http_status=200,
+            prompt_tokens=100,
+            completion_tokens=50,
+            reply_sha256="deadbeef",
+            error=None,
+        )
+        raw_with_calls = dict(raw, llm_calls=[call.to_json_dict()])
+        parsed2 = ForecastRecord.from_json_dict(raw_with_calls)
+        self.assertEqual(parsed2.llm_calls, [call])
+
+    def test_degraded_reasons_ordering(self) -> None:
+        healthy = self._sample_record()
+        self.assertEqual(degraded_reasons(healthy), [])
+
+        degraded = ForecastRecord(
+            **{
+                **healthy.to_json_dict(),
+                "research": [
+                    ResearchEntry(
+                        researcher="r",
+                        status="error",
+                        text_sha256=None,
+                        chars=0,
+                        seconds=1.0,
+                        error="timeout",
+                    )
+                ],
+                "members": [
+                    MemberEntry(
+                        status="ok",
+                        value={"probability_yes": 0.4},
+                        research_sha256=None,
+                        reasoning_sha256="h",
+                        seconds=1.0,
+                        error_stage=None,
+                        error=None,
+                        member=0,
+                        model="gemini/gemma-4-26b-a4b-it",
+                        link=1,
+                        tries=1,
+                        earlier_errors=[],
+                    )
+                ],
+                "members_configured": 5,
+                "members_used": 1,
+            }
+        )
+        self.assertEqual(
+            degraded_reasons(degraded),
+            ["fallback_model", "research_error", "missing_members"],
+        )
 
 
 if __name__ == "__main__":

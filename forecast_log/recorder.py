@@ -13,10 +13,10 @@ import sys
 import time
 import uuid
 from contextvars import ContextVar
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Literal, Sequence, overload
 
 from forecasting_tools.ai_models.general_llm import GeneralLlm
 from forecasting_tools.ai_models.resource_managers.monetary_cost_manager import (
@@ -39,6 +39,7 @@ from forecasting_tools.helpers.metaculus_client import MetaculusClient
 from forecast_log.records import (
     SCHEMA_VERSION,
     ForecastRecord,
+    LlmCall,
     LogEvent,
     MemberEntry,
     ResearchEntry,
@@ -54,17 +55,27 @@ logger = logging.getLogger(__name__)
 
 _SLUG_RE = re.compile(r"[a-z0-9-]+")
 _MAX_ERROR_CHARS = 2000
+_MAX_CALL_ERROR_CHARS = 500
 
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _format_error(exc: BaseException) -> str:
+def _format_error(exc: BaseException, *, max_chars: int = _MAX_ERROR_CHARS) -> str:
     text = redact(f"{type(exc).__name__}: {exc}")
-    if len(text) > _MAX_ERROR_CHARS:
-        return text[: _MAX_ERROR_CHARS - 3] + "..."
+    if len(text) > max_chars:
+        return text[: max_chars - 3] + "..."
     return text
+
+
+def _truncate_redacted(text: str | None, max_chars: int) -> str | None:
+    if text is None:
+        return None
+    cleaned = redact(text)
+    if len(cleaned) > max_chars:
+        return cleaned[: max_chars - 3] + "..."
+    return cleaned
 
 
 def _get_library_version() -> str | None:
@@ -90,7 +101,8 @@ def _run_git(args: list[str], cwd: Path, *, strip: bool = True) -> str | None:
     return completed.stdout.strip() if strip else completed.stdout
 
 
-def _read_already_forecasted(question: MetaculusQuestion) -> bool | None:
+def read_already_forecasted(question: MetaculusQuestion) -> bool | None:
+    """Return True/False when api_json has readable my_forecasts.history, else None with a warning."""
     api_json = question.api_json
     if isinstance(api_json, dict) and api_json:
         q_json = api_json.get("question")
@@ -158,8 +170,11 @@ class _QuestionCapture:
     question: MetaculusQuestion
     emit_event: Callable[[LogEvent], None]
     record_failure: Callable[..., None]
+    save_text_fn: Callable[[str], str | None]
     research: list[ResearchEntry] = field(default_factory=list)
     members: list[MemberEntry] = field(default_factory=list)
+    llm_calls: list[LlmCall] = field(default_factory=list)
+    next_member_index: int = 0
     aggregated_prediction: Any = None
     aggregated_count: int = 0
     predicted_at: str | None = None
@@ -180,6 +195,11 @@ class _MemberCapture:
     default_llm: Any
     save_text_fn: Callable[[str], str | None]
     record_failure: Callable[..., None]
+    member_index: int = 0
+    member_try: int = 1
+    earlier_errors: list[str] = field(default_factory=list)
+    last_ok_default_model: str | None = None
+    last_ok_default_link: int | None = None
     got_llm_reply: bool = False
     last_reply: str | None = None
     last_reply_sha256: str | None = None
@@ -197,6 +217,75 @@ _current_question_capture: ContextVar[_QuestionCapture | None] = ContextVar(
 _current_member_capture: ContextVar[_MemberCapture | None] = ContextVar(
     "_current_member_capture", default=None
 )
+
+
+def current_question() -> MetaculusQuestion | None:
+    """Return the question currently being forecast inside an active capture, or None."""
+    capture = _current_question_capture.get()
+    return capture.question if capture is not None else None
+
+
+def record_llm_call(call: LlmCall, reply_text: str | None = None) -> None:
+    """Append an LlmCall to the active question capture, filling member context and saving reply text."""
+    q_capture = _current_question_capture.get()
+    if q_capture is None:
+        return
+    try:
+        reply_sha = call.reply_sha256
+        if reply_sha is None and reply_text:
+            reply_sha = q_capture.save_text_fn(reply_text)
+
+        m_capture = _current_member_capture.get()
+        member_idx = call.member
+        member_try = call.member_try
+        if m_capture is not None:
+            if member_idx is None:
+                member_idx = m_capture.member_index
+            if member_try is None:
+                member_try = m_capture.member_try
+            if call.role == "default" and call.outcome == "ok":
+                m_capture.last_ok_default_model = call.model
+                m_capture.last_ok_default_link = call.link
+
+        cleaned_error = _truncate_redacted(call.error, _MAX_CALL_ERROR_CHARS)
+        entry = replace(
+            call,
+            member=member_idx,
+            member_try=member_try,
+            reply_sha256=reply_sha,
+            error=cleaned_error,
+        )
+        q_capture.llm_calls.append(entry)
+    except Exception as exc:
+        q_capture.record_failure(
+            run_id=q_capture.run_id,
+            question_id=q_capture.question.id_of_question,
+            submit_status=None,
+            payload=None,
+            error=exc,
+        )
+
+
+def note_member_retry(error: BaseException) -> None:
+    """Record a failed attempt on the active member and advance its try counter."""
+    m_capture = _current_member_capture.get()
+    if m_capture is None:
+        return
+    try:
+        m_capture.earlier_errors.append(_format_error(error))
+        m_capture.member_try += 1
+        m_capture.got_llm_reply = False
+        m_capture.last_reply = None
+        m_capture.last_reply_sha256 = None
+    except Exception as exc:
+        q_capture = _current_question_capture.get()
+        m_capture.record_failure(
+            run_id=q_capture.run_id if q_capture is not None else None,
+            question_id=q_capture.question.id_of_question if q_capture is not None else None,
+            submit_status=None,
+            payload=None,
+            error=exc,
+        )
 
 
 class RecordingMetaculusClient(MetaculusClient):
@@ -352,6 +441,7 @@ class RecordingLlm(GeneralLlm):
 class ForecastLogMixin:
     log_failures: int = 0
     last_run_id: str | None = None
+    deferred_question_ids: Sequence[int] = ()
     _forecast_log_enabled: bool = False
     _forecast_log_store: ForecastLogStore | None = None
     _forecast_log_variant: str | None = None
@@ -575,6 +665,27 @@ class ForecastLogMixin:
             )
             return code_version, code_dirty, None, {}
 
+    @overload
+    async def forecast_on_tournament(
+        self,
+        tournament_id: int | str,
+        return_exceptions: Literal[False] = False,
+    ) -> list[ForecastReport]: ...
+
+    @overload
+    async def forecast_on_tournament(
+        self,
+        tournament_id: int | str,
+        return_exceptions: Literal[True] = True,
+    ) -> list[ForecastReport | BaseException]: ...
+
+    @overload
+    async def forecast_on_tournament(
+        self,
+        tournament_id: int | str,
+        return_exceptions: bool = False,
+    ) -> list[ForecastReport] | list[ForecastReport | BaseException]: ...
+
     async def forecast_on_tournament(
         self,
         tournament_id: int | str,
@@ -613,6 +724,27 @@ class ForecastLogMixin:
         finally:
             _current_tournament.reset(token)
 
+    @overload
+    async def forecast_questions(
+        self,
+        questions: Sequence[MetaculusQuestion],
+        return_exceptions: Literal[False] = False,
+    ) -> list[ForecastReport]: ...
+
+    @overload
+    async def forecast_questions(
+        self,
+        questions: Sequence[MetaculusQuestion],
+        return_exceptions: Literal[True] = True,
+    ) -> list[ForecastReport | BaseException]: ...
+
+    @overload
+    async def forecast_questions(
+        self,
+        questions: Sequence[MetaculusQuestion],
+        return_exceptions: bool = False,
+    ) -> list[ForecastReport] | list[ForecastReport | BaseException]: ...
+
     async def forecast_questions(
         self,
         questions: Sequence[MetaculusQuestion],
@@ -643,6 +775,7 @@ class ForecastLogMixin:
 
         question_ids = [q.id_of_question for q in attempted_questions]
         skipped_question_ids = [q.id_of_question for q in skipped_questions]
+        deferred_ids = list(getattr(self, "deferred_question_ids", ()))
 
         self._safe_append_event(
             LogEvent(
@@ -666,6 +799,7 @@ class ForecastLogMixin:
                     "library_version": lib_version,
                     "question_ids": question_ids,
                     "skipped_question_ids": skipped_question_ids,
+                    "deferred_question_ids": deferred_ids,
                 },
             )
         )
@@ -751,7 +885,7 @@ class ForecastLogMixin:
             )
 
         try:
-            already_forecasted = _read_already_forecasted(question)
+            already_forecasted = read_already_forecasted(question)
         except Exception as exc:
             already_forecasted = None
             self._record_log_failure(
@@ -767,6 +901,7 @@ class ForecastLogMixin:
             question=question,
             emit_event=self._safe_append_event,
             record_failure=self._record_log_failure,
+            save_text_fn=self._safe_save_text,
         )
         token = _current_question_capture.set(q_capture)
         status = "ok"
@@ -900,7 +1035,7 @@ class ForecastLogMixin:
                 submit_error=submit_error,
                 comment_status=comment_status,
                 cost_usd=cost_usd,
-                llm_calls=None,
+                llm_calls=q_capture.llm_calls if q_capture.llm_calls else None,
             )
             self._forecast_log_store.append_forecast(record)
         except Exception as log_exc:
@@ -1054,10 +1189,13 @@ class ForecastLogMixin:
             return await super()._make_prediction(question, research)  # type: ignore[misc]
 
         research_sha = self._safe_save_text(research) if research else None
+        member_idx = q_capture.next_member_index
+        q_capture.next_member_index += 1
         m_capture = _MemberCapture(
             default_llm=self._llms.get("default"),  # type: ignore[attr-defined]
             save_text_fn=self._safe_save_text,
             record_failure=self._record_log_failure,
+            member_index=member_idx,
         )
         token = _current_member_capture.set(m_capture)
         t0 = time.monotonic()
@@ -1081,6 +1219,11 @@ class ForecastLogMixin:
                         seconds=elapsed,
                         error_stage=error_stage,
                         error=_format_error(exc),
+                        member=m_capture.member_index,
+                        model=m_capture.last_ok_default_model,
+                        link=m_capture.last_ok_default_link,
+                        tries=m_capture.member_try,
+                        earlier_errors=list(m_capture.earlier_errors),
                     )
                 )
             except Exception as log_exc:
@@ -1128,6 +1271,11 @@ class ForecastLogMixin:
                         seconds=elapsed,
                         error_stage=None,
                         error=None,
+                        member=m_capture.member_index,
+                        model=m_capture.last_ok_default_model,
+                        link=m_capture.last_ok_default_link,
+                        tries=m_capture.member_try,
+                        earlier_errors=list(m_capture.earlier_errors),
                     )
                 )
             except Exception as log_exc:

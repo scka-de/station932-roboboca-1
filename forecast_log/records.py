@@ -120,6 +120,43 @@ class ResearchEntry:
 
 
 @dataclass(frozen=True)
+class LlmCall:
+    role: str
+    member: int | None
+    member_try: int | None
+    model: str
+    response_model: str | None
+    provider: str | None
+    link: int
+    attempt: int
+    started_at: str
+    seconds: float
+    outcome: str
+    finish_reason: str | None
+    http_status: int | None
+    prompt_tokens: int | None
+    completion_tokens: int | None
+    reply_sha256: str | None
+    error: str | None
+
+    def to_json_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_json_dict(cls, data: Mapping[str, Any]) -> LlmCall:
+        kwargs = _extract_fields(cls, data)
+        if not isinstance(kwargs["role"], str) or not isinstance(kwargs["model"], str):
+            raise ValueError("LlmCall requires string role and model")
+        if not _is_strict_int(kwargs["link"]) or not _is_strict_int(kwargs["attempt"]):
+            raise ValueError("LlmCall.link and attempt must be ints")
+        if not _is_finite_number(kwargs["seconds"]):
+            raise ValueError("LlmCall.seconds must be a finite number")
+        if not isinstance(kwargs["outcome"], str):
+            raise ValueError("LlmCall.outcome must be a string")
+        return cls(**kwargs)
+
+
+@dataclass(frozen=True)
 class MemberEntry:
     status: str
     value: dict[str, Any] | None
@@ -128,6 +165,11 @@ class MemberEntry:
     seconds: float
     error_stage: str | None
     error: str | None
+    member: int | None = None
+    model: str | None = None
+    link: int | None = None
+    tries: int | None = None
+    earlier_errors: list[str] | None = None
 
     def to_json_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -174,7 +216,7 @@ class ForecastRecord:
     submit_error: str | None
     comment_status: str
     cost_usd: float | None
-    llm_calls: list[Any] | None
+    llm_calls: list[LlmCall] | None
 
     def to_json_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -195,10 +237,21 @@ class ForecastRecord:
                 raise ValueError("ForecastRecord.members must be a list")
             return [MemberEntry.from_json_dict(item) for item in items]
 
+        def _parse_llm_calls(items: Any) -> list[LlmCall] | None:
+            if items is None:
+                return None
+            if not isinstance(items, list):
+                raise ValueError("ForecastRecord.llm_calls must be a list or None")
+            return [LlmCall.from_json_dict(item) for item in items]
+
         kwargs = _extract_fields(
             cls,
             data,
-            converters={"research": _parse_research, "members": _parse_members},
+            converters={
+                "research": _parse_research,
+                "members": _parse_members,
+                "llm_calls": _parse_llm_calls,
+            },
         )
         if not _is_strict_int(kwargs["question_id"]):
             raise ValueError("ForecastRecord.question_id must be an int")
@@ -468,3 +521,18 @@ def config_hash(config: dict[str, Any]) -> str:
     """First 12 hex digits of sha256 over canonical sorted JSON."""
     serialized = json.dumps(config, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:12]
+
+
+def degraded_reasons(record: ForecastRecord) -> list[str]:
+    """Return ordered list of degradation flags for a forecast record; empty when healthy."""
+    reasons: list[str] = []
+    if any(
+        m.status == "ok" and m.link is not None and m.link > 0
+        for m in record.members
+    ):
+        reasons.append("fallback_model")
+    if any(r.status == "error" for r in record.research):
+        reasons.append("research_error")
+    if record.members_used < record.members_configured:
+        reasons.append("missing_members")
+    return reasons

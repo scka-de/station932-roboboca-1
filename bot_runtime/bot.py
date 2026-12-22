@@ -1,0 +1,389 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from contextvars import ContextVar
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+from forecasting_tools.data_models.forecast_report import (
+    ForecastReport,
+    ReasonedPrediction,
+)
+from forecasting_tools.data_models.questions import (
+    ConditionalQuestion,
+    MetaculusQuestion,
+)
+
+from bot_runtime.resilient_llm import (
+    ModelPool,
+    ResilientLlm,
+    member_scope,
+    note_member_succeeded,
+    question_scope,
+    terminal_failure,
+    time_left,
+)
+from bot_runtime.settings import (
+    ALLOWED_TOURNAMENT_SLUG,
+    FORECAST_CHAIN,
+    FORECAST_TEMPERATURE,
+    MAX_CALLS_PER_QUESTION,
+    MEMBER_TRIES,
+    MIN_WORKING_TIME_S,
+    PARSER_CHAIN,
+    PARSER_TEMPERATURE,
+    PREDICTIONS_PER_QUESTION,
+    PUBLISH_MARGIN_S,
+    QUESTION_BUDGET_S,
+    REQUIRED_SUCCESSFUL_PREDICTIONS,
+    RESEARCH_BUDGET_S,
+    RESEARCHER,
+    SUMMARIZER_CHAIN,
+    SUMMARIZER_TEMPERATURE,
+)
+from forecast_log import (
+    ForecastLogMixin,
+    ForecastLogStore,
+    RecordingMetaculusClient,
+    current_question,
+    note_member_retry,
+    payload_problems,
+    prediction_to_payload,
+    question_snapshot,
+    read_already_forecasted,
+)
+from main import FallTemplateBot2026
+
+logger = logging.getLogger(__name__)
+
+_MAX_UTC = datetime.max.replace(tzinfo=timezone.utc)
+_in_member_guard: ContextVar[bool] = ContextVar("_in_member_guard", default=False)
+
+
+class QuestionNotAttempted(RuntimeError):
+    """Raised before any model call when a question fails a pre-flight safety check."""
+
+
+class UnknownForecastState(QuestionNotAttempted):
+    """Raised when publishing with skip enabled and my_forecasts could not be read."""
+
+
+class PublishNotAllowed(QuestionNotAttempted):
+    """Raised when publishing is attempted outside the allowed testing tournament."""
+
+
+class ClosesTooSoon(QuestionNotAttempted):
+    """Raised when a question does not leave enough time before close_time."""
+
+
+class InvalidForecast(ValueError):
+    """Raised when a member prediction or outgoing payload fails validation checks."""
+
+
+def _to_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _queue_sort_key(question: MetaculusQuestion) -> tuple[int, datetime, int]:
+    qid = question.id_of_question if question.id_of_question is not None else 2**62
+    if question.close_time is None:
+        return (1, _MAX_UTC, qid)
+    return (0, _to_utc(question.close_time), qid)
+
+
+class GuardedMetaculusClient(RecordingMetaculusClient):
+    """RecordingMetaculusClient that refuses to post any payload failing validation checks."""
+
+    def _post_question_prediction(
+        self, question_id: int, forecast_payload: dict
+    ) -> None:
+        active = current_question()
+        if active is None:
+            raise InvalidForecast(
+                f"Refusing to post for question {question_id}: no active question in context"
+            )
+
+        target: MetaculusQuestion
+        if isinstance(active, ConditionalQuestion):
+            if active.question_yes.id_of_question == question_id:
+                target = active.question_yes
+            elif active.question_no.id_of_question == question_id:
+                target = active.question_no
+            else:
+                raise InvalidForecast(
+                    f"Refusing to post for unknown conditional subquestion {question_id}"
+                )
+        else:
+            if active.id_of_question != question_id:
+                raise InvalidForecast(
+                    f"Refusing to post for question {question_id}: active question is {active.id_of_question}"
+                )
+            target = active
+
+        problems = payload_problems(forecast_payload, question_snapshot(target))
+        if problems:
+            raise InvalidForecast(
+                f"Refusing to post invalid payload for question {question_id}: {'; '.join(problems)}"
+            )
+
+        super()._post_question_prediction(question_id, forecast_payload)
+
+
+class QuestionGuardMixin:
+    """Outer mixin (outside ForecastLogMixin): queueing, one-at-a-time lock, research fallback."""
+
+    max_questions: int | None = None
+    _question_lock: asyncio.Lock | None = None
+    _question_lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def _get_question_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        if self._question_lock is None or self._question_lock_loop is not loop:
+            self._question_lock = asyncio.Lock()
+            self._question_lock_loop = loop
+        return self._question_lock
+
+    async def forecast_questions(
+        self,
+        questions: Sequence[MetaculusQuestion],
+        return_exceptions: bool = False,
+    ) -> list[ForecastReport] | list[ForecastReport | BaseException]:
+        if self.skip_previously_forecasted_questions:  # type: ignore[attr-defined]
+            skipped = [q for q in questions if q.already_forecasted]
+            eligible = [q for q in questions if not q.already_forecasted]
+        else:
+            skipped = []
+            eligible = list(questions)
+
+        ordered = sorted(eligible, key=_queue_sort_key)
+        if self.max_questions is not None:
+            selected = ordered[: self.max_questions]
+            deferred = ordered[self.max_questions :]
+        else:
+            selected = ordered
+            deferred = []
+
+        self.deferred_question_ids = [  # type: ignore[attr-defined]
+            q.id_of_question for q in deferred if q.id_of_question is not None
+        ]
+        return await super().forecast_questions(  # type: ignore[misc]
+            selected + skipped, return_exceptions=return_exceptions
+        )
+
+    async def _run_individual_question(
+        self, question: MetaculusQuestion
+    ) -> ForecastReport:
+        async with self._get_question_lock():
+            return await super()._run_individual_question(question)  # type: ignore[misc]
+
+    async def run_research(self, question: MetaculusQuestion) -> str:
+        try:
+            return await super().run_research(question)  # type: ignore[misc]
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Research failed for question %s; continuing with empty research: %s",
+                question.id_of_question,
+                exc,
+            )
+            return ""
+
+
+class MemberGuardMixin:
+    """Inner mixin (inside ForecastLogMixin): pre-checks, question scope, research budget, member retry."""
+
+    _model_pool: ModelPool | None = None
+    _max_calls_per_question: int = MAX_CALLS_PER_QUESTION
+    _research_budget_s: float = RESEARCH_BUDGET_S
+    _question_budget_s: float = QUESTION_BUDGET_S
+    _clock_fn: Callable[[], float] | None = None
+    _utc_now_fn: Callable[[], datetime] | None = None
+
+    def _get_clock(self) -> Callable[[], float]:
+        if self._clock_fn is not None:
+            return self._clock_fn
+        if self._model_pool is not None:
+            return self._model_pool.clock
+        return time.monotonic
+
+    def _get_utc_now(self) -> datetime:
+        if self._utc_now_fn is not None:
+            return _to_utc(self._utc_now_fn())
+        return datetime.now(timezone.utc)
+
+    async def _run_individual_question(
+        self, question: MetaculusQuestion
+    ) -> ForecastReport:
+        now_utc = self._get_utc_now()
+        if question.close_time is not None:
+            remaining = (_to_utc(question.close_time) - now_utc).total_seconds()
+            min_required = PUBLISH_MARGIN_S + MIN_WORKING_TIME_S
+            if remaining < min_required:
+                raise ClosesTooSoon(
+                    f"Question {question.id_of_question} closes in {remaining:.1f}s "
+                    f"(minimum required is {min_required:.0f}s)"
+                )
+            deadline = min(self._question_budget_s, remaining - PUBLISH_MARGIN_S)
+        else:
+            deadline = self._question_budget_s
+
+        if self.publish_reports_to_metaculus:  # type: ignore[attr-defined]
+            if (
+                self.skip_previously_forecasted_questions  # type: ignore[attr-defined]
+                and read_already_forecasted(question) is None
+            ):
+                raise UnknownForecastState(
+                    f"Cannot determine prior forecast state for question {question.id_of_question}"
+                )
+            slugs = question.tournament_slugs or []
+            if ALLOWED_TOURNAMENT_SLUG not in slugs:
+                raise PublishNotAllowed(
+                    f"Publishing is only allowed in {ALLOWED_TOURNAMENT_SLUG!r}; "
+                    f"question {question.id_of_question} has slugs {slugs!r}"
+                )
+
+        with question_scope(
+            deadline,
+            self._max_calls_per_question,
+            clock=self._get_clock(),
+        ):
+            return await super()._run_individual_question(question)  # type: ignore[misc]
+
+    async def run_research(self, question: MetaculusQuestion) -> str:
+        budget = min(self._research_budget_s, time_left())
+        if budget <= 0.0:
+            raise TimeoutError("Research timeout: question deadline exhausted")
+
+        coro = super().run_research(question)  # type: ignore[misc]
+        try:
+            if self._model_pool is not None:
+                return await self._model_pool.run_with_timeout(budget, coro)
+            async with asyncio.timeout(budget):
+                return await coro
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Research timed out after {budget:.1f}s for question {question.id_of_question}"
+            ) from exc
+
+    async def _make_prediction(
+        self, question: MetaculusQuestion, research: str
+    ) -> ReasonedPrediction[Any]:
+        # Nested sub-forecast inside a conditional question: validate sub-forecast only.
+        if _in_member_guard.get():
+            result = await super()._make_prediction(question, research)  # type: ignore[misc]
+            if not isinstance(question, ConditionalQuestion):
+                self._validate_member_result(result, question)
+            return result
+
+        token = _in_member_guard.set(True)
+        try:
+            with member_scope():
+                for attempt in range(1, MEMBER_TRIES + 1):
+                    try:
+                        result = await super()._make_prediction(question, research)  # type: ignore[misc]
+                        if not isinstance(question, ConditionalQuestion):
+                            self._validate_member_result(result, question)
+                        note_member_succeeded()
+                        return result
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        if attempt >= MEMBER_TRIES or terminal_failure() is not None:
+                            raise
+                        note_member_retry(exc)
+                raise RuntimeError("Unreachable member retry loop exit")
+        finally:
+            _in_member_guard.reset(token)
+
+    @staticmethod
+    def _validate_member_result(
+        result: ReasonedPrediction[Any], question: MetaculusQuestion
+    ) -> None:
+        payload = prediction_to_payload(result.prediction_value, question)
+        if payload is None:
+            raise InvalidForecast("Member prediction produced no payload")
+        problems = payload_problems(payload, question_snapshot(question))
+        if problems:
+            raise InvalidForecast("; ".join(problems))
+
+
+class RoboBot(
+    QuestionGuardMixin, ForecastLogMixin, MemberGuardMixin, FallTemplateBot2026
+):
+    """Forecasting bot with logging, model fallback chains, pacing, and submission guards."""
+
+    def configure_runtime(
+        self,
+        *,
+        pool: ModelPool,
+        max_questions: int | None = None,
+        max_calls_per_question: int = MAX_CALLS_PER_QUESTION,
+        research_budget_s: float = RESEARCH_BUDGET_S,
+        question_budget_s: float = QUESTION_BUDGET_S,
+        utc_now: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._model_pool = pool
+        self._clock_fn = pool.clock
+        self._utc_now_fn = utc_now
+        self.max_questions = max_questions
+        self._max_calls_per_question = max_calls_per_question
+        self._research_budget_s = research_budget_s
+        self._question_budget_s = question_budget_s
+
+
+def _bot_runtime_sources() -> list[Path]:
+    runtime_dir = Path(__file__).resolve().parent
+    return sorted(p for p in runtime_dir.glob("*.py") if p.is_file())
+
+
+def build_bot(
+    *,
+    publish: bool,
+    reforecast: bool,
+    max_questions: int | None,
+    store: ForecastLogStore,
+    variant: str,
+    run_label: str,
+) -> RoboBot:
+    """Construct a fully configured RoboBot with free-model chains, guards, and logging enabled."""
+    pool = ModelPool()
+    client = GuardedMetaculusClient()
+    llms: dict[str, Any] = {
+        "default": ResilientLlm(
+            "default", FORECAST_CHAIN, pool, temperature=FORECAST_TEMPERATURE
+        ),
+        "parser": ResilientLlm(
+            "parser", PARSER_CHAIN, pool, temperature=PARSER_TEMPERATURE
+        ),
+        "summarizer": ResilientLlm(
+            "summarizer", SUMMARIZER_CHAIN, pool, temperature=SUMMARIZER_TEMPERATURE
+        ),
+        "researcher": RESEARCHER,
+    }
+    bot = RoboBot(
+        research_reports_per_question=1,
+        predictions_per_research_report=PREDICTIONS_PER_QUESTION,
+        use_research_summary_to_forecast=False,
+        publish_reports_to_metaculus=publish,
+        folder_to_save_reports_to=None,
+        skip_previously_forecasted_questions=not reforecast,
+        enable_summarize_research=False,
+        extra_metadata_in_explanation=False,
+        required_successful_predictions=REQUIRED_SUCCESSFUL_PREDICTIONS,
+        llms=llms,
+        metaculus_client=client,
+    )
+    bot.configure_runtime(pool=pool, max_questions=max_questions)
+    bot.enable_forecast_log(
+        store,
+        variant=variant,
+        run_label=run_label,
+        extra_sources=_bot_runtime_sources(),
+    )
+    return bot

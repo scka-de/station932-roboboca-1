@@ -27,8 +27,12 @@ from forecasting_tools.helpers.metaculus_client import MetaculusClient
 from forecast_log import (
     ForecastLogMixin,
     ForecastLogStore,
+    LlmCall,
     RecordingLlm,
     RecordingMetaculusClient,
+    current_question,
+    note_member_retry,
+    record_llm_call,
 )
 from main import FallTemplateBot2026
 
@@ -852,7 +856,7 @@ class TestLoggingFaultTolerance(_IsolatedTestCase):
         with (
             patch("requests.post", return_value=_fake_http_response(200, "{}")) as post_mock,
             patch(
-                "forecast_log.recorder._read_already_forecasted",
+                "forecast_log.recorder.read_already_forecasted",
                 side_effect=RuntimeError("af boom"),
             ),
             self.assertLogs("forecast_log.recorder", level=logging.ERROR) as logs,
@@ -1020,6 +1024,112 @@ class TestLoggingFaultTolerance(_IsolatedTestCase):
         self.assertIsNone(started.data["source_hash"])
         self.assertIsNone(started.data["code_version"])
         self.assertIsNone(started.data["code_dirty"])
+
+    def test_record_llm_call_retry_and_text_store_failure_guarded(self) -> None:
+        seen_question_ids: list[int | None] = []
+
+        class CallLoggingBot(LoggedTemplateBot):
+            async def _run_forecast_on_binary(
+                self, question: BinaryQuestion, research: str
+            ) -> ReasonedPrediction[float]:
+                q = current_question()
+                seen_question_ids.append(q.id_of_question if q else None)
+                record_llm_call(
+                    LlmCall(
+                        role="default",
+                        member=None,
+                        member_try=None,
+                        model="gemini/gemma-4-31b-it",
+                        response_model=None,
+                        provider=None,
+                        link=0,
+                        attempt=1,
+                        started_at="2026-12-22T00:00:00+00:00",
+                        seconds=0.5,
+                        outcome="server",
+                        finish_reason=None,
+                        http_status=503,
+                        prompt_tokens=None,
+                        completion_tokens=None,
+                        reply_sha256=None,
+                        error="503",
+                    ),
+                    reply_text=None,
+                )
+                note_member_retry(ValueError("first parse failed"))
+                record_llm_call(
+                    LlmCall(
+                        role="default",
+                        member=None,
+                        member_try=None,
+                        model="gemini/gemma-4-26b-a4b-it",
+                        response_model="gemma-4-26b-a4b-it",
+                        provider=None,
+                        link=1,
+                        attempt=1,
+                        started_at="2026-12-22T00:00:01+00:00",
+                        seconds=0.4,
+                        outcome="ok",
+                        finish_reason="stop",
+                        http_status=200,
+                        prompt_tokens=10,
+                        completion_tokens=5,
+                        reply_sha256=None,
+                        error=None,
+                    ),
+                    reply_text="fallback reply text",
+                )
+                return ReasonedPrediction(prediction_value=0.42, reasoning="fallback reply text")
+
+        bot = CallLoggingBot(
+            research_reports_per_question=1,
+            predictions_per_research_report=1,
+            publish_reports_to_metaculus=False,
+            enable_summarize_research=False,
+            llms=self._make_llms(),
+            metaculus_client=self._make_client(),
+        )
+        bot.deferred_question_ids = [999]
+        bot.enable_forecast_log(self.store, variant="variant-a", run_label="test")
+        reports = asyncio.run(bot.forecast_questions([_make_binary_question(611, 711)]))
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(seen_question_ids, [611])
+
+        started = [e for e in self.store.read_events().records if e.event == "run_started"][0]
+        self.assertEqual(started.data["deferred_question_ids"], [999])
+
+        rec = self.store.read_forecasts().records[0]
+        assert rec.llm_calls is not None
+        self.assertEqual(len(rec.llm_calls), 2)
+        self.assertEqual(rec.llm_calls[0].member, 0)
+        self.assertEqual(rec.llm_calls[0].member_try, 1)
+        self.assertEqual(rec.llm_calls[1].member, 0)
+        self.assertEqual(rec.llm_calls[1].member_try, 2)
+        self.assertIsNotNone(rec.llm_calls[1].reply_sha256)
+        self.assertEqual(rec.members[0].member, 0)
+        self.assertEqual(rec.members[0].model, "gemini/gemma-4-26b-a4b-it")
+        self.assertEqual(rec.members[0].link, 1)
+        self.assertEqual(rec.members[0].tries, 2)
+        self.assertEqual(rec.members[0].earlier_errors, ["ValueError: first parse failed"])
+
+        # Text store raising inside record_llm_call must not fail the forecast
+        store2 = ForecastLogStore(self.tmp_path / "log2")
+        bot2 = CallLoggingBot(
+            research_reports_per_question=1,
+            predictions_per_research_report=1,
+            publish_reports_to_metaculus=False,
+            enable_summarize_research=False,
+            llms=self._make_llms(),
+            metaculus_client=self._make_client(),
+        )
+        bot2.enable_forecast_log(store2, variant="variant-a", run_label="test")
+        with (
+            patch.object(store2, "save_text", side_effect=OSError("texts full")),
+            self.assertLogs("forecast_log.recorder", level=logging.ERROR),
+        ):
+            reports2 = asyncio.run(bot2.forecast_questions([_make_binary_question(612, 712)]))
+        self.assertEqual(len(reports2), 1)
+        self.assertGreaterEqual(bot2.log_failures, 1)
 
 
 if __name__ == "__main__":
