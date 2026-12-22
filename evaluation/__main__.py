@@ -1,3 +1,11 @@
+"""Command-line interface for fetching resolutions and scoring logged forecasts.
+
+Run with `uv run python -m evaluation fetch ...` or
+`uv run python -m evaluation score ...`. Reads logs via `ForecastLogStore`,
+fetches due resolutions from Metaculus, prints score reports, and appends an
+audit line to `looks.jsonl` on each `score` run.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -55,6 +63,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _run_fetch(args: argparse.Namespace) -> int:
+    """Execute the `fetch` subcommand and return an exit code (0 ok, 1 error, 2 bad args)."""
     if args.max_posts < 0:
         print("Error: --max-posts must be >= 0", file=sys.stderr)
         return 2
@@ -104,6 +113,7 @@ def _run_fetch(args: argparse.Namespace) -> int:
 
 
 def _run_score(args: argparse.Namespace) -> int:
+    """Execute the `score` subcommand, record a look entry, and return an exit code."""
     if args.worst < 0:
         print("Error: --worst must be >= 0", file=sys.stderr)
         return 2
@@ -153,6 +163,11 @@ def _run_score(args: argparse.Namespace) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    """Parse CLI arguments (`fetch` or `score`), run the subcommand, and return an exit code.
+
+    Returns 0 on success, 1 on missing token, I/O error, or per-post fetch
+    errors, and 2 on invalid CLI flags or arguments.
+    """
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)

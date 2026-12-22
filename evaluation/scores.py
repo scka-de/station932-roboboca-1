@@ -1,3 +1,10 @@
+"""Pure scoring formulas for binary, multiple-choice, and continuous forecasts.
+
+Called by `evaluation.report` and the test suite. Implements Metaculus
+baseline scores, spot-peer paired differences, Brier score, and decile
+calibration tables without performing any file or network I/O.
+"""
+
 from __future__ import annotations
 
 import math
@@ -21,6 +28,8 @@ class Unscorable(ValueError):
 
 @dataclass(frozen=True)
 class OutcomeProbability:
+    """Forecast probability `p` and reference `baseline_p` assigned to the realized outcome."""
+
     p: float
     baseline_p: float
 
@@ -43,7 +52,13 @@ def resolution_to_bucket(
     n_inbound: int,
     is_date: bool,
 ) -> int:
-    """Map a resolved value to its CDF PMF bucket index: 0 below, 1..n_inbound inside, n_inbound+1 above."""
+    """Map a resolved continuous or date value to its CDF PMF bucket index.
+
+    Returns `0` for below-lower-bound outcomes, `1..n_inbound` for in-range
+    outcomes (supporting optional log scaling via `zero_point`), and
+    `n_inbound + 1` for above-upper-bound outcomes. Raises `ValueError` on
+    invalid bounds, `n_inbound < 1`, or an unparseable resolution string.
+    """
     if n_inbound < 1:
         raise ValueError(f"n_inbound must be >= 1, got {n_inbound}")
     if not (math.isfinite(lower) and math.isfinite(upper) and upper > lower):
@@ -93,7 +108,14 @@ def outcome_probability(
     payload: dict[str, Any] | None,
     resolution: ResolutionRecord,
 ) -> OutcomeProbability:
-    """Compute the probability a forecast payload assigned to the resolved outcome."""
+    """Compute the probability a forecast payload assigned to the resolved outcome.
+
+    Validates the question type, resolution status, and payload structure,
+    then returns an `OutcomeProbability(p, baseline_p)`. Raises `Unscorable`
+    with a categorized `reason` (for example `annulled`, `hidden`,
+    `not_resolved`, `invalid_payload`, or `bad_resolution`) if it cannot be
+    scored.
+    """
     if question_type not in SCORABLE_TYPES:
         raise Unscorable("unsupported_type", f"Question type {question_type!r} is not scorable")
 
@@ -213,7 +235,13 @@ def outcome_probability(
 
 
 def baseline_score(question_type: str, outcome: OutcomeProbability) -> float:
-    """Official Metaculus baseline score for binary, multiple choice, and continuous types."""
+    """Return the official Metaculus baseline score for `outcome`.
+
+    Uses `100 * log(p * K) / log(K)` for binary and multiple-choice questions
+    and `100 * log(p / baseline_p) / 2` for continuous questions. Raises
+    `ValueError` on non-positive/non-finite probabilities, `K < 2`, or an
+    unknown `question_type`.
+    """
     if not _is_finite_positive(outcome.p):
         raise ValueError(f"outcome.p must be finite and > 0, got {outcome.p!r}")
     if not _is_finite_positive(outcome.baseline_p):
@@ -232,7 +260,12 @@ def baseline_score(question_type: str, outcome: OutcomeProbability) -> float:
 
 
 def paired_difference(question_type: str, p_a: float, p_b: float) -> float:
-    """Spot-peer points variant B gains over variant A. Positive means B is better."""
+    """Return spot-peer points variant B (`p_b`) gains over variant A (`p_a`).
+
+    Positive values mean B assigned higher probability to the outcome than A.
+    Raises `ValueError` on non-positive/non-finite probabilities or an unknown
+    `question_type`.
+    """
     if not _is_finite_positive(p_a):
         raise ValueError(f"p_a must be finite and > 0, got {p_a!r}")
     if not _is_finite_positive(p_b):
@@ -246,6 +279,7 @@ def paired_difference(question_type: str, p_a: float, p_b: float) -> float:
 
 
 def brier(p_yes: float, happened: bool) -> float:
+    """Return the binary Brier score `(p_yes - y) ** 2` (0 is perfect, lower is better)."""
     y = 1.0 if happened else 0.0
     return (float(p_yes) - y) ** 2
 
@@ -253,7 +287,11 @@ def brier(p_yes: float, happened: bool) -> float:
 def calibration_table(
     pairs: list[tuple[float, bool]],
 ) -> list[tuple[int, int, float, float]]:
-    """Return (bucket, n, mean_forecast, observed_rate) for non-empty decile buckets."""
+    """Group `(p_yes, happened)` pairs into 10% decile buckets for calibration checks.
+
+    Returns `(bucket, count, mean_forecast, observed_rate)` sorted by bucket
+    index (`0..9`) for every non-empty decile.
+    """
     buckets: dict[int, list[tuple[float, bool]]] = {}
     for p, happened in pairs:
         b = min(max(int(10 * p), 0), 9)

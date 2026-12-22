@@ -1,3 +1,10 @@
+"""Resolution log record dataclass and UTC timestamp parsing helpers.
+
+Imported by `evaluation.resolutions`, `evaluation.scores`,
+`evaluation.report`, and `evaluation.__main__`. Defines the versioned
+`ResolutionRecord` schema stored in `resolutions.jsonl`.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -16,7 +23,11 @@ def _is_strict_int(value: Any) -> bool:
 
 
 def parse_utc_datetime(value: str | datetime | None) -> datetime | None:
-    """Parse an ISO-8601 string (or datetime) into a UTC-aware datetime."""
+    """Parse an ISO-8601 string or `datetime` into a UTC-aware `datetime`, or None.
+
+    Accepts trailing `"Z"` and treats naive datetimes as UTC. Returns None for
+    None or blank strings. Raises `ValueError` on invalid strings or other types.
+    """
     if value is None:
         return None
     if isinstance(value, datetime):
@@ -36,12 +47,22 @@ def parse_utc_datetime(value: str | datetime | None) -> datetime | None:
 
 
 def format_utc_iso(value: str | datetime | None) -> str | None:
+    """Normalize a timestamp string or `datetime` into a UTC ISO-8601 string, or None.
+
+    Raises `ValueError` if `value` cannot be parsed by `parse_utc_datetime`.
+    """
     dt = parse_utc_datetime(value)
     return dt.isoformat() if dt is not None else None
 
 
 @dataclass(frozen=True)
 class ResolutionRecord:
+    """Snapshot of one Metaculus question's resolution and official score data.
+
+    Appended to `resolutions.jsonl` per `(question_id, account)` each time
+    `fetch_resolutions` checks a post; later entries supersede earlier ones.
+    """
+
     schema_version: int
     question_id: int
     post_id: int
@@ -62,6 +83,12 @@ class ResolutionRecord:
 
     @classmethod
     def from_json_dict(cls, data: Mapping[str, Any]) -> ResolutionRecord:
+        """Parse and validate a `ResolutionRecord` from a JSON dict.
+
+        Ignores unknown future keys on supported schema versions. Raises
+        `UnsupportedSchemaError` for newer versions, `KeyError` for missing
+        required fields, or `ValueError` for invalid types.
+        """
         if not isinstance(data, Mapping):
             raise ValueError(f"Expected mapping for ResolutionRecord, got {type(data).__name__}")
         if "schema_version" not in data:

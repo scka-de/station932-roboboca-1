@@ -1,3 +1,25 @@
+"""Bot, Metaculus client, and LLM hooks that record forecasts without breaking runs.
+
+Used by `bot_runtime.bot` (via `ForecastLogMixin`, `RecordingMetaculusClient`,
+and `RecordingLlm`). Any error inside logging is caught, counted in
+`log_failures`, and written to `logger.error` so logging never aborts a
+forecast.
+
+Async context and scopes:
+    Ensemble members (and potentially multiple questions) run concurrently as
+    `async` coroutines on one event loop. Instead of passing a logger through
+    third-party framework methods, this module keeps four `ContextVar` scopes
+    that travel automatically with each `asyncio` task:
+    - `_current_tournament`: links `forecast_on_tournament` and `forecast_questions`.
+    - `_current_run`: counts ok, failed, and cancelled records for one run.
+    - `_current_question_capture`: collects research, members, LLM calls, and
+      submissions for the active question.
+    - `_current_member_capture`: isolates raw replies and retry state for one
+      ensemble member so concurrent sibling members never collide.
+
+    Every scope is set on entry and restored with `.reset(token)` in `finally`.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -103,7 +125,12 @@ def _run_git(args: list[str], cwd: Path, *, strip: bool = True) -> str | None:
 
 
 def read_already_forecasted(question: MetaculusQuestion) -> bool | None:
-    """Return True/False when api_json has readable my_forecasts.history, else None with a warning."""
+    """Return whether the account already forecasted `question`, or None if unreadable.
+
+    Checks `api_json["question"]["my_forecasts"]["history"]` first (the raw API
+    source of truth) and logs a warning before returning None if that structure
+    is missing or malformed. Called by `ForecastLogMixin` and `MemberGuardMixin`.
+    """
     api_json = question.api_json
     if isinstance(api_json, dict) and api_json:
         q_json = api_json.get("question")
@@ -219,13 +246,19 @@ _current_member_capture: ContextVar[_MemberCapture | None] = ContextVar(
 
 
 def current_question() -> MetaculusQuestion | None:
-    """Return the question currently being forecast inside an active capture, or None."""
+    """Return the `MetaculusQuestion` in the active `_current_question_capture` ContextVar, or None."""
     capture = _current_question_capture.get()
     return capture.question if capture is not None else None
 
 
 def record_llm_call(call: LlmCall, reply_text: str | None = None) -> None:
-    """Append an LlmCall to the active question capture, filling member context and saving reply text."""
+    """Append an `LlmCall` to the active question capture, filling member context from ContextVars.
+
+    Called by `bot_runtime.resilient_llm` after every model attempt or skip.
+    Archives `reply_text` by SHA-256 when provided and records the last
+    successful `default` model/link on the active member capture. Swallows and
+    logs any internal logging error so forecasting is never interrupted.
+    """
     q_capture = _current_question_capture.get()
     if q_capture is None:
         return
@@ -266,7 +299,12 @@ def record_llm_call(call: LlmCall, reply_text: str | None = None) -> None:
 
 
 def note_member_retry(error: BaseException) -> None:
-    """Record a failed attempt on the active member and advance its try counter."""
+    """Record a failed try on the active member capture and prepare for the next retry.
+
+    Called by `MemberGuardMixin._make_prediction` before retrying an ensemble
+    member. Reads `_current_member_capture` (`ContextVar`), saves the redacted
+    error, increments `member_try`, and resets per-try reply flags.
+    """
     m_capture = _current_member_capture.get()
     if m_capture is None:
         return
@@ -288,9 +326,19 @@ def note_member_retry(error: BaseException) -> None:
 
 
 class RecordingMetaculusClient(MetaculusClient):
-    """MetaculusClient subclass that records forecast and comment posts in the active capture."""
+    """`MetaculusClient` subclass that records forecast and comment posts in the active capture.
+
+    Reads `_current_question_capture` (`ContextVar`) so submission payloads,
+    timestamps, and `submit_started`/`submit_succeeded` events are attached to
+    the exact question being forecast without altering client signatures.
+    """
 
     def _post_question_prediction(self, question_id: int, forecast_payload: dict) -> None:
+        """Record the outgoing payload and submit events around Metaculus submission.
+
+        Logs `submit_started` before calling `super()`, logs `submit_succeeded`
+        on success, or records `submit_error` and re-raises on any failure.
+        """
         capture = _current_question_capture.get()
         if capture is None:
             super()._post_question_prediction(question_id, forecast_payload)
@@ -373,6 +421,7 @@ class RecordingMetaculusClient(MetaculusClient):
         is_private: bool = True,
         included_forecast: bool = True,
     ) -> None:
+        """Record whether posting the rationale comment succeeded or failed, then re-raise errors."""
         capture = _current_question_capture.get()
         if capture is None:
             super().post_question_comment(
@@ -409,9 +458,15 @@ class RecordingMetaculusClient(MetaculusClient):
 
 
 class RecordingLlm(GeneralLlm):
-    """GeneralLlm subclass that saves raw replies into the active member capture."""
+    """`GeneralLlm` subclass that archives raw replies into the active member capture.
+
+    Exists so that if downstream JSON/number parsing fails after the model has
+    already answered, the forecast log still preserves the raw reply text and
+    knows the failure happened in the `after_llm` stage.
+    """
 
     async def invoke(self, prompt: Any, system_prompt: str | None = None) -> str:
+        """Call the underlying LLM asynchronously and save the reply into `_current_member_capture`."""
         reply = await super().invoke(prompt, system_prompt=system_prompt)
         capture = _current_member_capture.get()
         if capture is not None and (capture.default_llm is None or self is capture.default_llm):
@@ -432,6 +487,13 @@ class RecordingLlm(GeneralLlm):
 
 
 class ForecastLogMixin:
+    """Mixin for `ForecastBot` subclasses that records runs, questions, and members to a store.
+
+    Must be enabled via `enable_forecast_log()` before forecasting. Logging
+    errors are isolated and counted in `log_failures` so a broken log never
+    stops a forecast from running or submitting.
+    """
+
     log_failures: int = 0
     last_run_id: str | None = None
     deferred_question_ids: Sequence[int] = ()
@@ -451,6 +513,13 @@ class ForecastLogMixin:
         account: str = "main",
         extra_sources: Sequence[Path] = (),
     ) -> None:
+        """Attach `store` and validate slugs and recording hooks before a run.
+
+        Raises `ValueError` if `variant` or `account` is not a lowercase slug
+        (`[a-z0-9-]+`), or `TypeError` if the `default` LLM is not a
+        `RecordingLlm` or publishing is enabled without a
+        `RecordingMetaculusClient`.
+        """
         if not isinstance(variant, str) or not _SLUG_RE.fullmatch(variant):
             raise ValueError(f"Invalid variant slug {variant!r}: must match [a-z0-9-]+")
         if not isinstance(account, str) or not _SLUG_RE.fullmatch(account):
@@ -493,6 +562,7 @@ class ForecastLogMixin:
         payload: Any,
         error: BaseException | str,
     ) -> None:
+        """Increment `log_failures` and log a redacted fallback line to `logger.error`."""
         self.log_failures += 1
         try:
             payload_str = json.dumps(redact_json(payload), ensure_ascii=False, allow_nan=False)
@@ -576,6 +646,13 @@ class ForecastLogMixin:
     def _compute_code_identity(
         self, run_id: str | None = None
     ) -> tuple[str | None, bool | None, str | None, dict[str, str]]:
+        """Capture git revision and hash/archive bot source files for run reproducibility.
+
+        Collects source files from the bot's MRO, `integrations/`, and
+        `extra_sources` (excluding `.venv`, `forecast_log/`, and `__main__`),
+        archives each file into `store`, and returns `(code_version,
+        code_dirty, source_hash, sources_by_rel_path)`.
+        """
         pkg_dir = Path(__file__).resolve().parent
         toplevel = _run_git(["rev-parse", "--show-toplevel"], pkg_dir)
         if not toplevel:
@@ -673,6 +750,13 @@ class ForecastLogMixin:
         tournament_id: int | str,
         return_exceptions: bool = False,
     ) -> list[ForecastReport] | list[ForecastReport | BaseException]:
+        """Fetch open tournament questions, bind `_current_tournament`, and forecast them.
+
+        Emits a `fetch_failed` event and re-raises if fetching questions fails.
+        Stores `run_id` and `tournament_id` in the `_current_tournament`
+        `ContextVar` so `forecast_questions` reuses the same `run_id`. Raises
+        `RuntimeError` if `enable_forecast_log()` was not called first.
+        """
         self._require_log_enabled()
         run_id = uuid.uuid4().hex
         self.last_run_id = run_id
@@ -730,6 +814,14 @@ class ForecastLogMixin:
         questions: Sequence[MetaculusQuestion],
         return_exceptions: bool = False,
     ) -> list[ForecastReport] | list[ForecastReport | BaseException]:
+        """Log `run_started`/`run_finished` around forecasting a batch of questions.
+
+        Sets `_current_run` (`ContextVar`) and calls `super()` with
+        `return_exceptions=True` so slow sibling questions finish writing their
+        records even if one question fails; resets the `ContextVar` and writes
+        `run_finished` in `finally`, then re-raises the first error when
+        `return_exceptions=False`. Raises `RuntimeError` if logging is disabled.
+        """
         self._require_log_enabled()
         tournament_ctx = _current_tournament.get()
         if tournament_ctx is not None:
@@ -823,6 +915,14 @@ class ForecastLogMixin:
         return results
 
     async def _run_individual_question(self, question: MetaculusQuestion) -> ForecastReport:
+        """Capture research, members, LLM calls, cost, and submission for one question.
+
+        Binds a fresh `_QuestionCapture` to `_current_question_capture`
+        (`ContextVar`) so nested `async` tasks (research, ensemble members,
+        client posts) attach their telemetry to this question. Always writes a
+        `ForecastRecord` (even on failure or `asyncio.CancelledError`), then
+        re-raises any error from `super()`.
+        """
         if not self._forecast_log_enabled or self._forecast_log_store is None:
             return await super()._run_individual_question(question)  # type: ignore[misc]
 
@@ -1039,6 +1139,7 @@ class ForecastLogMixin:
         publish: bool,
         attempt_error: str | None,
     ) -> tuple[str, str | None, str | None]:
+        """Derive `(submit_status, submitted_at, submit_error)` for standard or conditional posts."""
         if isinstance(question, ConditionalQuestion):
             expected_ids = {
                 question.question_yes.id_of_question,
@@ -1071,6 +1172,11 @@ class ForecastLogMixin:
         return "not_attempted", None, None
 
     async def run_research(self, question: MetaculusQuestion) -> str:
+        """Time `super().run_research`, archive non-empty output, and append a `ResearchEntry`.
+
+        Records status as `ok`, `empty`, or `error` on the active question
+        capture and re-raises any research exception unchanged.
+        """
         q_capture = _current_question_capture.get()
         if q_capture is None:
             return await super().run_research(question)  # type: ignore[misc]
@@ -1154,6 +1260,14 @@ class ForecastLogMixin:
     async def _make_prediction(
         self, question: MetaculusQuestion, research: str
     ) -> ReasonedPrediction[Any]:
+        """Capture timing, reply text, retries, and outcome for one ensemble member.
+
+        Sets a per-task `_current_member_capture` `ContextVar` so concurrent
+        ensemble members stay isolated (and passes nested conditional
+        sub-questions through without creating a duplicate member entry).
+        Records `error_stage` as `"llm"` or `"after_llm"` on failure, resets
+        the `ContextVar` in `finally`, and re-raises any error from `super()`.
+        """
         q_capture = _current_question_capture.get()
         if q_capture is None or _current_member_capture.get() is not None:
             return await super()._make_prediction(question, research)  # type: ignore[misc]
@@ -1263,6 +1377,7 @@ class ForecastLogMixin:
         predictions: list[Any],
         question: MetaculusQuestion,
     ) -> Any:
+        """Await `super()._aggregate_predictions` and record the final aggregate and timestamp."""
         aggregate = await super()._aggregate_predictions(predictions, question)  # type: ignore[misc]
         q_capture = _current_question_capture.get()
         if q_capture is not None:

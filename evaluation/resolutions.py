@@ -1,3 +1,11 @@
+"""Fetch due question resolutions from Metaculus and resolve latest records.
+
+Called by `evaluation.__main__` (`fetch` and `score`) and `evaluation.report`.
+Selects closed logged posts that are due for a check or recheck, queries
+Metaculus up to `max_posts`, appends `ResolutionRecord` rows, and picks the
+best available resolution for scoring.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -27,6 +35,8 @@ _SETTLED_WINDOW = timedelta(days=30)
 
 @dataclass(frozen=True)
 class FetchSummary:
+    """Counts and per-post error messages returned by `fetch_resolutions`."""
+
     checked: int
     resolved: int
     hidden: int
@@ -39,7 +49,7 @@ class FetchSummary:
 def load_latest(
     rows: list[ResolutionRecord],
 ) -> dict[tuple[int, str], ResolutionRecord]:
-    """Return the last ResolutionRecord per (question_id, account)."""
+    """Collapse an append-only list of resolution rows to the last row per `(question_id, account)`."""
     latest: dict[tuple[int, str], ResolutionRecord] = {}
     for row in rows:
         latest[(row.question_id, row.account)] = row
@@ -50,7 +60,11 @@ def resolution_for(
     latest: dict[tuple[int, str], ResolutionRecord],
     question_id: int,
 ) -> ResolutionRecord | None:
-    """Return a ResolutionRecord for question_id, preferring an account with a visible resolution."""
+    """Pick the best `ResolutionRecord` for `question_id` across accounts, or None.
+
+    Prefers an account with a visible resolution value, then terminal statuses
+    (`annulled` or `hidden`), then the most recently pulled record.
+    """
     matches = [row for (qid, _), row in latest.items() if qid == question_id]
     if not matches:
         return None
@@ -84,6 +98,12 @@ def _is_due(
     has_submitted: bool,
     now: datetime,
 ) -> bool:
+    """Return True when a closed question should be fetched or rechecked at `now`.
+
+    Unsettled questions are rechecked every 20 hours; settled questions are
+    rechecked weekly for 30 days after resolution (to catch late score updates
+    or resolution edits) and then stop.
+    """
     if prev is None:
         return True
     pulled_dt = parse_utc_datetime(prev.pulled_at)
@@ -99,6 +119,10 @@ def _is_due(
 
 
 def _optional_range_bound(value: Any) -> float | None:
+    """Parse an optional numeric or date resolution range bound to a float, or None.
+
+    Raises `ValueError` on unparseable strings or unsupported types.
+    """
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
@@ -128,6 +152,7 @@ def _question_to_resolution_record(
     account: str,
     pulled_at: str,
 ) -> ResolutionRecord:
+    """Extract resolution status, timestamps, range bounds, and `score_data` from a fetched question."""
     api_json = question.api_json if isinstance(question.api_json, dict) else {}
     q_json = api_json.get("question")
     if not isinstance(q_json, dict):
@@ -188,7 +213,13 @@ def fetch_resolutions(
     now: datetime,
     max_posts: int = 50,
 ) -> FetchSummary:
-    """Fetch due posts for logged questions of `account` and append ResolutionRecord rows."""
+    """Fetch due posts for closed logged questions of `account` and append rows to `path`.
+
+    Prioritizes never-checked posts first and then oldest-pulled posts, up to
+    `max_posts`. Isolates per-post fetch or parse errors into
+    `FetchSummary.errors` so one failing post does not abort the batch. Raises
+    `ValueError` if `max_posts < 0` or `OSError` on disk I/O errors.
+    """
     if max_posts < 0:
         raise ValueError(f"max_posts must be >= 0, got {max_posts}")
     now_utc = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)

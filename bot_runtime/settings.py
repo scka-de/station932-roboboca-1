@@ -1,3 +1,9 @@
+"""Static settings, free-model chains, and configuration checks for the bot.
+
+Imported by `bot_runtime.resilient_llm`, `bot_runtime.bot`, and `run_bot.py`
+so all limits, timeouts, and allowed models live in one place.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -6,6 +12,12 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class ModelLink:
+    """Configuration for one model slot in a fallback chain.
+
+    Groups a model identifier with its timeout, retry count, and rate-limit
+    settings so `ModelPool` can pace calls without hard-coding provider rules.
+    """
+
     model: str
     limit_group: str
     timeout_s: float
@@ -102,13 +114,22 @@ REQUIRED_ROLES: tuple[str, ...] = ("default", "parser", "summarizer", "researche
 
 
 def is_free_model(model: str) -> bool:
-    """Only Google AI Studio Gemma models and OpenRouter ':free' models are permitted."""
+    """Return True if `model` is on the allowed zero-cost allowlist.
+
+    Prevents accidentally calling paid models. Permits Google AI Studio Gemma
+    models (`gemini/gemma-*`) and OpenRouter `:free` models.
+    """
     return model.startswith("gemini/gemma-") or (
         model.startswith("openrouter/") and model.endswith(":free")
     )
 
 
 def default_model_map() -> dict[str, tuple[str, ...]]:
+    """Return the default role-to-models mapping for startup validation.
+
+    Called by `run_bot.py` before starting a run so `check_models` can verify
+    the configured chains and required API keys up front.
+    """
     return {
         "default": tuple(link.model for link in FORECAST_CHAIN),
         "parser": tuple(link.model for link in PARSER_CHAIN),
@@ -121,7 +142,12 @@ def check_models(
     llms: Mapping[str, Sequence[str]],
     environ: Mapping[str, str],
 ) -> list[str]:
-    """Validate configured roles, free-model policy, and required provider keys without exposing values."""
+    """Validate configured roles, allowed free models, and required API keys.
+
+    Called by `run_bot.py` before taking locks or making network calls so
+    misconfigurations fail fast without printing secret values. Returns a list
+    of human-readable problem strings (empty when everything is valid).
+    """
     problems: list[str] = []
     missing_keys_reported: set[str] = set()
 

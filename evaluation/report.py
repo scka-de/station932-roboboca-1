@@ -1,3 +1,11 @@
+"""Join forecast logs with resolutions and render plain-text evaluation reports.
+
+Called by `evaluation.__main__` (`score`) and the test suite. Groups forecasts
+by `(variant, config_hash, source_hash)`, selects each question's latest valid
+in-time forecast, computes baseline/Brier/calibration diagnostics, cross-checks
+against Metaculus's official scores, and lists the worst questions.
+"""
+
 from __future__ import annotations
 
 import math
@@ -37,14 +45,20 @@ def _is_finite_number(value: Any) -> bool:
 
 
 def forecast_time(record: ForecastRecord) -> datetime | None:
-    """Effective time of a forecast: submitted_at if submitted, else predicted_at."""
+    """Return the effective UTC timestamp of `record` (`submitted_at` if submitted, else `predicted_at`)."""
     if record.submit_status == "submitted" and record.submitted_at:
         return parse_utc_datetime(record.submitted_at)
     return parse_utc_datetime(record.predicted_at)
 
 
 def question_cutoff(record: ForecastRecord, resolution: ResolutionRecord | None) -> datetime | None:
-    """Spot-scoring cutoff for a question: earlier of spot time and actual_close_time."""
+    """Return the UTC spot-scoring cutoff for a question, or None if unknown.
+
+    Forecasts made at or after this time are excluded as `late`. Uses the first
+    one available: spot scoring time, reveal time (from the resolution or the log,
+    ignored if not after the open time), actual close time, scheduled close time.
+    The result is never later than `actual_close_time`, when that is known.
+    """
     open_dt = parse_utc_datetime(record.question.get("open_time"))
     actual_close = (
         parse_utc_datetime(resolution.actual_close_time) if resolution is not None else None
@@ -114,7 +128,13 @@ def score_report(
     variant: str | None,
     worst: int = 10,
 ) -> str:
-    """Join forecast log records with resolutions and format a plain-text score report."""
+    """Join forecast log records with resolutions and return a plain-text score report.
+
+    Warns if any `(question_id, account)` has multiple submitted records across
+    all logs, optionally filters to `variant`, groups records by
+    `(variant, config_hash, source_hash)`, and renders each group. Returns
+    `"no data"` (after any warnings) when no forecasts match.
+    """
     # Count submitted records per (question_id, account) over ALL forecasts before filtering/grouping
     submitted_by_qa: dict[tuple[int, str], int] = {}
     for rec in forecasts:
@@ -171,6 +191,13 @@ def _render_group(
     latest: dict[tuple[int, str], ResolutionRecord],
     worst: int,
 ) -> str:
+    """Render one `(variant, config_hash, source_hash)` section of the score report.
+
+    Picks the latest valid in-time forecast per question (preferring submitted
+    over dry-run), tallies failed and unscorable counts, computes per-type
+    baseline means, official weighted spot-peer sum, self-check against
+    Metaculus's `spot_baseline_score`, binary Brier/calibration, and worst rows.
+    """
     lines: list[str] = [
         f"=== variant={var_name} config_hash={cfg_hash} source_hash={src_hash or 'null'} ==="
     ]

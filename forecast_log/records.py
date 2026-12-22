@@ -1,3 +1,11 @@
+"""Log record dataclasses, JSON serialization, and Metaculus payload checks.
+
+Imported by `forecast_log.store`, `forecast_log.recorder`, `bot_runtime`,
+`run_bot.py`, and `evaluation`. Defines the versioned schema written to
+`forecasts.jsonl` and `events.jsonl` plus pure helpers that snapshot questions
+and validate outgoing payloads against Metaculus rules.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -32,7 +40,7 @@ _MC_SUM_TOL = 1e-6
 
 
 class UnsupportedSchemaError(ValueError):
-    """Raised when a record declares a schema_version newer than SCHEMA_VERSION."""
+    """Raised when reading a record whose `schema_version` is newer than `SCHEMA_VERSION`."""
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -91,6 +99,8 @@ def _check_schema_version(data: Mapping[str, Any]) -> None:
 
 @dataclass(frozen=True)
 class ResearchEntry:
+    """Outcome of one research call for a question (status, timing, and text hash)."""
+
     researcher: str
     status: str
     text_sha256: str | None
@@ -103,6 +113,7 @@ class ResearchEntry:
 
     @classmethod
     def from_json_dict(cls, data: Mapping[str, Any]) -> ResearchEntry:
+        """Build a `ResearchEntry` from a JSON dict; raises `KeyError` or `ValueError`."""
         kwargs = _extract_fields(cls, data)
         if not isinstance(kwargs["researcher"], str) or not isinstance(kwargs["status"], str):
             raise ValueError("ResearchEntry requires string researcher and status")
@@ -115,6 +126,8 @@ class ResearchEntry:
 
 @dataclass(frozen=True)
 class LlmCall:
+    """Telemetry for one LLM attempt or breaker/prompt-size skip inside a forecast."""
+
     role: str
     member: int | None
     member_try: int | None
@@ -138,6 +151,7 @@ class LlmCall:
 
     @classmethod
     def from_json_dict(cls, data: Mapping[str, Any]) -> LlmCall:
+        """Build an `LlmCall` from a JSON dict; raises `KeyError` or `ValueError`."""
         kwargs = _extract_fields(cls, data)
         if not isinstance(kwargs["role"], str) or not isinstance(kwargs["model"], str):
             raise ValueError("LlmCall requires string role and model")
@@ -152,6 +166,8 @@ class LlmCall:
 
 @dataclass(frozen=True)
 class MemberEntry:
+    """Outcome of one ensemble member's forecast (value, model, retries, and errors)."""
+
     status: str
     value: dict[str, Any] | None
     research_sha256: str | None
@@ -170,6 +186,7 @@ class MemberEntry:
 
     @classmethod
     def from_json_dict(cls, data: Mapping[str, Any]) -> MemberEntry:
+        """Build a `MemberEntry` from a JSON dict; raises `KeyError` or `ValueError`."""
         kwargs = _extract_fields(cls, data)
         if not isinstance(kwargs["status"], str):
             raise ValueError("MemberEntry.status must be a string")
@@ -180,6 +197,13 @@ class MemberEntry:
 
 @dataclass(frozen=True)
 class ForecastRecord:
+    """Complete append-only log record for one attempted question forecast.
+
+    Written as one JSON line in `forecasts.jsonl` whether the forecast
+    succeeded, failed, or ran in dry-run mode. Holds the question snapshot,
+    research/member/LLM traces, outgoing payload, and submission status.
+    """
+
     schema_version: int
     record_id: str
     run_id: str
@@ -217,6 +241,12 @@ class ForecastRecord:
 
     @classmethod
     def from_json_dict(cls, data: Mapping[str, Any]) -> ForecastRecord:
+        """Parse and validate a `ForecastRecord` from a JSON dict.
+
+        Ignores unknown future keys on supported schema versions. Raises
+        `UnsupportedSchemaError` for newer versions, `KeyError` for missing
+        required fields, or `ValueError` for invalid types.
+        """
         if not isinstance(data, Mapping):
             raise ValueError(f"Expected mapping for ForecastRecord, got {type(data).__name__}")
         _check_schema_version(data)
@@ -258,6 +288,8 @@ class ForecastRecord:
 
 @dataclass(frozen=True)
 class LogEvent:
+    """Lifecycle event written to `events.jsonl` (run start/finish, fetch, or submit)."""
+
     schema_version: int
     event: str
     run_id: str
@@ -270,6 +302,7 @@ class LogEvent:
 
     @classmethod
     def from_json_dict(cls, data: Mapping[str, Any]) -> LogEvent:
+        """Parse a `LogEvent` from a JSON dict; raises `UnsupportedSchemaError`, `KeyError`, or `ValueError`."""
         if not isinstance(data, Mapping):
             raise ValueError(f"Expected mapping for LogEvent, got {type(data).__name__}")
         _check_schema_version(data)
@@ -282,7 +315,12 @@ class LogEvent:
 
 
 def question_snapshot(question: MetaculusQuestion) -> dict[str, Any]:
-    """Whitelisted fields only. Never copies api_json or previous_forecasts."""
+    """Extract a whitelisted, JSON-safe snapshot of `question` for logging and scoring.
+
+    Never copies `api_json` or `previous_forecasts` so logs stay compact and
+    avoid unredacted extras. Returns a dict with common metadata plus type-
+    specific fields (multiple-choice options or numeric/date bounds).
+    """
     snapshot: dict[str, Any] = {
         "title": question.question_text,
         "resolution_criteria": question.resolution_criteria,
@@ -328,9 +366,12 @@ def question_snapshot(question: MetaculusQuestion) -> dict[str, Any]:
 
 
 def prediction_to_payload(prediction: Any, question: MetaculusQuestion) -> dict[str, Any] | None:
-    """The body Metaculus would receive, for every type except conditional (returns None).
+    """Convert `prediction` into the exact JSON payload Metaculus expects.
 
-    Must equal what the library's publish_report_to_metaculus posts for the same prediction.
+    Matches what `forecasting_tools` posts for binary, multiple-choice,
+    numeric, discrete, and date questions. Returns None for conditional
+    questions (whose sub-questions post separately). Raises `TypeError` when
+    the prediction or question type is unsupported or mismatched.
     """
     if isinstance(question, ConditionalQuestion) or isinstance(prediction, ConditionalPrediction):
         return None
@@ -365,7 +406,11 @@ def prediction_to_payload(prediction: Any, question: MetaculusQuestion) -> dict[
 
 
 def member_value(prediction: Any) -> dict[str, Any] | None:
-    """Compact value of one member; None for conditional."""
+    """Convert one ensemble member's prediction into a compact JSON-safe dict.
+
+    Returns None for conditional predictions and raises `TypeError` on
+    unsupported prediction types.
+    """
     if isinstance(prediction, (ConditionalPrediction, PredictionAffirmed)):
         return None
     if isinstance(prediction, (int, float)) and not isinstance(prediction, bool):
@@ -388,7 +433,12 @@ def member_value(prediction: Any) -> dict[str, Any] | None:
 
 
 def payload_problems(payload: dict[str, Any], question: dict[str, Any]) -> list[str]:
-    """Reasons Metaculus would reject this body; empty when valid. Never blocks."""
+    """Validate a forecast payload against Metaculus API rules and return any problems.
+
+    Checks binary bounds (`[0.001, 0.999]`), multiple-choice option sets and
+    sum-to-1, and continuous CDF length, endpoint rules, and min/max step size.
+    Returns an empty list when valid; never raises or blocks submission itself.
+    """
     problems: list[str] = []
     if not isinstance(payload, dict):
         return ["payload must be a dict"]
@@ -488,13 +538,16 @@ def payload_problems(payload: dict[str, Any], question: dict[str, Any]) -> list[
 
 
 def config_hash(config: dict[str, Any]) -> str:
-    """First 12 hex digits of sha256 over canonical sorted JSON."""
+    """Return the first 12 hex digits of SHA-256 over canonical sorted JSON."""
     serialized = json.dumps(config, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:12]
 
 
 def degraded_reasons(record: ForecastRecord) -> list[str]:
-    """Return ordered list of degradation flags for a forecast record; empty when healthy."""
+    """Return ordered degradation flags for `record`, or an empty list when healthy.
+
+    Flags are `fallback_model`, `research_error`, and `missing_members`.
+    """
     reasons: list[str] = []
     if any(m.status == "ok" and m.link is not None and m.link > 0 for m in record.members):
         reasons.append("fallback_model")

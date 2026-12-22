@@ -1,3 +1,21 @@
+"""Resilient LLM wrapper with fallback chains, rate pacing, and circuit breakers.
+
+Called by `bot_runtime.bot` to build the `default`, `parser`, and `summarizer`
+models passed to the forecasting framework.
+
+Concurrency and scopes:
+    Ensemble members run concurrently with Python's `asyncio`, where one event
+    loop switches between `async` coroutines while they `await` network I/O or
+    sleeps. Because concurrent coroutines share one process, module globals
+    would collide. This module uses `ContextVar` (context-local variables):
+    each `asyncio` task inherits its own isolated value.
+
+    The `question_scope` and `member_scope` context managers set these
+    `ContextVar` values on entry and always reset them in a `finally` block.
+    Deeply nested LLM calls can then read the active question deadline, call
+    budget, and member failure state without changing third-party signatures.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -51,19 +69,23 @@ _BREAKER_KINDS = frozenset(
 
 
 class ChainFailed(RuntimeError):
-    """Terminal failure for an LLM chain invocation within a member."""
+    """Base error for a terminal LLM chain failure within an ensemble member.
+
+    Once raised inside a `member_scope`, the member stops retrying so follow-up
+    steps (such as parsing) do not waste extra calls.
+    """
 
 
 class AllModelsFailed(ChainFailed):
-    """Raised when every link in a model chain failed."""
+    """Raised when every link in the model chain failed across all allowed rounds."""
 
 
 class DeadlineExceeded(ChainFailed):
-    """Raised when the question deadline is exhausted."""
+    """Raised when the active question's time deadline is exhausted."""
 
 
 class CallBudgetExceeded(ChainFailed):
-    """Raised when the per-question LLM call budget is exhausted."""
+    """Raised when the active question's maximum LLM call count is reached."""
 
 
 @dataclass
@@ -109,7 +131,13 @@ def question_scope(
     *,
     clock: Callable[[], float] = time.monotonic,
 ) -> Iterator[None]:
-    """Bind a per-question deadline and call budget to the current async context."""
+    """Bind a question's time deadline and call cap to the current async context.
+
+    Called by `MemberGuardMixin._run_individual_question` around one question.
+    Stores a shared `_QuestionScope` in a `ContextVar` so every `async` task
+    spawned for that question sees the same deadline, call counter, and
+    succeeded-member count, then restores the prior context on exit.
+    """
     scope = _QuestionScope(
         deadline_at=clock() + deadline_s,
         max_calls=max_calls,
@@ -124,7 +152,12 @@ def question_scope(
 
 @contextmanager
 def member_scope() -> Iterator[None]:
-    """Remember the first terminal ChainFailed raised during a member's execution."""
+    """Isolate terminal-failure tracking for one ensemble member.
+
+    Called by `MemberGuardMixin._make_prediction`. Sets a per-task `ContextVar`
+    so concurrent sibling members never overwrite each other's failure state,
+    and resets the variable when the member exits.
+    """
     token = _current_member_scope.set(_MemberScope())
     try:
         yield
@@ -133,11 +166,13 @@ def member_scope() -> Iterator[None]:
 
 
 def terminal_failure() -> ChainFailed | None:
+    """Return the first `ChainFailed` recorded in the active member scope, or None."""
     scope = _current_member_scope.get()
     return scope.terminal if scope is not None else None
 
 
 def time_left() -> float:
+    """Return seconds left before the active question deadline, or `inf` if unscoped."""
     scope = _current_question_scope.get()
     if scope is None:
         return math.inf
@@ -145,19 +180,30 @@ def time_left() -> float:
 
 
 def _round_waits() -> Iterator[float]:
-    """Yield the listed waits, then repeat the last one. Without a question deadline, stop after the listed ones."""
+    """Yield outage-round wait times, repeating the last one while a deadline exists.
+
+    Without an active question deadline (`time_left()` is infinite), stops after
+    the finite `ROUND_WAITS_S` list so standalone calls cannot loop forever.
+    """
     yield from ROUND_WAITS_S
     while math.isfinite(time_left()):
         yield ROUND_WAITS_S[-1]
 
 
 def successful_members() -> int:
+    """Return how many ensemble members have succeeded in the active question scope."""
     scope = _current_question_scope.get()
     return scope.successful_members if scope is not None else 0
 
 
 def note_member_succeeded() -> None:
-    """Increment the count of succeeded members in the active question scope and wake round waiters."""
+    """Record one succeeded ensemble member and wake siblings waiting for another round.
+
+    Called by `MemberGuardMixin._make_prediction` after a member validates.
+    Once `MIN_MEMBERS_TO_STOP_ROUNDS` members succeed, resolves every pending
+    `asyncio.Future` in the question scope so stalled siblings stop sleeping
+    immediately instead of holding up aggregation.
+    """
     scope = _current_question_scope.get()
     if scope is None:
         return
@@ -178,7 +224,11 @@ def _record_terminal(exc: ChainFailed) -> ChainFailed:
 
 
 def estimate_prompt_tokens(prompt: ModelInputType) -> int:
-    """Conservative input token estimate: ceil(characters / 3)."""
+    """Return a conservative input token estimate (`ceil(chars / 3)`) for `prompt`.
+
+    Used before calling a model so `ModelPool` can enforce per-minute token
+    windows and skip links whose budget is smaller than a single prompt.
+    """
     if isinstance(prompt, str):
         chars = len(prompt)
     elif isinstance(prompt, list):
@@ -205,7 +255,14 @@ class _ModelBreaker:
 
 
 class ModelPool:
-    """Shared pacing (per limit group) and circuit breaker (per model / daily-quota group)."""
+    """Shared coordinator for rate pacing and circuit breakers across all roles.
+
+    One `ModelPool` is shared by `default`, `parser`, and `summarizer` chains
+    in a run. It spaces out the start of requests in each `limit_group`: an
+    `asyncio.Lock` makes callers take turns to get a start slot, but once started,
+    several requests can wait for their replies at the same time. It also tracks
+    per-model and per-group cooldowns after outages or daily-quota hits.
+    """
 
     def __init__(
         self,
@@ -236,7 +293,7 @@ class ModelPool:
         return state
 
     def is_skipped(self, link: ModelLink) -> bool:
-        """Return True if the model or its limit group is currently skipped or being probed."""
+        """Return True if the link's model or limit group is cooling down or being probed."""
         now = self.clock()
         group = self._group(link.limit_group)
         if group.skip_until > 0.0 and (now < group.skip_until or group.probing):
@@ -245,7 +302,13 @@ class ModelPool:
         return breaker.skip_until > 0.0 and (now < breaker.skip_until or breaker.probing)
 
     def _try_claim_probe(self, link: ModelLink) -> tuple[bool, bool, bool]:
-        """Return (allowed, model_probe, group_probe) atomically without awaiting."""
+        """Atomically check cooldowns and claim a single half-open probe slot if due.
+
+        Because this method contains no `await`, single-threaded `asyncio` runs
+        it without interruption, ensuring at most one coroutine probes a
+        cooled-down model or group at a time. Returns `(allowed, model_probe,
+        group_probe)`.
+        """
         now = self.clock()
         group = self._group(link.limit_group)
         breaker = self._breaker(link.model)
@@ -275,6 +338,7 @@ class ModelPool:
             self._group(link.limit_group).probing = False
 
     def record_success(self, link: ModelLink) -> None:
+        """Reset failure counters and close any open circuit breaker for `link`."""
         breaker = self._breaker(link.model)
         breaker.consecutive_giveups = 0
         breaker.skip_until = 0.0
@@ -286,6 +350,7 @@ class ModelPool:
     def record_daily_quota(
         self, link: ModelLink, *, model_probe: bool = False, group_probe: bool = False
     ) -> None:
+        """Put the entire `limit_group` into daily-quota cooldown after a per-day 429."""
         now = self.clock()
         group = self._group(link.limit_group)
         group.skip_until = now + DAILY_QUOTA_COOLDOWN_S
@@ -301,6 +366,7 @@ class ModelPool:
         model_probe: bool,
         group_probe: bool,
     ) -> None:
+        """Finish a failed half-open probe and re-open the cooldown on outage errors."""
         now = self.clock()
         if kind == FailureKind.DAILY_QUOTA:
             self.record_daily_quota(link, model_probe=model_probe, group_probe=group_probe)
@@ -317,6 +383,7 @@ class ModelPool:
                 breaker.skip_until = now + BREAKER_COOLDOWN_S
 
     def record_link_giveup(self, link: ModelLink, kind: FailureKind) -> None:
+        """Count a link give-up and open the model breaker after `BREAKER_THRESHOLD` in a row."""
         if kind == FailureKind.DAILY_QUOTA:
             self.record_daily_quota(link)
             return
@@ -334,10 +401,16 @@ class ModelPool:
         *,
         check_breaker: bool,
     ) -> tuple[bool, bool, bool]:
-        """Wait for group interval and token window, then re-check the breaker.
+        """Reserve a rate-limit slot for `link`, sleeping asynchronously if needed.
 
-        Returns (proceed, model_probe, group_probe). If proceed is False, the link was skipped
-        by the breaker after waiting and no pacing slot was consumed.
+        Uses the group's `asyncio.Lock` so concurrent callers wait in line
+        without blocking other limit groups. Waits until both `min_interval_s`
+        and the 60-second `tokens_per_minute` window allow the call, then
+        re-checks the circuit breaker when `check_breaker` is True.
+
+        Returns `(proceed, model_probe, group_probe)`. When `proceed` is False,
+        no pacing slot was consumed. Raises `DeadlineExceeded` if the wait
+        would exceed the active question deadline.
         """
         group = self._group(link.limit_group)
         async with group.lock:
@@ -387,7 +460,13 @@ class ModelPool:
                 await self.sleep(wait)
 
     async def run_with_timeout(self, timeout_s: float, coro: Awaitable[Any]) -> Any:
-        """Run a coroutine bounded by timeout_s using asyncio.timeout or the injected sleep."""
+        """Await `coro` with a hard limit of `timeout_s` seconds.
+
+        Uses `asyncio.timeout` in production, or races `coro` against the
+        injected `self.sleep` so tests can simulate timeouts on a fake clock.
+        Cancels any unfinished task cleanly. Returns the coroutine's result, or
+        raises `TimeoutError` if the budget expires.
+        """
         if timeout_s <= 0.0:
             if asyncio.iscoroutine(coro):
                 coro.close()
@@ -420,13 +499,23 @@ class ModelPool:
 
 
 class ChainLink(GeneralLlm):
-    """Single-try GeneralLlm link that captures reply metadata and validates replies immediately."""
+    """Single-attempt `GeneralLlm` for one slot in a `ResilientLlm` fallback chain.
+
+    Hooks into `_call_litellm` to capture provider metadata into the active
+    `_current_attempt_meta` `ContextVar` and validate replies via `check_reply`
+    before the base class discards finish reasons.
+    """
 
     async def _call_litellm_dropping_deprecated_temperature(self, prompt: ModelInputType) -> Any:
         # Never mutate self.litellm_kwargs because concurrent calls share this link.
         return await self._call_litellm(prompt)
 
     async def _call_litellm(self, prompt: ModelInputType) -> Any:
+        """Call LiteLLM, record reply metadata into the attempt ContextVar, and validate.
+
+        Raises `BadReply` when `check_reply` rejects an empty, truncated,
+        blocked, or in-band-error HTTP-200 response.
+        """
         response = await super()._call_litellm(prompt)
         meta = _current_attempt_meta.get()
         if meta is not None:
@@ -461,7 +550,12 @@ class ChainLink(GeneralLlm):
 
 
 class ResilientLlm(RecordingLlm):
-    """RecordingLlm backed by an ordered fallback chain with pacing, breaker, and call logging."""
+    """`RecordingLlm` backed by an ordered fallback chain with pacing and retries.
+
+    Coordinates with a shared `ModelPool` to pace requests, skip unhealthy
+    models, fall back across providers, retry Google links in rounds during
+    outages, and log every attempt through `forecast_log.recorder.record_llm_call`.
+    """
 
     def __init__(
         self,
@@ -471,6 +565,7 @@ class ResilientLlm(RecordingLlm):
         *,
         temperature: float,
     ) -> None:
+        """Build a chain for `role` over `links`; raises `ValueError` if `links` is empty."""
         if not links:
             raise ValueError("ResilientLlm requires at least one ModelLink")
         self.role = role
@@ -495,6 +590,7 @@ class ResilientLlm(RecordingLlm):
         )
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize the primary link and all fallbacks for run-config logging and hashing."""
         primary = self._chain_links[0].to_dict()
         primary["fallbacks"] = [cl.to_dict() for cl in self._chain_links[1:]]
         return primary
@@ -524,6 +620,7 @@ class ResilientLlm(RecordingLlm):
         )
 
     def _consume_call_budget(self) -> None:
+        """Increment the question's call count or raise `CallBudgetExceeded` at the cap."""
         scope = _current_question_scope.get()
         if scope is None:
             return
@@ -543,6 +640,13 @@ class ResilientLlm(RecordingLlm):
         prompt: ModelInputType,
         attempt_timeout: float,
     ) -> TextTokenCostResponse:
+        """Execute one timed model attempt, capturing metadata and logging the call.
+
+        Sets a fresh `_AttemptMeta` in a `ContextVar` for this attempt so
+        concurrent coroutines never mix response metadata, resets it in
+        `finally`, logs the call as `ok` or a `FailureKind`, and re-raises any
+        error (including `asyncio.CancelledError`).
+        """
         meta = _AttemptMeta()
         token = _current_attempt_meta.set(meta)
         started_at = datetime.now(UTC).isoformat()
@@ -614,7 +718,12 @@ class ResilientLlm(RecordingLlm):
             _current_attempt_meta.reset(token)
 
     async def _sleep_for_round(self, wait_s: float) -> None:
-        """Sleep before a new round, waking early if enough members of the question have succeeded."""
+        """Sleep asynchronously before another outage round, waking early if enough members pass.
+
+        Registers an `asyncio.Future` on the active question scope and races it
+        against `self.pool.sleep(wait_s)` so `note_member_succeeded()` can wake
+        this task immediately when `MIN_MEMBERS_TO_STOP_ROUNDS` is reached.
+        """
         scope = _current_question_scope.get()
         if scope is None:
             await self.pool.sleep(wait_s)
@@ -649,7 +758,13 @@ class ResilientLlm(RecordingLlm):
         prompt: ModelInputType,
         est_tokens: int,
     ) -> tuple[TextTokenCostResponse | None, list[str], set[FailureKind]]:
-        """Walk the given links (plus breaker last-chance); returns (response, summaries, failure_kinds)."""
+        """Try each link in order, then give breaker-skipped links one last chance.
+
+        Handles prompt-size checks, circuit-breaker skips and probes, pacing
+        waits, per-link time budgets, and same-link backoff retries. Returns
+        `(response_or_None, failure_summaries, observed_kinds)`. Raises
+        `DeadlineExceeded` or `CallBudgetExceeded` if question limits expire.
+        """
         skipped_by_breaker: list[tuple[int, ModelLink, ChainLink]] = []
         link_failures: list[str] = []
         observed_kinds: set[FailureKind] = set()
@@ -825,6 +940,20 @@ class ResilientLlm(RecordingLlm):
         self,
         prompt: ModelInputType,
     ) -> TextTokenCostResponse:
+        """Run the full fallback chain, then optional Google-only outage rounds.
+
+        Entry point called asynchronously by `GeneralLlm.invoke`. Checks for an
+        existing terminal member failure or exhausted deadline first, then walks
+        all links once. If every link fails and at least one failure looks
+        temporary, it waits and retries only the Google links, in rounds, without
+        spending extra OpenRouter quota. Rounds stop when enough members have
+        succeeded, when too little time is left, or when the last round had no
+        temporary failure.
+
+        Returns a `TextTokenCostResponse`, or raises `DeadlineExceeded`,
+        `CallBudgetExceeded`, or `AllModelsFailed` (all subclasses of
+        `ChainFailed`).
+        """
         existing_terminal = terminal_failure()
         if existing_terminal is not None:
             raise existing_terminal

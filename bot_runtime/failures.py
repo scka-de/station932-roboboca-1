@@ -1,3 +1,9 @@
+"""Error classification, reply validation, and retry backoff helpers.
+
+Used by `bot_runtime.resilient_llm` to turn raw provider errors and malformed
+HTTP-200 replies into `FailureKind` values and compute retry delays.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -22,6 +28,13 @@ _TRANSIENT_BACKOFF_KINDS = frozenset(
 
 
 class FailureKind(str, Enum):
+    """Normalized category for why an LLM call failed.
+
+    Stored in the forecast log and used by the retry loop and circuit breaker
+    to distinguish transient outages, daily quota limits, bad replies, and
+    permanent request rejections.
+    """
+
     RATE_LIMIT = "rate_limit"
     DAILY_QUOTA = "daily_quota"
     SERVER = "server"
@@ -36,7 +49,12 @@ class FailureKind(str, Enum):
 
 
 class BadReply(RuntimeError):
-    """Raised when an HTTP-200 LLM reply is unusable (empty, truncated, blocked, or in-band error)."""
+    """Error raised when a provider returns HTTP 200 with an unusable reply.
+
+    Providers sometimes return empty, truncated, blocked, or in-band error
+    responses without an HTTP error status. Carrying a `FailureKind` lets the
+    retry loop handle them the same way as transport errors.
+    """
 
     def __init__(self, kind: FailureKind, message: str = "") -> None:
         self.kind = kind
@@ -44,7 +62,11 @@ class BadReply(RuntimeError):
 
 
 def extract_http_status(error: BaseException) -> int | None:
-    """Return an integer HTTP status code from an exception when available."""
+    """Return the integer HTTP status code attached to `error`, or None.
+
+    Checks both `error.status_code` and `error.response.status_code` because
+    LiteLLM and underlying HTTP libraries store status codes in different spots.
+    """
     raw = getattr(error, "status_code", None)
     if raw is None:
         response = getattr(error, "response", None)
@@ -56,7 +78,12 @@ def extract_http_status(error: BaseException) -> int | None:
 
 
 def classify(error: BaseException) -> FailureKind:
-    """Classify a model call error into a FailureKind (first matching condition wins)."""
+    """Map an exception from a model call to a single `FailureKind`.
+
+    Applies rules from most specific to most general so callers can decide
+    whether to retry on the same model, trip a circuit breaker, or move to a
+    fallback. Always returns a `FailureKind` and never raises.
+    """
     if isinstance(error, BadReply):
         return error.kind
 
@@ -90,7 +117,11 @@ def classify(error: BaseException) -> FailureKind:
 
 
 def native_finish_reason(choice: Any) -> str | None:
-    """Return provider-specific native_finish_reason if present on a choice."""
+    """Return the provider's raw `native_finish_reason` string from `choice`, or None.
+
+    Some providers signal an in-band failure (such as `"ERROR"`) in
+    provider-specific metadata while still returning HTTP 200.
+    """
     psf = getattr(choice, "provider_specific_fields", None)
     if isinstance(psf, dict):
         val = psf.get("native_finish_reason")
@@ -105,7 +136,11 @@ def native_finish_reason(choice: Any) -> str | None:
 
 
 def check_reply(response: Any) -> None:
-    """Validate a raw ModelResponse before its finish reason is discarded; raises BadReply."""
+    """Validate a raw model response before downstream code drops its metadata.
+
+    Raises `BadReply` with `EMPTY`, `IN_BAND_ERROR`, `TRUNCATED`, or `BLOCKED`
+    when the reply cannot be trusted as a complete answer. Returns None if ok.
+    """
     choices = getattr(response, "choices", None)
     if not choices:
         raise BadReply(FailureKind.EMPTY, "Model response had no choices")
@@ -145,7 +180,11 @@ def _parse_nonnegative_seconds(raw: str) -> float | None:
 
 
 def server_retry_hint(error: BaseException) -> float | None:
-    """Extract retry delay in seconds from '"retryDelay": "..."' or Retry-After header."""
+    """Extract a server-requested retry delay in seconds from `error`, or None.
+
+    Parses Google-style `"retryDelay"` text and HTTP `Retry-After` headers so
+    backoff respects the provider's cooldown instead of retrying too early.
+    """
     match = _RETRY_DELAY_RE.search(str(error))
     if match:
         parsed = _parse_nonnegative_seconds(match.group(1))
@@ -172,7 +211,13 @@ def wait_seconds(
     hint: float | None,
     u: float,
 ) -> float | None:
-    """Compute backoff delay before retrying on the same link, or None to move to the next link."""
+    """Compute how many seconds to wait before retrying the same model link.
+
+    Uses capped exponential backoff with jitter (`u` in `[0, 1)`) for transient
+    errors, respects reasonable server hints (<= 60s), and allows one immediate
+    retry for truncated or empty replies. Returns the delay in seconds, or None
+    to stop retrying this link and move to the next fallback.
+    """
     if kind.value in _TRANSIENT_BACKOFF_KINDS:
         valid_hint: float | None = None
         if (

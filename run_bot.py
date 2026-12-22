@@ -1,3 +1,11 @@
+"""Command-line entry point for running `RoboBot` safely in testing modes.
+
+Run directly with `uv run python run_bot.py --mode ...`. Enforces an explicit
+mode (no default tournament run), validates free models and API keys before
+starting, takes a non-blocking lock file to prevent overlapping runs, redacts
+secrets from logs and output, and prints a per-question summary.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -26,6 +34,8 @@ DEFAULT_LOCK_PATH = Path("benchmarks/run_bot.lock")
 
 
 class _RedactingFormatter(logging.Formatter):
+    """UTC log formatter that scrubs secrets from every rendered log line."""
+
     converter = time.gmtime
 
     def __init__(self, *args: Any, redact_fn: Any, **kwargs: Any) -> None:
@@ -88,6 +98,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 def _validate_args(args: argparse.Namespace) -> str | None:
+    """Check CLI flag combinations and return an error message, or None if valid."""
     if args.limit < 1:
         return "--limit must be >= 1"
     if args.mode == "question":
@@ -107,6 +118,7 @@ def _print_summary(
     reports: Sequence[Any],
     redact_fn: Any,
 ) -> None:
+    """Print redacted per-question status lines and an overall failure-rate summary."""
     from forecast_log import degraded_reasons
 
     records = [
@@ -174,6 +186,20 @@ def main(
     model_map: Mapping[str, Sequence[str]] | None = None,
     load_dotenv_file: bool = True,
 ) -> int:
+    """Parse CLI arguments, verify configuration, lock, run the bot, and return an exit code.
+
+    Bridges the synchronous CLI into the bot's `async` forecasting methods via
+    `asyncio.run(...)` and uses `fcntl.flock` to ensure only one process runs
+    at a time.
+
+    Exit codes:
+        0: All attempted questions succeeded with zero logging failures.
+        1: One or more questions failed, a logging failure occurred, or an
+           unexpected runtime exception was caught.
+        2: Invalid CLI flags, configuration/API-key problem, unsupported group
+           URL, or question outside `ALLOWED_TOURNAMENT_SLUG`.
+        3: Another process currently holds `lock_path`.
+    """
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)

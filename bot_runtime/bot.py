@@ -1,3 +1,14 @@
+"""Production bot (`RoboBot`) and runtime safety guards built on the template bot.
+
+Called by `run_bot.py` via `build_bot()`. Wraps `FallTemplateBot2026` with two
+mixins around `ForecastLogMixin`:
+- `QuestionGuardMixin` (outer): orders and caps the question queue, runs one
+  question at a time with an `asyncio.Lock`, and falls back to empty research.
+- `MemberGuardMixin` (inner): enforces pre-flight safety checks, opens the
+  per-question and per-member `ContextVar` scopes, caps research time, and
+  retries invalid ensemble member forecasts.
+"""
+
 from __future__ import annotations
 
 import asyncio
@@ -98,9 +109,21 @@ def _queue_sort_key(question: MetaculusQuestion) -> tuple[int, datetime, int]:
 
 
 class GuardedMetaculusClient(RecordingMetaculusClient):
-    """RecordingMetaculusClient that refuses to post any payload failing validation checks."""
+    """`RecordingMetaculusClient` that blocks any invalid outgoing forecast payload.
+
+    Acts as the final safety gate before posting to Metaculus. Reads the active
+    question from `forecast_log.current_question()` (a `ContextVar`) and raises
+    `InvalidForecast` if the target question does not match or the payload
+    fails structural validation.
+    """
 
     def _post_question_prediction(self, question_id: int, forecast_payload: dict) -> None:
+        """Validate `forecast_payload` against the active question before posting.
+
+        Raises `InvalidForecast` if no question is active in context, if
+        `question_id` does not match the active question (or one of its
+        conditional sub-questions), or if `payload_problems` reports issues.
+        """
         active = current_question()
         if active is None:
             raise InvalidForecast(
@@ -134,13 +157,23 @@ class GuardedMetaculusClient(RecordingMetaculusClient):
 
 
 class QuestionGuardMixin:
-    """Outer mixin (outside ForecastLogMixin): queueing, one-at-a-time lock, research fallback."""
+    """Outer mixin (outside `ForecastLogMixin`) for queueing, locking, and research fallback.
+
+    Sits outside `ForecastLogMixin` so queue slicing happens before the run
+    starts logging and research errors degrade cleanly to an empty string.
+    """
 
     max_questions: int | None = None
     _question_lock: asyncio.Lock | None = None
     _question_lock_loop: asyncio.AbstractEventLoop | None = None
 
     def _get_question_lock(self) -> asyncio.Lock:
+        """Return an `asyncio.Lock` bound to the currently running event loop.
+
+        Creates a fresh lock whenever the event loop changes (for example,
+        across separate `asyncio.run()` calls) because an `asyncio.Lock` cannot
+        be shared across different loops.
+        """
         loop = asyncio.get_running_loop()
         if self._question_lock is None or self._question_lock_loop is not loop:
             self._question_lock = asyncio.Lock()
@@ -152,6 +185,12 @@ class QuestionGuardMixin:
         questions: Sequence[MetaculusQuestion],
         return_exceptions: bool = False,
     ) -> list[ForecastReport] | list[ForecastReport | BaseException]:
+        """Sort eligible questions by earliest close time, apply `max_questions`, and forecast.
+
+        Records deferred question IDs on `self.deferred_question_ids` so
+        `ForecastLogMixin` includes them in the `run_started` event, then
+        delegates asynchronously to `super().forecast_questions`.
+        """
         if self.skip_previously_forecasted_questions:  # type: ignore[attr-defined]
             skipped = [q for q in questions if q.already_forecasted]
             eligible = [q for q in questions if not q.already_forecasted]
@@ -175,10 +214,16 @@ class QuestionGuardMixin:
         )
 
     async def _run_individual_question(self, question: MetaculusQuestion) -> ForecastReport:
+        """Run one question at a time using an `asyncio.Lock` to avoid overlapping bursts."""
         async with self._get_question_lock():
             return await super()._run_individual_question(question)  # type: ignore[misc]
 
     async def run_research(self, question: MetaculusQuestion) -> str:
+        """Run research and degrade to `""` on any non-cancellation error.
+
+        Re-raises `asyncio.CancelledError` so task cancellation still works,
+        and logs a warning before returning an empty string on any other error.
+        """
         try:
             return await super().run_research(question)  # type: ignore[misc]
         except asyncio.CancelledError:
@@ -193,7 +238,12 @@ class QuestionGuardMixin:
 
 
 class MemberGuardMixin:
-    """Inner mixin (inside ForecastLogMixin): pre-checks, question scope, research budget, member retry."""
+    """Inner mixin (inside `ForecastLogMixin`) for pre-checks, scopes, and member retries.
+
+    Placed inside `ForecastLogMixin` so pre-flight rejections (`ClosesTooSoon`,
+    `UnknownForecastState`, `PublishNotAllowed`) are still logged as failed
+    question records instead of disappearing silently.
+    """
 
     _model_pool: ModelPool | None = None
     _max_calls_per_question: int = MAX_CALLS_PER_QUESTION
@@ -215,6 +265,14 @@ class MemberGuardMixin:
         return datetime.now(UTC)
 
     async def _run_individual_question(self, question: MetaculusQuestion) -> ForecastReport:
+        """Run pre-flight checks, open `question_scope`, and forecast one question.
+
+        Raises `ClosesTooSoon` when too little time remains before `close_time`,
+        `UnknownForecastState` when publishing with skip enabled but prior
+        forecast state cannot be read, or `PublishNotAllowed` when publishing
+        outside `ALLOWED_TOURNAMENT_SLUG`. Enters `question_scope` so all
+        nested `async` tasks share the computed deadline and call budget.
+        """
         now_utc = self._get_utc_now()
         if question.close_time is not None:
             remaining = (_to_utc(question.close_time) - now_utc).total_seconds()
@@ -251,6 +309,12 @@ class MemberGuardMixin:
             return await super()._run_individual_question(question)  # type: ignore[misc]
 
     async def run_research(self, question: MetaculusQuestion) -> str:
+        """Run research within the smaller of `_research_budget_s` and `time_left()`.
+
+        Raises `TimeoutError` if the question deadline is already exhausted or
+        research exceeds its time cap (caught by `QuestionGuardMixin` to fall
+        back to empty research).
+        """
         budget = min(self._research_budget_s, time_left())
         if budget <= 0.0:
             raise TimeoutError("Research timeout: question deadline exhausted")
@@ -269,6 +333,16 @@ class MemberGuardMixin:
     async def _make_prediction(
         self, question: MetaculusQuestion, research: str
     ) -> ReasonedPrediction[Any]:
+        """Run and validate one ensemble member, retrying recoverable errors once.
+
+        Uses the `_in_member_guard` `ContextVar` to detect nested calls (such
+        as the yes/no sub-questions inside a `ConditionalQuestion`): nested
+        calls validate their prediction without starting a second retry loop or
+        double-counting the member. Top-level calls open a `member_scope`,
+        retry up to `MEMBER_TRIES` times unless a terminal `ChainFailed` or
+        `asyncio.CancelledError` occurred, and call `note_member_succeeded()`
+        on success. Returns the validated `ReasonedPrediction`.
+        """
         # Nested sub-forecast inside a conditional question: validate sub-forecast only.
         if _in_member_guard.get():
             result = await super()._make_prediction(question, research)  # type: ignore[misc]
@@ -300,6 +374,7 @@ class MemberGuardMixin:
     def _validate_member_result(
         result: ReasonedPrediction[Any], question: MetaculusQuestion
     ) -> None:
+        """Convert one member's prediction to a payload and raise `InvalidForecast` if invalid."""
         payload = prediction_to_payload(result.prediction_value, question)
         if payload is None:
             raise InvalidForecast("Member prediction produced no payload")
@@ -309,7 +384,13 @@ class MemberGuardMixin:
 
 
 class RoboBot(QuestionGuardMixin, ForecastLogMixin, MemberGuardMixin, FallTemplateBot2026):
-    """Forecasting bot with logging, model fallback chains, pacing, and submission guards."""
+    """Forecasting bot combining runtime guards, forecast logging, and the template bot.
+
+    Mixin order matters: `QuestionGuardMixin` runs first (queueing, lock,
+    research fallback), then `ForecastLogMixin` records the run and question,
+    then `MemberGuardMixin` runs pre-checks, scopes, and member retries around
+    `FallTemplateBot2026`.
+    """
 
     def configure_runtime(
         self,
@@ -321,6 +402,7 @@ class RoboBot(QuestionGuardMixin, ForecastLogMixin, MemberGuardMixin, FallTempla
         question_budget_s: float = QUESTION_BUDGET_S,
         utc_now: Callable[[], datetime] | None = None,
     ) -> None:
+        """Attach the shared `ModelPool`, runtime budgets, and optional test clocks."""
         self._model_pool = pool
         self._clock_fn = pool.clock
         self._utc_now_fn = utc_now
@@ -344,7 +426,13 @@ def build_bot(
     variant: str,
     run_label: str,
 ) -> RoboBot:
-    """Construct a fully configured RoboBot with free-model chains, guards, and logging enabled."""
+    """Build a configured `RoboBot` with free-model chains, guards, and logging enabled.
+
+    Called by `run_bot.main()`. Wires a single shared `ModelPool`, a
+    `GuardedMetaculusClient`, `ResilientLlm` instances for `default`, `parser`,
+    and `summarizer`, and enables forecast logging into `store`. Returns the
+    ready-to-run `RoboBot`.
+    """
     pool = ModelPool()
     client = GuardedMetaculusClient()
     llms: dict[str, Any] = {

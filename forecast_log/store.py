@@ -1,3 +1,11 @@
+"""Append-only JSONL storage, content-addressed text archive, and secret redaction.
+
+Called by `forecast_log.recorder`, `run_bot.py`, and `evaluation`. Scrubs
+secret environment variables before writing anything to disk, serializes JSONL
+appends across processes with `fcntl.flock`, and writes archived text files
+atomically under `texts/<sha256>.txt`.
+"""
+
 from __future__ import annotations
 
 import fcntl
@@ -27,6 +35,13 @@ _MIN_SECRET_LEN = 8
 
 @dataclass(frozen=True)
 class ReadResult(Generic[T]):
+    """Result of reading a JSONL file: parsed `records` plus skipped 1-based line numbers.
+
+    Separates `corrupt_lines` (bad JSON or invalid fields) from
+    `unsupported_lines` (newer `schema_version`) so callers can still use valid
+    lines while surfacing data issues.
+    """
+
     records: list[T]
     corrupt_lines: list[int]
     unsupported_lines: list[int]
@@ -52,7 +67,11 @@ def _secret_replacements(environ: Mapping[str, str]) -> list[tuple[str, str]]:
 
 
 def redact(text: str, environ: Mapping[str, str] = os.environ) -> str:
-    """Replace values of secret environment variables (length >= 8) with [REDACTED:<NAME>]."""
+    """Replace secret environment variable values (length >= 8) with `[REDACTED:<NAME>]`.
+
+    Scans variables ending in `_KEY`, `_TOKEN`, `_SECRET`, or `_CLIENT_ID`,
+    matching raw and URL-encoded forms longest-first. Returns the scrubbed text.
+    """
     if not text:
         return text
     result = text
@@ -63,7 +82,11 @@ def redact(text: str, environ: Mapping[str, str] = os.environ) -> str:
 
 
 def redact_json(obj: Any, environ: Mapping[str, str] = os.environ) -> Any:
-    """Apply redact to every string value and key, recursively. Numbers are never touched."""
+    """Recursively apply `redact()` to every string key and value in a JSON-like structure.
+
+    Leaves numbers and booleans untouched so numeric secrets cannot corrupt
+    logged probabilities or IDs. Returns the redacted structure.
+    """
     replacements = _secret_replacements(environ)
     if not replacements:
         return obj
@@ -92,7 +115,12 @@ def redact_json(obj: Any, environ: Mapping[str, str] = os.environ) -> Any:
 
 
 def append_jsonl(path: Path, obj: dict[str, Any]) -> None:
-    """Redact, serialize as one JSON line, and append atomically under an exclusive flock."""
+    """Redact `obj`, encode it as one JSON line, and append it safely under `fcntl.flock`.
+
+    Uses an exclusive file lock (`LOCK_EX`), inserts a newline first if an
+    earlier crash left a partial last line, and calls `os.fsync` for
+    durability. Raises `OSError` on a short write or `ValueError` on `NaN`/`Inf`.
+    """
     redacted = redact_json(obj)
     line = json.dumps(redacted, ensure_ascii=False, allow_nan=False) + "\n"
     line_bytes = line.encode("utf-8")
@@ -121,7 +149,11 @@ def append_jsonl(path: Path, obj: dict[str, Any]) -> None:
 
 
 def read_jsonl(path: Path, parse: Callable[[dict[str, Any]], T]) -> ReadResult[T]:
-    """Read a JSONL file, collecting valid records, corrupt line numbers, and unsupported schema lines."""
+    """Read a JSONL file line by line with `parse`, isolating bad or future-schema lines.
+
+    Returns an empty `ReadResult` if `path` does not exist. Never raises on
+    malformed lines or newer schema versions; records their line numbers instead.
+    """
     path = Path(path)
     if not path.exists():
         return ReadResult(records=[], corrupt_lines=[], unsupported_lines=[])
@@ -168,6 +200,12 @@ def read_jsonl(path: Path, parse: Callable[[dict[str, Any]], T]) -> ReadResult[T
 
 
 class ForecastLogStore:
+    """On-disk store for `forecasts.jsonl`, `events.jsonl`, and `texts/<sha256>.txt`.
+
+    Used by `ForecastLogMixin` to persist runs and by `run_bot.py` and
+    `evaluation` to inspect stored forecasts and events.
+    """
+
     def __init__(self, root: Path = Path("benchmarks/forecast_log")) -> None:
         self.root = Path(root)
         self.forecasts_path = self.root / "forecasts.jsonl"
@@ -181,7 +219,12 @@ class ForecastLogStore:
         append_jsonl(self.events_path, event.to_json_dict())
 
     def save_text(self, text: str) -> str:
-        """Redact, write texts/<sha256>.txt if absent, return sha256 of stored UTF-8 text."""
+        """Redact and store `text` under `texts/<sha256>.txt`, returning its SHA-256 hex digest.
+
+        Deduplicates identical redacted texts and writes through a temp file
+        plus `fsync` and `os.replace` so concurrent writers never leave partial
+        files. Raises `OSError` on a short write.
+        """
         redacted = redact(text)
         data = redacted.encode("utf-8")
         digest = hashlib.sha256(data).hexdigest()
@@ -216,7 +259,11 @@ class ForecastLogStore:
         return digest
 
     def load_text(self, sha256: str) -> str:
-        """Load archived text by sha256; raises FileNotFoundError when absent."""
+        """Load an archived UTF-8 text by its SHA-256 digest.
+
+        Rejects empty strings or path separators and raises `FileNotFoundError`
+        when the digest is invalid or the file does not exist.
+        """
         if not sha256 or Path(sha256).name != sha256:
             raise FileNotFoundError(f"Invalid text digest: {sha256!r}")
         target = self.texts_dir / f"{sha256}.txt"

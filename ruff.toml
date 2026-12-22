@@ -33,6 +33,7 @@ select = [
     "SIM",   # simpler code
     "PIE",   # unnecessary code
     "RUF",   # Ruff's own checks, including unused "noqa"
+    "D100", "D101", "D103", # docstrings on public modules, classes and functions
 ]
 ignore = [
     "UP042", # StrEnum changes what str() returns, and these values are written to the log
@@ -42,5 +43,5 @@ ignore = [
 # A failure while logging must never stop a forecast, so catching everything is intended here.
 # Elsewhere, justify each case on its line: "# noqa: BLE001 - reason".
 "forecast_log/recorder.py" = ["BLE001"]
-# Nested "with" blocks keep the patches and the assertion apart.
-"tests/**" = ["SIM117"]
+# Nested "with" blocks keep the patches and the assertion apart; tests do not need docstrings.
+"tests/**" = ["SIM117", "D100", "D101", "D103"]

@@ -1,3 +1,10 @@
+"""Structured, append-only forecast logging package.
+
+Imported by `bot_runtime`, `run_bot.py`, and `evaluation`. Re-exports record
+dataclasses and payload validators (`records.py`), redacted JSONL and text
+storage (`store.py`), and bot/client/LLM recording hooks (`recorder.py`).
+"""
+
 from forecast_log.recorder import (
     ForecastLogMixin,
     RecordingLlm,
