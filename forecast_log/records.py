@@ -4,9 +4,10 @@ import dataclasses
 import hashlib
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any, Mapping
+from datetime import UTC, datetime
+from typing import Any
 
 from forecasting_tools.data_models.conditional_models import (
     ConditionalPrediction,
@@ -39,20 +40,13 @@ def _is_strict_int(value: Any) -> bool:
 
 
 def _is_finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def _format_utc_iso(value: datetime | None) -> str | None:
     if value is None:
         return None
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    else:
-        value = value.astimezone(timezone.utc)
+    value = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
     return value.isoformat()
 
 
@@ -333,16 +327,12 @@ def question_snapshot(question: MetaculusQuestion) -> dict[str, Any]:
     return snapshot
 
 
-def prediction_to_payload(
-    prediction: Any, question: MetaculusQuestion
-) -> dict[str, Any] | None:
+def prediction_to_payload(prediction: Any, question: MetaculusQuestion) -> dict[str, Any] | None:
     """The body Metaculus would receive, for every type except conditional (returns None).
 
     Must equal what the library's publish_report_to_metaculus posts for the same prediction.
     """
-    if isinstance(question, ConditionalQuestion) or isinstance(
-        prediction, ConditionalPrediction
-    ):
+    if isinstance(question, ConditionalQuestion) or isinstance(prediction, ConditionalPrediction):
         return None
 
     if isinstance(question, BinaryQuestion):
@@ -397,9 +387,7 @@ def member_value(prediction: Any) -> dict[str, Any] | None:
     raise TypeError(f"Unsupported member prediction type: {type(prediction).__name__}")
 
 
-def payload_problems(
-    payload: dict[str, Any], question: dict[str, Any]
-) -> list[str]:
+def payload_problems(payload: dict[str, Any], question: dict[str, Any]) -> list[str]:
     """Reasons Metaculus would reject this body; empty when valid. Never blocks."""
     problems: list[str] = []
     if not isinstance(payload, dict):
@@ -410,9 +398,7 @@ def payload_problems(
         if not _is_finite_number(val):
             problems.append(f"probability_yes is not a finite number: {val!r}")
         elif val < 0.001 - _PAYLOAD_TOL or val > 0.999 + _PAYLOAD_TOL:
-            problems.append(
-                f"probability_yes {val} is outside [0.001, 0.999]"
-            )
+            problems.append(f"probability_yes {val} is outside [0.001, 0.999]")
         return problems
 
     if "probability_yes_per_category" in payload:
@@ -431,15 +417,11 @@ def payload_problems(
                 problems.append(f"option {name!r} probability is not a finite number: {val!r}")
                 all_finite = False
             elif val < 0.001 - _PAYLOAD_TOL or val > 0.999 + _PAYLOAD_TOL:
-                problems.append(
-                    f"option {name!r} probability {val} is outside [0.001, 0.999]"
-                )
+                problems.append(f"option {name!r} probability {val} is outside [0.001, 0.999]")
         if all_finite:
             total = sum(float(v) for v in probs.values())
             if abs(total - 1.0) > _MC_SUM_TOL:
-                problems.append(
-                    f"multiple choice probabilities sum to {total}, expected 1.0"
-                )
+                problems.append(f"multiple choice probabilities sum to {total}, expected 1.0")
         return problems
 
     if "continuous_cdf" in payload:
@@ -454,9 +436,7 @@ def payload_problems(
             return problems
         n_steps = cdf_size - 1
         if len(cdf) != n_steps + 1:
-            problems.append(
-                f"continuous_cdf has length {len(cdf)}, expected {n_steps + 1}"
-            )
+            problems.append(f"continuous_cdf has length {len(cdf)}, expected {n_steps + 1}")
         non_finite = [i for i, v in enumerate(cdf) if not _is_finite_number(v)]
         if non_finite:
             problems.append(
@@ -471,25 +451,15 @@ def payload_problems(
         open_upper = question.get("open_upper_bound")
         if open_lower is False:
             if abs(values[0] - 0.0) > _PAYLOAD_TOL:
-                problems.append(
-                    f"closed lower bound requires cdf[0] == 0.0, got {values[0]}"
-                )
-        elif open_lower is True:
-            if values[0] < 0.001 - _PAYLOAD_TOL:
-                problems.append(
-                    f"open lower bound requires cdf[0] >= 0.001, got {values[0]}"
-                )
+                problems.append(f"closed lower bound requires cdf[0] == 0.0, got {values[0]}")
+        elif open_lower is True and values[0] < 0.001 - _PAYLOAD_TOL:
+            problems.append(f"open lower bound requires cdf[0] >= 0.001, got {values[0]}")
 
         if open_upper is False:
             if abs(values[-1] - 1.0) > _PAYLOAD_TOL:
-                problems.append(
-                    f"closed upper bound requires cdf[-1] == 1.0, got {values[-1]}"
-                )
-        elif open_upper is True:
-            if values[-1] > 0.999 + _PAYLOAD_TOL:
-                problems.append(
-                    f"open upper bound requires cdf[-1] <= 0.999, got {values[-1]}"
-                )
+                problems.append(f"closed upper bound requires cdf[-1] == 1.0, got {values[-1]}")
+        elif open_upper is True and values[-1] > 0.999 + _PAYLOAD_TOL:
+            problems.append(f"open upper bound requires cdf[-1] <= 0.999, got {values[-1]}")
 
         min_step = 0.01 / n_steps
         max_step = 0.2 * 200.0 / n_steps
@@ -526,10 +496,7 @@ def config_hash(config: dict[str, Any]) -> str:
 def degraded_reasons(record: ForecastRecord) -> list[str]:
     """Return ordered list of degradation flags for a forecast record; empty when healthy."""
     reasons: list[str] = []
-    if any(
-        m.status == "ok" and m.link is not None and m.link > 0
-        for m in record.members
-    ):
+    if any(m.status == "ok" and m.link is not None and m.link > 0 for m in record.members):
         reasons.append("fallback_model")
     if any(r.status == "error" for r in record.research):
         reasons.append("research_error")

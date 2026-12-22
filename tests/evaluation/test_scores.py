@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import unittest
+from typing import Any, ClassVar
 
 import numpy as np
 
@@ -63,10 +64,14 @@ class TestResolutionRecord(unittest.TestCase):
 
 class TestBinaryAndMultipleChoiceScores(unittest.TestCase):
     def test_binary_official_values(self) -> None:
-        out_80 = outcome_probability("binary", {}, {"probability_yes": 0.8}, _make_resolution("yes"))
+        out_80 = outcome_probability(
+            "binary", {}, {"probability_yes": 0.8}, _make_resolution("yes")
+        )
         self.assertAlmostEqual(baseline_score("binary", out_80), 67.8072, delta=1e-4)
 
-        out_90 = outcome_probability("binary", {}, {"probability_yes": 0.9}, _make_resolution("yes"))
+        out_90 = outcome_probability(
+            "binary", {}, {"probability_yes": 0.9}, _make_resolution("yes")
+        )
         self.assertAlmostEqual(baseline_score("binary", out_90), 84.7997, delta=1e-4)
 
         out_no = outcome_probability("binary", {}, {"probability_yes": 0.9}, _make_resolution("no"))
@@ -99,8 +104,8 @@ class TestBinaryAndMultipleChoiceScores(unittest.TestCase):
 
 
 class TestContinuousScores(unittest.TestCase):
-    C5 = [0.05, 0.15, 0.40, 0.80, 0.95]
-    C5_SNAP = {
+    C5: ClassVar[list[float]] = [0.05, 0.15, 0.40, 0.80, 0.95]
+    C5_SNAP: ClassVar[dict[str, Any]] = {
         "lower_bound": 0.0,
         "upper_bound": 100.0,
         "open_lower_bound": True,
@@ -139,9 +144,7 @@ class TestContinuousScores(unittest.TestCase):
                     _make_resolution(res_str),
                 )
                 self.assertAlmostEqual(out.p, expected_p, delta=1e-9)
-                self.assertAlmostEqual(
-                    baseline_score("numeric", out), expected_score, delta=1e-4
-                )
+                self.assertAlmostEqual(baseline_score("numeric", out), expected_score, delta=1e-4)
 
     def test_log_scale_and_edge(self) -> None:
         self.assertEqual(
@@ -185,9 +188,7 @@ class TestContinuousScores(unittest.TestCase):
             "cdf_size": 3,
         }
         cdf = [0.0, 1.0 / (2.0 * math.e), 1.0]
-        out = outcome_probability(
-            "numeric", snap, {"continuous_cdf": cdf}, _make_resolution("2.0")
-        )
+        out = outcome_probability("numeric", snap, {"continuous_cdf": cdf}, _make_resolution("2.0"))
         self.assertAlmostEqual(baseline_score("numeric", out), -50.0, delta=1e-4)
 
         # PMF arithmetic check for +50 case (e/2 over baseline 0.5)
@@ -254,9 +255,7 @@ class TestDifferencesBrierCalibrationAndUnscorable(unittest.TestCase):
 
         # Repeated runs: average ln p within variant
         p_b_geom = math.exp(0.5 * (math.log(0.6) + math.log(0.8)))
-        self.assertAlmostEqual(
-            paired_difference("binary", 0.5, p_b_geom), 32.6163, delta=1e-4
-        )
+        self.assertAlmostEqual(paired_difference("binary", 0.5, p_b_geom), 32.6163, delta=1e-4)
 
         with self.assertRaises(ValueError):
             paired_difference("binary", 0.0, 0.5)
@@ -279,13 +278,43 @@ class TestDifferencesBrierCalibrationAndUnscorable(unittest.TestCase):
     def test_unscorable_reasons(self) -> None:
         cases = [
             ("conditional", {}, None, _make_resolution("yes"), "unsupported_type"),
-            ("binary", {}, {"probability_yes": 0.5}, _make_resolution("annulled", status="annulled"), "annulled"),
-            ("binary", {}, {"probability_yes": 0.5}, _make_resolution("ambiguous", status="resolved"), "annulled"),
-            ("binary", {}, {"probability_yes": 0.5}, _make_resolution(None, status="hidden"), "hidden"),
-            ("binary", {}, {"probability_yes": 0.5}, _make_resolution(None, status="open"), "not_resolved"),
+            (
+                "binary",
+                {},
+                {"probability_yes": 0.5},
+                _make_resolution("annulled", status="annulled"),
+                "annulled",
+            ),
+            (
+                "binary",
+                {},
+                {"probability_yes": 0.5},
+                _make_resolution("ambiguous", status="resolved"),
+                "annulled",
+            ),
+            (
+                "binary",
+                {},
+                {"probability_yes": 0.5},
+                _make_resolution(None, status="hidden"),
+                "hidden",
+            ),
+            (
+                "binary",
+                {},
+                {"probability_yes": 0.5},
+                _make_resolution(None, status="open"),
+                "not_resolved",
+            ),
             (
                 "numeric",
-                {"lower_bound": 0.0, "upper_bound": 10.0, "open_lower_bound": False, "open_upper_bound": False, "cdf_size": 3},
+                {
+                    "lower_bound": 0.0,
+                    "upper_bound": 10.0,
+                    "open_lower_bound": False,
+                    "open_upper_bound": False,
+                    "cdf_size": 3,
+                },
                 {"continuous_cdf": [0.0, 0.5, 1.0]},
                 _make_resolution("5", range_lower=4.0, range_upper=6.0),
                 "range_resolution",
@@ -309,7 +338,13 @@ class TestDifferencesBrierCalibrationAndUnscorable(unittest.TestCase):
             ),
             (
                 "numeric",
-                {"lower_bound": 0.0, "upper_bound": 10.0, "open_lower_bound": False, "open_upper_bound": False, "cdf_size": 3},
+                {
+                    "lower_bound": 0.0,
+                    "upper_bound": 10.0,
+                    "open_lower_bound": False,
+                    "open_upper_bound": False,
+                    "cdf_size": 3,
+                },
                 {"continuous_cdf": [0.0, 0.5, 1.0]},
                 _make_resolution("not-a-number"),
                 "bad_resolution",

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any, Mapping
+from datetime import UTC, datetime
+from typing import Any
 
 from forecast_log.records import UnsupportedSchemaError
 
@@ -30,8 +31,8 @@ def parse_utc_datetime(value: str | datetime | None) -> datetime | None:
     else:
         raise ValueError(f"Expected ISO-8601 string or datetime, got {type(value).__name__}")
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def format_utc_iso(value: str | datetime | None) -> str | None:
@@ -62,9 +63,7 @@ class ResolutionRecord:
     @classmethod
     def from_json_dict(cls, data: Mapping[str, Any]) -> ResolutionRecord:
         if not isinstance(data, Mapping):
-            raise ValueError(
-                f"Expected mapping for ResolutionRecord, got {type(data).__name__}"
-            )
+            raise ValueError(f"Expected mapping for ResolutionRecord, got {type(data).__name__}")
         if "schema_version" not in data:
             raise KeyError("Missing required field 'schema_version'")
         version = data["schema_version"]
@@ -86,9 +85,7 @@ class ResolutionRecord:
             elif field.default_factory is not dataclasses.MISSING:
                 kwargs[field.name] = field.default_factory()
             else:
-                raise KeyError(
-                    f"Missing required field '{field.name}' for ResolutionRecord"
-                )
+                raise KeyError(f"Missing required field '{field.name}' for ResolutionRecord")
 
         if not _is_strict_int(kwargs["question_id"]):
             raise ValueError("ResolutionRecord.question_id must be an int")

@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any
 
 from forecasting_tools.data_models.forecast_report import (
     ForecastReport,
@@ -59,7 +60,7 @@ from main import FallTemplateBot2026
 
 logger = logging.getLogger(__name__)
 
-_MAX_UTC = datetime.max.replace(tzinfo=timezone.utc)
+_MAX_UTC = datetime.max.replace(tzinfo=UTC)
 _in_member_guard: ContextVar[bool] = ContextVar("_in_member_guard", default=False)
 
 
@@ -85,8 +86,8 @@ class InvalidForecast(ValueError):
 
 def _to_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _queue_sort_key(question: MetaculusQuestion) -> tuple[int, datetime, int]:
@@ -99,9 +100,7 @@ def _queue_sort_key(question: MetaculusQuestion) -> tuple[int, datetime, int]:
 class GuardedMetaculusClient(RecordingMetaculusClient):
     """RecordingMetaculusClient that refuses to post any payload failing validation checks."""
 
-    def _post_question_prediction(
-        self, question_id: int, forecast_payload: dict
-    ) -> None:
+    def _post_question_prediction(self, question_id: int, forecast_payload: dict) -> None:
         active = current_question()
         if active is None:
             raise InvalidForecast(
@@ -175,9 +174,7 @@ class QuestionGuardMixin:
             selected + skipped, return_exceptions=return_exceptions
         )
 
-    async def _run_individual_question(
-        self, question: MetaculusQuestion
-    ) -> ForecastReport:
+    async def _run_individual_question(self, question: MetaculusQuestion) -> ForecastReport:
         async with self._get_question_lock():
             return await super()._run_individual_question(question)  # type: ignore[misc]
 
@@ -186,7 +183,7 @@ class QuestionGuardMixin:
             return await super().run_research(question)  # type: ignore[misc]
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - degrade gracefully to empty research
             logger.warning(
                 "Research failed for question %s; continuing with empty research: %s",
                 question.id_of_question,
@@ -215,11 +212,9 @@ class MemberGuardMixin:
     def _get_utc_now(self) -> datetime:
         if self._utc_now_fn is not None:
             return _to_utc(self._utc_now_fn())
-        return datetime.now(timezone.utc)
+        return datetime.now(UTC)
 
-    async def _run_individual_question(
-        self, question: MetaculusQuestion
-    ) -> ForecastReport:
+    async def _run_individual_question(self, question: MetaculusQuestion) -> ForecastReport:
         now_utc = self._get_utc_now()
         if question.close_time is not None:
             remaining = (_to_utc(question.close_time) - now_utc).total_seconds()
@@ -313,9 +308,7 @@ class MemberGuardMixin:
             raise InvalidForecast("; ".join(problems))
 
 
-class RoboBot(
-    QuestionGuardMixin, ForecastLogMixin, MemberGuardMixin, FallTemplateBot2026
-):
+class RoboBot(QuestionGuardMixin, ForecastLogMixin, MemberGuardMixin, FallTemplateBot2026):
     """Forecasting bot with logging, model fallback chains, pacing, and submission guards."""
 
     def configure_runtime(
@@ -355,12 +348,8 @@ def build_bot(
     pool = ModelPool()
     client = GuardedMetaculusClient()
     llms: dict[str, Any] = {
-        "default": ResilientLlm(
-            "default", FORECAST_CHAIN, pool, temperature=FORECAST_TEMPERATURE
-        ),
-        "parser": ResilientLlm(
-            "parser", PARSER_CHAIN, pool, temperature=PARSER_TEMPERATURE
-        ),
+        "default": ResilientLlm("default", FORECAST_CHAIN, pool, temperature=FORECAST_TEMPERATURE),
+        "parser": ResilientLlm("parser", PARSER_CHAIN, pool, temperature=PARSER_TEMPERATURE),
         "summarizer": ResilientLlm(
             "summarizer", SUMMARIZER_CHAIN, pool, temperature=SUMMARIZER_TEMPERATURE
         ),

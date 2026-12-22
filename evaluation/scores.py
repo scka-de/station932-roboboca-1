@@ -81,8 +81,7 @@ def resolution_to_bucket(
             )
         r = (upper - zero_point) / (lower - zero_point)
         u = (
-            math.log((x - lower) * (r - 1.0) + (upper - lower))
-            - math.log(upper - lower)
+            math.log((x - lower) * (r - 1.0) + (upper - lower)) - math.log(upper - lower)
         ) / math.log(r)
 
     return max(int(u * n_inbound + 1 - 1e-10), 1)
@@ -96,9 +95,7 @@ def outcome_probability(
 ) -> OutcomeProbability:
     """Compute the probability a forecast payload assigned to the resolved outcome."""
     if question_type not in SCORABLE_TYPES:
-        raise Unscorable(
-            "unsupported_type", f"Question type {question_type!r} is not scorable"
-        )
+        raise Unscorable("unsupported_type", f"Question type {question_type!r} is not scorable")
 
     if resolution.status == "annulled" or resolution.resolution in {
         "annulled",
@@ -113,9 +110,7 @@ def outcome_probability(
         raise Unscorable("hidden", "Resolution is hidden from this account")
 
     if resolution.status != "resolved":
-        raise Unscorable(
-            "not_resolved", f"Question status is {resolution.status!r}, not resolved"
-        )
+        raise Unscorable("not_resolved", f"Question status is {resolution.status!r}, not resolved")
 
     if resolution.resolution is None:
         raise Unscorable("hidden", "Resolved question has no visible resolution value")
@@ -222,9 +217,7 @@ def baseline_score(question_type: str, outcome: OutcomeProbability) -> float:
     if not _is_finite_positive(outcome.p):
         raise ValueError(f"outcome.p must be finite and > 0, got {outcome.p!r}")
     if not _is_finite_positive(outcome.baseline_p):
-        raise ValueError(
-            f"outcome.baseline_p must be finite and > 0, got {outcome.baseline_p!r}"
-        )
+        raise ValueError(f"outcome.baseline_p must be finite and > 0, got {outcome.baseline_p!r}")
 
     if question_type in {"binary", "multiple_choice"}:
         k = 1.0 / outcome.baseline_p

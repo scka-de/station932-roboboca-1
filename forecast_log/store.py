@@ -6,9 +6,11 @@ import json
 import os
 import tempfile
 import urllib.parse
+from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Generic, Mapping, TypeVar
+from typing import Any, Generic, TypeVar
 
 from forecast_log.records import (
     SCHEMA_VERSION,
@@ -78,8 +80,7 @@ def redact_json(obj: Any, environ: Mapping[str, str] = os.environ) -> Any:
             return _redact_str(value)
         if isinstance(value, dict):
             return {
-                (_redact_str(k) if isinstance(k, str) else k): _walk(v)
-                for k, v in value.items()
+                (_redact_str(k) if isinstance(k, str) else k): _walk(v) for k, v in value.items()
             }
         if isinstance(value, list):
             return [_walk(item) for item in value]
@@ -113,9 +114,7 @@ def append_jsonl(path: Path, obj: dict[str, Any]) -> None:
             f.seek(0, os.SEEK_END)
             written = os.write(f.fileno(), payload)
             if written != len(payload):
-                raise OSError(
-                    f"Short write to {path}: wrote {written} of {len(payload)} bytes"
-                )
+                raise OSError(f"Short write to {path}: wrote {written} of {len(payload)} bytes")
             os.fsync(f.fileno())
         finally:
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
@@ -156,7 +155,7 @@ def read_jsonl(path: Path, parse: Callable[[dict[str, Any]], T]) -> ReadResult[T
                 record = parse(obj)
             except UnsupportedSchemaError:
                 unsupported_lines.append(lineno)
-            except Exception:
+            except Exception:  # noqa: BLE001 - treat any malformed JSONL line as corrupt
                 corrupt_lines.append(lineno)
             else:
                 records.append(record)
@@ -212,10 +211,8 @@ class ForecastLogStore:
             tmp_path = None
         finally:
             if tmp_path is not None and tmp_path.exists():
-                try:
+                with suppress(OSError):
                     tmp_path.unlink()
-                except OSError:
-                    pass
         return digest
 
     def load_text(self, sha256: str) -> str:

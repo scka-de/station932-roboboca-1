@@ -6,7 +6,7 @@ import os
 import socket
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -27,15 +27,11 @@ from forecasting_tools.data_models.questions import (
     NumericQuestion,
 )
 from litellm.files.main import ModelResponse
-from litellm.types.utils import Choices, Message, Usage
 
 from bot_runtime.bot import (
-    ClosesTooSoon,
     GuardedMetaculusClient,
     InvalidForecast,
-    PublishNotAllowed,
     RoboBot,
-    UnknownForecastState,
     build_bot,
 )
 from bot_runtime.resilient_llm import ModelPool, ResilientLlm
@@ -70,7 +66,7 @@ class _InstantAsyncio:
 
 
 def _base_now() -> datetime:
-    return datetime(2027, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    return datetime(2027, 1, 1, 12, 0, 0, tzinfo=UTC)
 
 
 def _make_binary(
@@ -197,7 +193,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
     def test_google_hangs_openrouter_answers_in_60s_posts_before_1200s(self) -> None:
         bot, fc = self._make_bot(publish=True)
 
-        async def google_hangs_or_ok(*, model: str, messages: list[dict[str, str]], **kwargs: Any) -> ModelResponse:
+        async def google_hangs_or_ok(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
             if model.startswith("gemini/"):
                 await fc.sleep(10_000.0)
                 return _make_response("never")
@@ -208,7 +206,10 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             return _make_response("Rationale\nProbability: 42%", model=model)
 
         with (
-            patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=google_hangs_or_ok),
+            patch(
+                "forecasting_tools.ai_models.general_llm.acompletion",
+                side_effect=google_hangs_or_ok,
+            ),
             patch("requests.post", return_value=_fake_http(200)) as post_mock,
         ):
             reports = asyncio.run(bot.forecast_questions([_make_binary(101, 201)]))
@@ -231,7 +232,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             return _make_response("Probability: 50%")
 
         q_soon = _make_binary(102, 202, close_time=_base_now() + timedelta(seconds=200))
-        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=should_not_run):
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=should_not_run
+        ):
             res = asyncio.run(bot_soon.forecast_questions([q_soon], return_exceptions=True))
         self.assertIsInstance(res[0], BaseException)
         self.assertEqual(called["n"], 0)
@@ -267,7 +270,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
 
         from forecast_log.recorder import _current_member_capture
 
-        async def two_hang_three_ok(*, model: str, messages: list[dict[str, str]], **kwargs: Any) -> ModelResponse:
+        async def two_hang_three_ok(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
             prompt = messages[0]["content"]
             if "data analyst" in prompt:
                 return _make_response('{"prediction_in_decimal": 0.45}', model=model)
@@ -279,7 +284,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
 
         q_480 = _make_binary(103, 203, close_time=_base_now() + timedelta(seconds=480))
         with (
-            patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=two_hang_three_ok),
+            patch(
+                "forecasting_tools.ai_models.general_llm.acompletion", side_effect=two_hang_three_ok
+            ),
             patch("requests.post", return_value=_fake_http(200)) as post_mock,
         ):
             reports = asyncio.run(bot2.forecast_questions([q_480]))
@@ -321,7 +328,10 @@ class TestRoboBotRobustness(_IsolatedBotTest):
                 options=["A", "B"],
                 tournament_slugs=["bot-testing-area"],
                 already_forecasted=False,
-                api_json={"id": qid + 100, "question": {"id": qid, "my_forecasts": {"history": []}}},
+                api_json={
+                    "id": qid + 100,
+                    "question": {"id": qid, "my_forecasts": {"history": []}},
+                },
             )
 
         bad_count = {"limit": 2}
@@ -421,8 +431,8 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             id_of_question=405,
             id_of_post=505,
             page_url="https://www.metaculus.com/questions/505",
-            lower_bound=datetime(2027, 1, 1, tzinfo=timezone.utc),
-            upper_bound=datetime(2028, 1, 1, tzinfo=timezone.utc),
+            lower_bound=datetime(2027, 1, 1, tzinfo=UTC),
+            upper_bound=datetime(2028, 1, 1, tzinfo=UTC),
             open_lower_bound=False,
             open_upper_bound=True,
             cdf_size=201,
@@ -431,7 +441,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             api_json={"id": 505, "question": {"id": 405, "my_forecasts": {"history": []}}},
         )
 
-        async def fake_all_types(*, model: str, messages: list[dict[str, str]], **kwargs: Any) -> ModelResponse:
+        async def fake_all_types(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
             prompt = messages[0]["content"]
             if "data analyst" in prompt:
                 if "BinaryPrediction" in prompt:
@@ -478,12 +490,12 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             return _make_response("Forecast reasoning text", model=model)
 
         with (
-            patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=fake_all_types),
+            patch(
+                "forecasting_tools.ai_models.general_llm.acompletion", side_effect=fake_all_types
+            ),
             patch("requests.post", return_value=_fake_http(200)) as post_mock,
         ):
-            reports = asyncio.run(
-                bot.forecast_questions([q_bin, q_mc, q_num, q_disc, q_date])
-            )
+            reports = asyncio.run(bot.forecast_questions([q_bin, q_mc, q_num, q_disc, q_date]))
 
         self.assertEqual(len(reports), 5)
         self.assertEqual(post_mock.call_count, 10)
@@ -503,7 +515,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
         forecast_n = {"n": 0}
         parser_n = {"n": 0}
 
-        async def fail_first_parse(*, model: str, messages: list[dict[str, str]], **kwargs: Any) -> ModelResponse:
+        async def fail_first_parse(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
             prompt = messages[0]["content"]
             if "data analyst" in prompt:
                 parser_n["n"] += 1
@@ -513,7 +527,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             forecast_n["n"] += 1
             return _make_response(f"Forecast reply try {forecast_n['n']}", model=model)
 
-        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=fail_first_parse):
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=fail_first_parse
+        ):
             reports = asyncio.run(bot.forecast_questions([_make_binary(450, 550)]))
 
         self.assertEqual(len(reports), 1)
@@ -569,9 +585,7 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             ),
             patch("requests.post", return_value=_fake_http(200)) as post_mock,
         ):
-            res = asyncio.run(
-                bot.forecast_questions([q_mc], return_exceptions=True)
-            )
+            res = asyncio.run(bot.forecast_questions([q_mc], return_exceptions=True))
         self.assertIsInstance(res[0], BaseException)
         self.assertEqual(post_mock.call_count, 0)
         rec = self.store.read_forecasts().records[0]
@@ -616,11 +630,11 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             ) -> ReasonedPrediction[float]:
                 return ReasonedPrediction(prediction_value=0.5, reasoning="ok")
 
-        q_unknown = _make_binary(
-            470, 570, api_json={"id": 570, "question": {"id": 470}}
-        )
+        q_unknown = _make_binary(470, 570, api_json={"id": 570, "question": {"id": 470}})
         # Publishing with skip enabled -> UnknownForecastState, no post, failed record
-        bot_pub, _ = self._make_bot(publish=True, reforecast=False, bot_cls=SimpleBot, predictions_per_question=1)
+        bot_pub, _ = self._make_bot(
+            publish=True, reforecast=False, bot_cls=SimpleBot, predictions_per_question=1
+        )
         with patch("requests.post", return_value=_fake_http(200)) as post_mock:
             res = asyncio.run(bot_pub.forecast_questions([q_unknown], return_exceptions=True))
         self.assertIsInstance(res[0], BaseException)
@@ -629,7 +643,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
 
         # Dry run with unknown state -> forecasts normally
         store_dry = ForecastLogStore(self.tmp_path / "log_dry")
-        bot_dry, _ = self._make_bot(publish=False, reforecast=False, bot_cls=SimpleBot, predictions_per_question=1)
+        bot_dry, _ = self._make_bot(
+            publish=False, reforecast=False, bot_cls=SimpleBot, predictions_per_question=1
+        )
         bot_dry.enable_forecast_log(store_dry, variant="variant-a", run_label="test")
         reports = asyncio.run(bot_dry.forecast_questions([q_unknown]))
         self.assertEqual(len(reports), 1)
@@ -638,7 +654,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
         # Other tournament (minibench) with publishing -> PublishNotAllowed, no post
         q_mini = _make_binary(471, 571, slugs=["minibench"])
         store_mini = ForecastLogStore(self.tmp_path / "log_mini")
-        bot_mini, _ = self._make_bot(publish=True, reforecast=True, bot_cls=SimpleBot, predictions_per_question=1)
+        bot_mini, _ = self._make_bot(
+            publish=True, reforecast=True, bot_cls=SimpleBot, predictions_per_question=1
+        )
         bot_mini.enable_forecast_log(store_mini, variant="variant-a", run_label="test")
         with patch("requests.post", return_value=_fake_http(200)) as post_mock2:
             res2 = asyncio.run(bot_mini.forecast_questions([q_mini], return_exceptions=True))
@@ -708,11 +726,13 @@ class TestRoboBotRobustness(_IsolatedBotTest):
         q1 = _make_binary(901, 1901, close_time=t0 + timedelta(hours=1))
         q_null = _make_binary(904, 1904, close_time=None)
         q2 = _make_binary(902, 1902, close_time=t0 + timedelta(hours=2))
-        q_skip = _make_binary(905, 1905, close_time=t0 + timedelta(minutes=30), already_forecasted=True)
+        q_skip = _make_binary(
+            905, 1905, close_time=t0 + timedelta(minutes=30), already_forecasted=True
+        )
 
         asyncio.run(bot.forecast_questions([q3, q1, q_null, q2, q_skip]))
 
-        started = [e for e in self.store.read_events().records if e.event == "run_started"][0]
+        started = next(e for e in self.store.read_events().records if e.event == "run_started")
         self.assertEqual(started.data["question_ids"], [901, 902])
         self.assertEqual(started.data["skipped_question_ids"], [905])
         self.assertEqual(started.data["deferred_question_ids"], [903, 904])
@@ -723,7 +743,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
         bot, fc = self._make_bot(publish=True, predictions_per_question=5)
         or_forecast_calls: list[float] = []
 
-        async def outage_until_300s(*, model: str, messages: list[dict[str, str]], **kwargs: Any) -> ModelResponse:
+        async def outage_until_300s(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
             prompt = messages[0]["content"]
             is_parser = "data analyst" in prompt
             if model.startswith("openrouter/"):
@@ -745,7 +767,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             return _make_response("Recovered\nProbability: 44%", model=model)
 
         with (
-            patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=outage_until_300s),
+            patch(
+                "forecasting_tools.ai_models.general_llm.acompletion", side_effect=outage_until_300s
+            ),
             patch("requests.post", return_value=_fake_http(200)) as post_mock,
         ):
             reports = asyncio.run(bot.forecast_questions([_make_binary(950, 1950)]))
@@ -764,7 +788,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
 
         bot, fc = self._make_bot(publish=True, predictions_per_question=5)
 
-        async def outage_until_700s(*, model: str, messages: list[dict[str, str]], **kwargs: Any) -> ModelResponse:
+        async def outage_until_700s(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
             if model.startswith("openrouter/"):
                 err = litellm.RateLimitError(
                     message="Too many requests", model=model, llm_provider="openrouter"
@@ -782,12 +808,12 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             return _make_response("Recovered\nProbability: 44%", model=model)
 
         with (
-            patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=outage_until_700s),
+            patch(
+                "forecasting_tools.ai_models.general_llm.acompletion", side_effect=outage_until_700s
+            ),
             patch("requests.post", return_value=_fake_http(200)) as post_mock,
         ):
-            asyncio.run(
-                bot.forecast_questions([_make_binary(953, 1953)], return_exceptions=True)
-            )
+            asyncio.run(bot.forecast_questions([_make_binary(953, 1953)], return_exceptions=True))
 
         rec = self.store.read_forecasts().records[0]
         self.assertEqual(rec.status, "ok")
@@ -808,14 +834,14 @@ class TestRoboBotRobustness(_IsolatedBotTest):
                 )
                 err.status_code = 429
                 raise err
-            err = litellm.ServiceUnavailableError(
-                message="503", model=model, llm_provider="gemini"
-            )
+            err = litellm.ServiceUnavailableError(message="503", model=model, llm_provider="gemini")
             err.status_code = 503
             raise err
 
         with (
-            patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=permanent_outage),
+            patch(
+                "forecasting_tools.ai_models.general_llm.acompletion", side_effect=permanent_outage
+            ),
             patch("requests.post", return_value=_fake_http(200)) as post_mock,
         ):
             res = asyncio.run(
@@ -831,11 +857,14 @@ class TestRoboBotRobustness(_IsolatedBotTest):
 
     def test_rounds_stop_when_3_members_succeed(self) -> None:
         import litellm
+
         from forecast_log.recorder import _current_member_capture
 
         bot, fc = self._make_bot(publish=True, predictions_per_question=5)
 
-        async def three_ok_two_dead(*, model: str, messages: list[dict[str, str]], **kwargs: Any) -> ModelResponse:
+        async def three_ok_two_dead(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
             prompt = messages[0]["content"]
             m_cap = _current_member_capture.get()
             if m_cap is not None and m_cap.member_index >= 3:
@@ -849,7 +878,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             return _make_response("Probability: 62%", model=model)
 
         with (
-            patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=three_ok_two_dead),
+            patch(
+                "forecasting_tools.ai_models.general_llm.acompletion", side_effect=three_ok_two_dead
+            ),
             patch("requests.post", return_value=_fake_http(200)) as post_mock,
         ):
             reports = asyncio.run(bot.forecast_questions([_make_binary(952, 1952)]))
@@ -871,7 +902,9 @@ class TestRoboBotRobustness(_IsolatedBotTest):
         q_long = _make_binary(953, 1953)
         q_long.background_info = long_bg
 
-        async def slow_recovery_31b(*, model: str, messages: list[dict[str, str]], **kwargs: Any) -> ModelResponse:
+        async def slow_recovery_31b(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
             prompt = messages[0]["content"]
             if "data analyst" in prompt:
                 return _make_response('{"prediction_in_decimal": 0.51}', model=model)
@@ -884,13 +917,13 @@ class TestRoboBotRobustness(_IsolatedBotTest):
                     raise err
                 await fc.sleep(40.0)
                 return _make_response("Probability: 51%", model=model)
-            err = litellm.ServiceUnavailableError(
-                message="503", model=model, llm_provider="other"
-            )
+            err = litellm.ServiceUnavailableError(message="503", model=model, llm_provider="other")
             err.status_code = 503
             raise err
 
-        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=slow_recovery_31b):
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=slow_recovery_31b
+        ):
             reports = asyncio.run(bot.forecast_questions([q_long]))
 
         self.assertEqual(len(reports), 1)

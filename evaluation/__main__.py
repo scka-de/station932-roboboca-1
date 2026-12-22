@@ -3,9 +3,9 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from datetime import datetime, timezone
+from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Sequence
 
 import dotenv
 from forecasting_tools.helpers.metaculus_client import MetaculusClient
@@ -84,7 +84,7 @@ def _run_fetch(args: argparse.Namespace) -> int:
             forecasts_res.records,
             resolutions_path,
             account=args.account,
-            now=datetime.now(timezone.utc),
+            now=datetime.now(UTC),
             max_posts=args.max_posts,
         )
     except OSError as exc:
@@ -134,7 +134,7 @@ def _run_score(args: argparse.Namespace) -> int:
         if args.variant is None or r.variant == args.variant
     }
     look_entry = {
-        "at": datetime.now(timezone.utc).isoformat(),
+        "at": datetime.now(UTC).isoformat(),
         "command": "score",
         "variant": args.variant,
         "spec_name": None,

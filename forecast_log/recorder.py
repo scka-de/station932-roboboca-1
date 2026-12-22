@@ -12,11 +12,12 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Literal, Sequence, overload
+from typing import Any, Literal, overload
 
 from forecasting_tools.ai_models.general_llm import GeneralLlm
 from forecasting_tools.ai_models.resource_managers.monetary_cost_manager import (
@@ -59,7 +60,7 @@ _MAX_CALL_ERROR_CHARS = 500
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _format_error(exc: BaseException, *, max_chars: int = _MAX_ERROR_CHARS) -> str:
@@ -208,9 +209,7 @@ class _MemberCapture:
 _current_tournament: ContextVar[_TournamentContext | None] = ContextVar(
     "_current_tournament", default=None
 )
-_current_run: ContextVar[_RunContext | None] = ContextVar(
-    "_current_run", default=None
-)
+_current_run: ContextVar[_RunContext | None] = ContextVar("_current_run", default=None)
 _current_question_capture: ContextVar[_QuestionCapture | None] = ContextVar(
     "_current_question_capture", default=None
 )
@@ -291,9 +290,7 @@ def note_member_retry(error: BaseException) -> None:
 class RecordingMetaculusClient(MetaculusClient):
     """MetaculusClient subclass that records forecast and comment posts in the active capture."""
 
-    def _post_question_prediction(
-        self, question_id: int, forecast_payload: dict
-    ) -> None:
+    def _post_question_prediction(self, question_id: int, forecast_payload: dict) -> None:
         capture = _current_question_capture.get()
         if capture is None:
             super()._post_question_prediction(question_id, forecast_payload)
@@ -414,14 +411,10 @@ class RecordingMetaculusClient(MetaculusClient):
 class RecordingLlm(GeneralLlm):
     """GeneralLlm subclass that saves raw replies into the active member capture."""
 
-    async def invoke(
-        self, prompt: Any, system_prompt: str | None = None
-    ) -> str:
+    async def invoke(self, prompt: Any, system_prompt: str | None = None) -> str:
         reply = await super().invoke(prompt, system_prompt=system_prompt)
         capture = _current_member_capture.get()
-        if capture is not None and (
-            capture.default_llm is None or self is capture.default_llm
-        ):
+        if capture is not None and (capture.default_llm is None or self is capture.default_llm):
             capture.got_llm_reply = True
             capture.last_reply = reply
             try:
@@ -459,20 +452,17 @@ class ForecastLogMixin:
         extra_sources: Sequence[Path] = (),
     ) -> None:
         if not isinstance(variant, str) or not _SLUG_RE.fullmatch(variant):
-            raise ValueError(
-                f"Invalid variant slug {variant!r}: must match [a-z0-9-]+"
-            )
+            raise ValueError(f"Invalid variant slug {variant!r}: must match [a-z0-9-]+")
         if not isinstance(account, str) or not _SLUG_RE.fullmatch(account):
-            raise ValueError(
-                f"Invalid account slug {account!r}: must match [a-z0-9-]+"
-            )
+            raise ValueError(f"Invalid account slug {account!r}: must match [a-z0-9-]+")
         default_llm = self._llms.get("default")  # type: ignore[attr-defined]
         if not isinstance(default_llm, RecordingLlm):
             raise TypeError(
                 "The 'default' LLM must be a RecordingLlm instance to enable forecast logging"
             )
         if self.publish_reports_to_metaculus and not isinstance(  # type: ignore[attr-defined]
-            self.metaculus_client, RecordingMetaculusClient  # type: ignore[attr-defined]
+            self.metaculus_client,
+            RecordingMetaculusClient,  # type: ignore[attr-defined]
         ):
             raise TypeError(
                 "metaculus_client must be a RecordingMetaculusClient when publishing is enabled"
@@ -505,9 +495,7 @@ class ForecastLogMixin:
     ) -> None:
         self.log_failures += 1
         try:
-            payload_str = json.dumps(
-                redact_json(payload), ensure_ascii=False, allow_nan=False
-            )
+            payload_str = json.dumps(redact_json(payload), ensure_ascii=False, allow_nan=False)
         except Exception:
             payload_str = redact(repr(payload))
         err_str = _format_error(error) if isinstance(error, BaseException) else redact(str(error))
@@ -570,9 +558,7 @@ class ForecastLogMixin:
             "llms": self.make_llm_dict(),  # type: ignore[attr-defined]
         }
 
-    def _safe_build_config_and_hash(
-        self, run_id: str | None
-    ) -> tuple[dict[str, Any], str]:
+    def _safe_build_config_and_hash(self, run_id: str | None) -> tuple[dict[str, Any], str]:
         try:
             config = self._build_log_config()
             cfg_hash = config_hash(config)
@@ -620,11 +606,7 @@ class ForecastLogMixin:
                         candidate_paths.add(path.resolve())
 
             for extra in self._forecast_log_extra_sources:
-                resolved = (
-                    extra.resolve()
-                    if extra.is_absolute()
-                    else (repo_root / extra).resolve()
-                )
+                resolved = extra.resolve() if extra.is_absolute() else (repo_root / extra).resolve()
                 candidate_paths.add(resolved)
 
             selected: dict[str, Path] = {}
@@ -718,9 +700,7 @@ class ForecastLogMixin:
             _TournamentContext(run_id=run_id, tournament_id=tournament_id)
         )
         try:
-            return await self.forecast_questions(
-                questions, return_exceptions=return_exceptions
-            )
+            return await self.forecast_questions(questions, return_exceptions=return_exceptions)
         finally:
             _current_tournament.reset(token)
 
@@ -842,9 +822,7 @@ class ForecastLogMixin:
                     raise item
         return results
 
-    async def _run_individual_question(
-        self, question: MetaculusQuestion
-    ) -> ForecastReport:
+    async def _run_individual_question(self, question: MetaculusQuestion) -> ForecastReport:
         if not self._forecast_log_enabled or self._forecast_log_store is None:
             return await super()._run_individual_question(question)  # type: ignore[misc]
 
@@ -924,11 +902,7 @@ class ForecastLogMixin:
                 _current_question_capture.reset(token)
 
         finished_at = _utc_now_iso()
-        cost_usd = (
-            float(cost_manager.current_usage)
-            if cost_manager.current_usage > 0
-            else None
-        )
+        cost_usd = float(cost_manager.current_usage) if cost_manager.current_usage > 0 else None
 
         publish = bool(self.publish_reports_to_metaculus)  # type: ignore[attr-defined]
         is_conditional = isinstance(question, ConditionalQuestion)
@@ -939,9 +913,7 @@ class ForecastLogMixin:
                 payload = q_capture.posted_payloads[-1][1]
             elif q_capture.aggregated_prediction is not None:
                 try:
-                    payload = prediction_to_payload(
-                        q_capture.aggregated_prediction, question
-                    )
+                    payload = prediction_to_payload(q_capture.aggregated_prediction, question)
                 except Exception as exc:
                     self._record_log_failure(
                         run_id=run_ctx.run_id,
@@ -1106,9 +1078,7 @@ class ForecastLogMixin:
         try:
             raw_researcher = self.get_llm("researcher")  # type: ignore[attr-defined]
             researcher_name = (
-                GeneralLlm.to_model_name(raw_researcher)
-                if raw_researcher is not None
-                else "None"
+                GeneralLlm.to_model_name(raw_researcher) if raw_researcher is not None else "None"
             )
         except Exception as exc:
             researcher_name = "unknown"
@@ -1207,9 +1177,7 @@ class ForecastLogMixin:
             elapsed = time.monotonic() - t0
             try:
                 error_stage = "after_llm" if m_capture.got_llm_reply else "llm"
-                reasoning_sha = (
-                    m_capture.last_reply_sha256 if m_capture.got_llm_reply else None
-                )
+                reasoning_sha = m_capture.last_reply_sha256 if m_capture.got_llm_reply else None
                 q_capture.members.append(
                     MemberEntry(
                         status="error",

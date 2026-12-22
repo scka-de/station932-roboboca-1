@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Mapping, Sequence
 
 
 @dataclass(frozen=True)
@@ -134,25 +134,25 @@ def check_models(
         if role == "researcher":
             for model in models:
                 if model != RESEARCHER:
-                    problems.append(
-                        f"researcher must be {RESEARCHER!r}, got {model!r}"
-                    )
+                    problems.append(f"researcher must be {RESEARCHER!r}, got {model!r}")
             continue
 
         for model in models:
             if not is_free_model(model):
-                problems.append(
-                    f"model {model!r} for role {role!r} is not an allowed free model"
-                )
+                problems.append(f"model {model!r} for role {role!r} is not an allowed free model")
             if model.startswith("gemini/"):
-                if not environ.get("GEMINI_API_KEY", "").strip():
-                    if "GEMINI_API_KEY" not in missing_keys_reported:
-                        missing_keys_reported.add("GEMINI_API_KEY")
-                        problems.append("missing provider key GEMINI_API_KEY")
-            elif model.startswith("openrouter/"):
-                if not environ.get("OPENROUTER_API_KEY", "").strip():
-                    if "OPENROUTER_API_KEY" not in missing_keys_reported:
-                        missing_keys_reported.add("OPENROUTER_API_KEY")
-                        problems.append("missing provider key OPENROUTER_API_KEY")
+                if (
+                    not environ.get("GEMINI_API_KEY", "").strip()
+                    and "GEMINI_API_KEY" not in missing_keys_reported
+                ):
+                    missing_keys_reported.add("GEMINI_API_KEY")
+                    problems.append("missing provider key GEMINI_API_KEY")
+            elif (
+                model.startswith("openrouter/")
+                and not environ.get("OPENROUTER_API_KEY", "").strip()
+                and "OPENROUTER_API_KEY" not in missing_keys_reported
+            ):
+                missing_keys_reported.add("OPENROUTER_API_KEY")
+                problems.append("missing provider key OPENROUTER_API_KEY")
 
     return problems

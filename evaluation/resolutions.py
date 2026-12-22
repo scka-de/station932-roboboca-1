@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -113,11 +113,11 @@ def _optional_range_bound(value: Any) -> float | None:
             return None
         try:
             return float(text)
-        except ValueError:
+        except ValueError as err:
             dt = parse_utc_datetime(text)
             if dt is not None:
                 return dt.timestamp()
-            raise ValueError(f"Unparseable range bound: {value!r}")
+            raise ValueError(f"Unparseable range bound: {value!r}") from err
     raise ValueError(f"Unsupported range bound type: {type(value).__name__}")
 
 
@@ -157,9 +157,7 @@ def _question_to_resolution_record(
         resolved_at = format_utc_iso(q_json.get("actual_resolve_time"))
 
     my_forecasts = q_json.get("my_forecasts")
-    raw_score_data = (
-        my_forecasts.get("score_data") if isinstance(my_forecasts, dict) else None
-    )
+    raw_score_data = my_forecasts.get("score_data") if isinstance(my_forecasts, dict) else None
     score_data = dict(raw_score_data) if isinstance(raw_score_data, dict) else {}
 
     assert question.id_of_question is not None
@@ -193,11 +191,7 @@ def fetch_resolutions(
     """Fetch due posts for logged questions of `account` and append ResolutionRecord rows."""
     if max_posts < 0:
         raise ValueError(f"max_posts must be >= 0, got {max_posts}")
-    now_utc = (
-        now.replace(tzinfo=timezone.utc)
-        if now.tzinfo is None
-        else now.astimezone(timezone.utc)
-    )
+    now_utc = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
     pulled_at_iso = now_utc.isoformat()
 
     existing = read_jsonl(path, ResolutionRecord.from_json_dict)
@@ -224,7 +218,7 @@ def fetch_resolutions(
             closed_qids_by_post.setdefault(rec.post_id, set()).add(rec.question_id)
 
     due_posts: list[tuple[int, datetime, int]] = []
-    min_dt = datetime.min.replace(tzinfo=timezone.utc)
+    min_dt = datetime.min.replace(tzinfo=UTC)
 
     for post_id, closed_qids in closed_qids_by_post.items():
         due_qids: list[int] = []
@@ -240,8 +234,7 @@ def fetch_resolutions(
             sort_key = (0, min_dt, post_id)
         else:
             oldest_pull = min(
-                parse_utc_datetime(latest[(qid, account)].pulled_at) or min_dt
-                for qid in due_qids
+                parse_utc_datetime(latest[(qid, account)].pulled_at) or min_dt for qid in due_qids
             )
             sort_key = (1, oldest_pull, post_id)
         due_posts.append(sort_key)
@@ -278,7 +271,7 @@ def fetch_resolutions(
                 )
                 rows_to_write.append(row)
                 seen_qids.add(row.question_id)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - isolate per-post fetch or parse errors
             errors[post_id] = f"{type(exc).__name__}: {exc}"
             continue
 

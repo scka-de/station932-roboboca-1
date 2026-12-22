@@ -185,7 +185,9 @@ class TestScoreReport(unittest.TestCase):
         resolutions = [
             _make_resolution(1, status="annulled", resolution="annulled"),
             _make_resolution(2, status="hidden", resolution=None),
-            _make_resolution(3, status="resolved", resolution="5", range_lower=4.0, range_upper=6.0),
+            _make_resolution(
+                3, status="resolved", resolution="5", range_lower=4.0, range_upper=6.0
+            ),
         ]
         text = score_report(forecasts, load_latest(resolutions), variant=None)
         self.assertIn("annulled=1", text)
@@ -242,9 +244,7 @@ class TestScoreReport(unittest.TestCase):
             resolution="yes",
             score_data={},
         )
-        text_second = score_report(
-            [f_second], load_latest([r_main, r_second]), variant=None
-        )
+        text_second = score_report([f_second], load_latest([r_main, r_second]), variant=None)
         self.assertIn("Official weighted spot peer sum: no data", text_second)
         self.assertNotIn("99.0", text_second)
         self.assertIn("| n/a |", text_second)
@@ -272,9 +272,7 @@ class TestScoreReport(unittest.TestCase):
             resolution="yes",
             score_data={"spot_peer_score": 15.0, "spot_baseline_score": 60.0},
         )
-        text_main = score_report(
-            [f_dup1, f_dup2], load_latest([r_mismatch]), variant=None
-        )
+        text_main = score_report([f_dup1, f_dup2], load_latest([r_mismatch]), variant=None)
         self.assertIn("WARNING: question 21 (account=main) has 2 submitted records", text_main)
         self.assertIn("Official weighted spot peer sum: 15.0000", text_main)
         self.assertIn("WARNING: baseline self-check max_abs_diff", text_main)
@@ -451,10 +449,7 @@ class TestCliStage1(unittest.TestCase):
         self.assertIn("[1]", err.getvalue())
         self.assertIn("67.8072", out.getvalue())
 
-        looks = [
-            json.loads(line)
-            for line in looks_path.read_text(encoding="utf-8").splitlines()
-        ]
+        looks = [json.loads(line) for line in looks_path.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(looks), 1)
         self.assertEqual(looks[0]["command"], "score")
         self.assertEqual(looks[0]["n_questions"], 1)

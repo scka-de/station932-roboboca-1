@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from evaluation.records import ResolutionRecord, parse_utc_datetime
@@ -33,11 +33,7 @@ class _ScoredRow:
 
 
 def _is_finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and math.isfinite(value)
-    )
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 def forecast_time(record: ForecastRecord) -> datetime | None:
@@ -47,26 +43,18 @@ def forecast_time(record: ForecastRecord) -> datetime | None:
     return parse_utc_datetime(record.predicted_at)
 
 
-def question_cutoff(
-    record: ForecastRecord, resolution: ResolutionRecord | None
-) -> datetime | None:
+def question_cutoff(record: ForecastRecord, resolution: ResolutionRecord | None) -> datetime | None:
     """Spot-scoring cutoff for a question: earlier of spot time and actual_close_time."""
     open_dt = parse_utc_datetime(record.question.get("open_time"))
     actual_close = (
-        parse_utc_datetime(resolution.actual_close_time)
-        if resolution is not None
-        else None
+        parse_utc_datetime(resolution.actual_close_time) if resolution is not None else None
     )
     scheduled_close = parse_utc_datetime(record.question.get("close_time"))
     spot_scoring = (
-        parse_utc_datetime(resolution.spot_scoring_time)
-        if resolution is not None
-        else None
+        parse_utc_datetime(resolution.spot_scoring_time) if resolution is not None else None
     )
     cp_reveal = (
-        parse_utc_datetime(resolution.cp_reveal_time)
-        if resolution is not None
-        else None
+        parse_utc_datetime(resolution.cp_reveal_time) if resolution is not None else None
     ) or parse_utc_datetime(record.question.get("cp_reveal_time"))
 
     if spot_scoring is not None:
@@ -83,9 +71,7 @@ def question_cutoff(
     return spot or actual_close
 
 
-def _is_before_cutoff(
-    record: ForecastRecord, resolution: ResolutionRecord | None
-) -> bool:
+def _is_before_cutoff(record: ForecastRecord, resolution: ResolutionRecord | None) -> bool:
     ft = forecast_time(record)
     if ft is None:
         return False
@@ -96,7 +82,7 @@ def _is_before_cutoff(
 
 
 def _rec_sort_key(record: ForecastRecord) -> tuple[datetime, str]:
-    min_dt = datetime.min.replace(tzinfo=timezone.utc)
+    min_dt = datetime.min.replace(tzinfo=UTC)
     ft = forecast_time(record) or parse_utc_datetime(record.finished_at) or min_dt
     return (ft, record.finished_at)
 
@@ -143,9 +129,7 @@ def score_report(
     ]
 
     filtered = (
-        [r for r in forecasts if r.variant == variant]
-        if variant is not None
-        else list(forecasts)
+        [r for r in forecasts if r.variant == variant] if variant is not None else list(forecasts)
     )
     if not filtered:
         if dup_warnings:
@@ -242,9 +226,7 @@ def _render_group(
             unscorable_counts["late"] = unscorable_counts.get("late", 0) + 1
             continue
 
-        valid_submitted = [
-            r for r in intime_submitted if _record_payload_state(r) == "valid"
-        ]
+        valid_submitted = [r for r in intime_submitted if _record_payload_state(r) == "valid"]
         valid_dry = [r for r in intime_dry if _record_payload_state(r) == "valid"]
 
         if valid_submitted:
@@ -258,15 +240,11 @@ def _render_group(
             continue
 
         if selected.question_type not in SCORABLE_TYPES:
-            unscorable_counts["unsupported_type"] = (
-                unscorable_counts.get("unsupported_type", 0) + 1
-            )
+            unscorable_counts["unsupported_type"] = unscorable_counts.get("unsupported_type", 0) + 1
             continue
 
         if res is None:
-            unscorable_counts["not_resolved"] = (
-                unscorable_counts.get("not_resolved", 0) + 1
-            )
+            unscorable_counts["not_resolved"] = unscorable_counts.get("not_resolved", 0) + 1
             continue
 
         try:
@@ -348,12 +326,8 @@ def _render_group(
     check_rows = [r for r in scored_rows if r.official_spot_baseline is not None]
     if check_rows:
         our_mean = sum(r.baseline for r in check_rows) / len(check_rows)
-        their_mean = sum(r.official_spot_baseline or 0.0 for r in check_rows) / len(
-            check_rows
-        )
-        max_diff = max(
-            abs(r.baseline - (r.official_spot_baseline or 0.0)) for r in check_rows
-        )
+        their_mean = sum(r.official_spot_baseline or 0.0 for r in check_rows) / len(check_rows)
+        max_diff = max(abs(r.baseline - (r.official_spot_baseline or 0.0)) for r in check_rows)
         lines.append(
             f"Self-check (n={len(check_rows)}): ours={our_mean:.4f} metaculus={their_mean:.4f} "
             f"max_abs_diff={max_diff:.4f}"
@@ -365,9 +339,7 @@ def _render_group(
 
     # Binary diagnostics
     binary_pairs = [
-        (r.p_yes, r.happened)
-        for r in scored_rows
-        if r.p_yes is not None and r.happened is not None
+        (r.p_yes, r.happened) for r in scored_rows if r.p_yes is not None and r.happened is not None
     ]
     if binary_pairs:
         brier_mean = sum(brier(p, y) for p, y in binary_pairs) / len(binary_pairs)
@@ -384,9 +356,7 @@ def _render_group(
 
     # Worst table
     if worst > 0:
-        worst_rows = sorted(scored_rows, key=lambda r: (r.baseline, r.record.question_id))[
-            :worst
-        ]
+        worst_rows = sorted(scored_rows, key=lambda r: (r.baseline, r.record.question_id))[:worst]
         lines.append(f"Worst {len(worst_rows)}:")
         lines.append(
             "  question_id | type | p | baseline | spot_peer | members | mark | record_id | research_hashes | reasoning_hashes"
@@ -394,19 +364,11 @@ def _render_group(
         for row in worst_rows:
             rec = row.record
             peer_str = (
-                f"{row.official_spot_peer:.4f}"
-                if row.official_spot_peer is not None
-                else "n/a"
+                f"{row.official_spot_peer:.4f}" if row.official_spot_peer is not None else "n/a"
             )
             members_str = f"{rec.members_used}/{rec.members_configured}"
-            mark = (
-                "0.5!"
-                if (row.p_yes is not None and abs(row.p_yes - 0.5) < 1e-12)
-                else ""
-            )
-            res_hashes = _format_hashes(
-                [e.text_sha256 for e in rec.research if e.text_sha256]
-            )
+            mark = "0.5!" if (row.p_yes is not None and abs(row.p_yes - 0.5) < 1e-12) else ""
+            res_hashes = _format_hashes([e.text_sha256 for e in rec.research if e.text_sha256])
             reason_hashes = _format_hashes(
                 [m.reasoning_sha256 for m in rec.members if m.reasoning_sha256]
             )

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import requests
 from forecasting_tools.ai_models.ai_utils.response_types import TextTokenCostResponse
@@ -20,7 +20,6 @@ from forecasting_tools.data_models.forecast_report import ReasonedPrediction
 from forecasting_tools.data_models.questions import (
     BinaryQuestion,
     ConditionalQuestion,
-    MetaculusQuestion,
 )
 from forecasting_tools.helpers.metaculus_client import MetaculusClient
 
@@ -112,9 +111,7 @@ class _IsolatedTestCase(unittest.TestCase):
         self._env_patch.start()
         self._connect_patch = patch.object(socket.socket, "connect", _block_network)
         self._connect_patch.start()
-        self._connect_ex_patch = patch.object(
-            socket.socket, "connect_ex", _block_network
-        )
+        self._connect_ex_patch = patch.object(socket.socket, "connect_ex", _block_network)
         self._connect_ex_patch.start()
         self._tmpdir = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self._tmpdir.name)
@@ -138,7 +135,9 @@ class _IsolatedTestCase(unittest.TestCase):
         return {
             "default": default_cls(model="test/fake-model", temperature=0.2, allowed_tries=1),
             "parser": GeneralLlm(model="test/fake-parser", temperature=0.0, allowed_tries=1),
-            "summarizer": GeneralLlm(model="test/fake-summarizer", temperature=0.0, allowed_tries=1),
+            "summarizer": GeneralLlm(
+                model="test/fake-summarizer", temperature=0.0, allowed_tries=1
+            ),
             "researcher": "no_research",
         }
 
@@ -220,9 +219,7 @@ class TestEnableValidation(_IsolatedTestCase):
                 self.store, variant="variant-a", run_label="test", account="Bad User"
             )
         with self.assertRaises(ValueError):
-            bot.enable_forecast_log(
-                self.store, variant="variant-a\n", run_label="test"
-            )
+            bot.enable_forecast_log(self.store, variant="variant-a\n", run_label="test")
         with self.assertRaises(ValueError):
             bot.enable_forecast_log(
                 self.store, variant="variant-a", run_label="test", account="main\n"
@@ -297,11 +294,9 @@ class TestForecastLogMixin(_IsolatedTestCase):
             metaculus_client=self._make_client(),
         )
         bot.enable_forecast_log(self.store, variant="variant-a", run_label="test")
-        with self.assertRaises(BaseException):
+        with self.assertRaises(ExceptionGroup):
             asyncio.run(
-                bot.forecast_questions(
-                    [_make_binary_question(102, 202)], return_exceptions=False
-                )
+                bot.forecast_questions([_make_binary_question(102, 202)], return_exceptions=False)
             )
 
         records = self.store.read_forecasts().records
@@ -333,9 +328,7 @@ class TestForecastLogMixin(_IsolatedTestCase):
 
         with patch("requests.post", return_value=_fake_http_response(400, "invalid")):
             results = asyncio.run(
-                bot.forecast_questions(
-                    [_make_binary_question(103, 203)], return_exceptions=True
-                )
+                bot.forecast_questions([_make_binary_question(103, 203)], return_exceptions=True)
             )
         self.assertIsInstance(results[0], BaseException)
         rec = self.store.read_forecasts().records[0]
@@ -370,9 +363,7 @@ class TestForecastLogMixin(_IsolatedTestCase):
         )
         with patch("requests.post", side_effect=lambda *a, **kw: next(responses)):
             results = asyncio.run(
-                bot.forecast_questions(
-                    [_make_binary_question(104, 204)], return_exceptions=True
-                )
+                bot.forecast_questions([_make_binary_question(104, 204)], return_exceptions=True)
             )
         self.assertIsInstance(results[0], BaseException)
         rec = self.store.read_forecasts().records[0]
@@ -440,7 +431,7 @@ class TestForecastLogMixin(_IsolatedTestCase):
         asyncio.run(bot.forecast_questions([q_skipped, q_open]))
 
         events = self.store.read_events().records
-        started = [e for e in events if e.event == "run_started"][0]
+        started = next(e for e in events if e.event == "run_started")
         self.assertEqual(started.data["skipped_question_ids"], [401])
         self.assertEqual(started.data["question_ids"], [402])
 
@@ -501,9 +492,7 @@ class TestForecastLogMixin(_IsolatedTestCase):
             patch("main.structure_output", side_effect=ValueError("unparseable")),
         ):
             results = asyncio.run(
-                bot.forecast_questions(
-                    [_make_binary_question(420, 520)], return_exceptions=True
-                )
+                bot.forecast_questions([_make_binary_question(420, 520)], return_exceptions=True)
             )
         self.assertIsInstance(results[0], BaseException)
         rec = self.store.read_forecasts().records[0]
@@ -538,9 +527,7 @@ class TestForecastLogMixin(_IsolatedTestCase):
 
         with patch.object(GeneralLlm, "_mockable_direct_call_to_model", new=failing_direct_call):
             results = asyncio.run(
-                bot.forecast_questions(
-                    [_make_binary_question(421, 521)], return_exceptions=True
-                )
+                bot.forecast_questions([_make_binary_question(421, 521)], return_exceptions=True)
             )
         self.assertIsInstance(results[0], BaseException)
         rec = self.store.read_forecasts().records[0]
@@ -631,7 +618,7 @@ class TestForecastLogMixin(_IsolatedTestCase):
 
         q_fail = _make_binary_question(440, 540)
         q_slow = _make_binary_question(441, 541)
-        with self.assertRaises(BaseException):
+        with self.assertRaises(ExceptionGroup):
             asyncio.run(bot.forecast_questions([q_fail, q_slow], return_exceptions=False))
 
         records = self.store.read_forecasts().records
@@ -640,7 +627,7 @@ class TestForecastLogMixin(_IsolatedTestCase):
         self.assertEqual(by_qid[440].status, "failed")
         self.assertEqual(by_qid[441].status, "ok")
 
-        finished = [e for e in self.store.read_events().records if e.event == "run_finished"][0]
+        finished = next(e for e in self.store.read_events().records if e.event == "run_finished")
         self.assertEqual(finished.data["ok"], 1)
         self.assertEqual(finished.data["failed"], 1)
         self.assertEqual(finished.data["cancelled"], 0)
@@ -749,7 +736,7 @@ class TestForecastLogMixin(_IsolatedTestCase):
         self.assertEqual(len(reports), 1)
         self.assertEqual(bot.log_failures, 1)
         self.assertEqual(self.store.read_forecasts().records, [])
-        finished = [e for e in self.store.read_events().records if e.event == "run_finished"][0]
+        finished = next(e for e in self.store.read_events().records if e.event == "run_finished")
         self.assertEqual(finished.data["no_record"], 1)
 
     def test_source_hash_and_archived_sources(self) -> None:
@@ -770,7 +757,7 @@ class TestForecastLogMixin(_IsolatedTestCase):
         bot.enable_forecast_log(self.store, variant="variant-a", run_label="test")
         asyncio.run(bot.forecast_questions([_make_binary_question(460, 560)]))
 
-        started = [e for e in self.store.read_events().records if e.event == "run_started"][0]
+        started = next(e for e in self.store.read_events().records if e.event == "run_started")
         self.assertIsNotNone(started.data["source_hash"])
         self.assertEqual(len(started.data["source_hash"]), 12)
         sources = started.data["sources"]
@@ -820,7 +807,7 @@ class TestLoggingFaultTolerance(_IsolatedTestCase):
         self.assertGreaterEqual(bot.log_failures, 1)
         self.assertTrue(any("FORECAST_LOG_FAILURE" in line for line in logs.output))
 
-        started = [e for e in self.store.read_events().records if e.event == "run_started"][0]
+        started = next(e for e in self.store.read_events().records if e.event == "run_started")
         self.assertEqual(started.data["config_hash"], "unknown")
         self.assertIn("error", started.data["config"])
         rec = self.store.read_forecasts().records[0]
@@ -1005,7 +992,7 @@ class TestLoggingFaultTolerance(_IsolatedTestCase):
         self.assertEqual(post_mock.call_count, 2)
         self.assertGreaterEqual(bot.log_failures, 1)
         self.assertTrue(any("FORECAST_LOG_FAILURE" in line for line in logs.output))
-        started = [e for e in self.store.read_events().records if e.event == "run_started"][0]
+        started = next(e for e in self.store.read_events().records if e.event == "run_started")
         self.assertIsNone(started.data["source_hash"])
 
     def test_missing_git_keeps_source_hash_null_without_log_failure(self) -> None:
@@ -1020,7 +1007,7 @@ class TestLoggingFaultTolerance(_IsolatedTestCase):
         self.assertEqual(len(reports), 1)
         self.assertEqual(post_mock.call_count, 2)
         self.assertEqual(bot.log_failures, 0)
-        started = [e for e in self.store.read_events().records if e.event == "run_started"][0]
+        started = next(e for e in self.store.read_events().records if e.event == "run_started")
         self.assertIsNone(started.data["source_hash"])
         self.assertIsNone(started.data["code_version"])
         self.assertIsNone(started.data["code_dirty"])
@@ -1095,7 +1082,7 @@ class TestLoggingFaultTolerance(_IsolatedTestCase):
         self.assertEqual(len(reports), 1)
         self.assertEqual(seen_question_ids, [611])
 
-        started = [e for e in self.store.read_events().records if e.event == "run_started"][0]
+        started = next(e for e in self.store.read_events().records if e.event == "run_started")
         self.assertEqual(started.data["deferred_question_ids"], [999])
 
         rec = self.store.read_forecasts().records[0]

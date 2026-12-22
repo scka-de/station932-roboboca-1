@@ -4,7 +4,7 @@ import json
 import socket
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -87,16 +87,16 @@ def _make_api_question(
         },
     }
     if agg_score_data is not None:
-        q_json["aggregations"] = {
-            "recency_weighted": {"score_data": agg_score_data}
-        }
+        q_json["aggregations"] = {"recency_weighted": {"score_data": agg_score_data}}
     return BinaryQuestion(
         question_text=f"Q {question_id}",
         id_of_question=question_id,
         id_of_post=post_id,
-        state=QuestionState(api_status) if api_status in {"open", "closed", "resolved", "upcoming"} else QuestionState.OPEN,
+        state=QuestionState(api_status)
+        if api_status in {"open", "closed", "resolved", "upcoming"}
+        else QuestionState.OPEN,
         resolution_string=resolution,
-        actual_resolution_time=resolved_at or datetime(2027, 1, 2, 0, 0, tzinfo=timezone.utc),
+        actual_resolution_time=resolved_at or datetime(2027, 1, 2, 0, 0, tzinfo=UTC),
         api_json={"id": post_id, "question": q_json},
     )
 
@@ -106,9 +106,7 @@ class _FakeClient:
         self.responses = responses
         self.calls: list[tuple[int, str]] = []
 
-    def get_question_by_post_id(
-        self, post_id: int, group_question_mode: str = "exclude"
-    ) -> Any:
+    def get_question_by_post_id(self, post_id: int, group_question_mode: str = "exclude") -> Any:
         self.calls.append((post_id, group_question_mode))
         val = self.responses[post_id]
         if isinstance(val, Exception):
@@ -131,7 +129,7 @@ class TestResolutions(unittest.TestCase):
         self._connect.stop()
 
     def test_group_post_writes_only_logged_question_and_own_scores(self) -> None:
-        now = datetime(2027, 1, 3, 0, 0, tzinfo=timezone.utc)
+        now = datetime(2027, 1, 3, 0, 0, tzinfo=UTC)
         forecasts = [_make_forecast(101, 900, submit_status="submitted")]
         q_logged = _make_api_question(
             101,
@@ -165,7 +163,7 @@ class TestResolutions(unittest.TestCase):
         )
 
     def test_recheck_appends_row_and_picks_up_changed_resolution(self) -> None:
-        t1 = datetime(2027, 1, 3, 0, 0, tzinfo=timezone.utc)
+        t1 = datetime(2027, 1, 3, 0, 0, tzinfo=UTC)
         t2 = t1 + timedelta(days=8)
         t3 = t2 + timedelta(days=8)
         forecasts = [_make_forecast(201, 901)]
@@ -198,20 +196,24 @@ class TestResolutions(unittest.TestCase):
         self.assertEqual(latest[(201, "main")].resolution, "no")
 
     def test_submitted_without_score_data_stays_unsettled_and_rechecks_after_20h(self) -> None:
-        t1 = datetime(2027, 1, 3, 0, 0, tzinfo=timezone.utc)
+        t1 = datetime(2027, 1, 3, 0, 0, tzinfo=UTC)
         forecasts = [_make_forecast(301, 902, submit_status="submitted")]
         client1 = _FakeClient({902: _make_api_question(301, 902, my_score_data={})})
         fetch_resolutions(client1, forecasts, self.path, account="main", now=t1)
 
         # 10 hours later: not due yet
-        client_early = _FakeClient({902: _make_api_question(301, 902, my_score_data={"spot_peer_score": 5.0})})
+        client_early = _FakeClient(
+            {902: _make_api_question(301, 902, my_score_data={"spot_peer_score": 5.0})}
+        )
         s_early = fetch_resolutions(
             client_early, forecasts, self.path, account="main", now=t1 + timedelta(hours=10)
         )
         self.assertEqual(s_early.checked, 0)
 
         # 21 hours later: unsettled -> due, picks up score_data
-        client_late = _FakeClient({902: _make_api_question(301, 902, my_score_data={"spot_peer_score": 5.0})})
+        client_late = _FakeClient(
+            {902: _make_api_question(301, 902, my_score_data={"spot_peer_score": 5.0})}
+        )
         s_late = fetch_resolutions(
             client_late, forecasts, self.path, account="main", now=t1 + timedelta(hours=21)
         )
@@ -220,7 +222,7 @@ class TestResolutions(unittest.TestCase):
         self.assertEqual(latest[(301, "main")].score_data, {"spot_peer_score": 5.0})
 
     def test_ordering_cap_conditional_and_partial_errors(self) -> None:
-        now = datetime(2027, 1, 3, 0, 0, tzinfo=timezone.utc)
+        now = datetime(2027, 1, 3, 0, 0, tzinfo=UTC)
         forecasts = [
             _make_forecast(401, 911),
             _make_forecast(402, 912),
@@ -282,7 +284,7 @@ class TestResolutions(unittest.TestCase):
         self.assertEqual(chosen, r_visible)
 
     def test_conversion_error_on_bad_post_continues_to_good_post(self) -> None:
-        now = datetime(2027, 1, 3, 0, 0, tzinfo=timezone.utc)
+        now = datetime(2027, 1, 3, 0, 0, tzinfo=UTC)
         forecasts = [
             _make_forecast(601, 930),
             _make_forecast(602, 930),
@@ -304,7 +306,7 @@ class TestResolutions(unittest.TestCase):
         self.assertEqual([r.question_id for r in rows], [603])
 
     def test_iso_date_range_bounds_converted_to_unix_seconds(self) -> None:
-        now = datetime(2027, 1, 3, 0, 0, tzinfo=timezone.utc)
+        now = datetime(2027, 1, 3, 0, 0, tzinfo=UTC)
         forecasts = [_make_forecast(610, 932)]
         q = _make_api_question(610, 932, resolution="2027-01-02T00:00:00Z")
         q.api_json["question"]["resolution_lower_bound"] = "2027-01-01T00:00:00Z"
@@ -319,7 +321,7 @@ class TestResolutions(unittest.TestCase):
         self.assertEqual(rows[0].range_upper, 1799107200.0)
 
     def test_append_oserror_stops_fetch(self) -> None:
-        now = datetime(2027, 1, 3, 0, 0, tzinfo=timezone.utc)
+        now = datetime(2027, 1, 3, 0, 0, tzinfo=UTC)
         forecasts = [_make_forecast(620, 933)]
         client = _FakeClient({933: _make_api_question(620, 933)})
         with patch("evaluation.resolutions.append_jsonl", side_effect=OSError("disk full")):
@@ -327,7 +329,7 @@ class TestResolutions(unittest.TestCase):
                 fetch_resolutions(client, forecasts, self.path, account="main", now=now)
 
     def test_missing_logged_closed_question_reported_while_other_rows_written(self) -> None:
-        now = datetime(2027, 1, 3, 0, 0, tzinfo=timezone.utc)
+        now = datetime(2027, 1, 3, 0, 0, tzinfo=UTC)
         forecasts = [
             _make_forecast(630, 934),
             _make_forecast(631, 934),

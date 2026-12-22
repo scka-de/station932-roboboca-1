@@ -28,9 +28,7 @@ def _fake_response(
         return types.SimpleNamespace(choices=[])
     msg = types.SimpleNamespace(content=content, reasoning_content=reasoning_content)
     psf = (
-        {"native_finish_reason": native_finish_reason}
-        if native_finish_reason is not None
-        else None
+        {"native_finish_reason": native_finish_reason} if native_finish_reason is not None else None
     )
     choice = types.SimpleNamespace(
         message=msg,
@@ -47,7 +45,7 @@ class TestWaitSecondsAndHints(unittest.TestCase):
             [2.5, 5.0, 10.0, 20.0, 30.0],
         )
         upper = [wait_seconds(FailureKind.SERVER, a, None, 1.0 - 1e-12) for a in range(1, 6)]
-        for got, exp in zip(upper, [5.0, 10.0, 20.0, 40.0, 60.0]):
+        for got, exp in zip(upper, [5.0, 10.0, 20.0, 40.0, 60.0], strict=True):
             assert got is not None
             self.assertAlmostEqual(got, exp, delta=1e-6)
 
@@ -56,10 +54,8 @@ class TestWaitSecondsAndHints(unittest.TestCase):
             [wait_seconds(FailureKind.RATE_LIMIT, a, None, 0.0) for a in range(1, 4)],
             [10.0, 20.0, 30.0],
         )
-        upper = [
-            wait_seconds(FailureKind.RATE_LIMIT, a, None, 1.0 - 1e-12) for a in range(1, 4)
-        ]
-        for got, exp in zip(upper, [20.0, 40.0, 60.0]):
+        upper = [wait_seconds(FailureKind.RATE_LIMIT, a, None, 1.0 - 1e-12) for a in range(1, 4)]
+        for got, exp in zip(upper, [20.0, 40.0, 60.0], strict=True):
             assert got is not None
             self.assertAlmostEqual(got, exp, delta=1e-6)
 
@@ -159,7 +155,11 @@ class TestClassifyAndCheckReply(unittest.TestCase):
         self.assertEqual(ctx.exception.kind, FailureKind.EMPTY)
 
         with self.assertRaises(BadReply) as ctx:
-            check_reply(_fake_response(content="partial", finish_reason="stop", native_finish_reason="ERROR"))
+            check_reply(
+                _fake_response(
+                    content="partial", finish_reason="stop", native_finish_reason="ERROR"
+                )
+            )
         self.assertEqual(ctx.exception.kind, FailureKind.IN_BAND_ERROR)
 
         with self.assertRaises(BadReply) as ctx:

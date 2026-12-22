@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from unittest.mock import patch
 
 from forecasting_tools.data_models.binary_report import BinaryReport
@@ -83,10 +83,10 @@ class TestQuestionSnapshot(unittest.TestCase):
             group_question_option="Option 1",
             question_ids_of_group=[101, 102],
             question_weight=0.5,
-            open_time=datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc),
-            close_time=datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc),
-            cp_reveal_time=datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc),
-            scheduled_resolution_time=datetime(2026, 12, 2, 0, 0, tzinfo=timezone.utc),
+            open_time=datetime(2026, 12, 1, 12, 0, tzinfo=UTC),
+            close_time=datetime(2026, 12, 1, 15, 0, tzinfo=UTC),
+            cp_reveal_time=datetime(2026, 12, 1, 15, 0, tzinfo=UTC),
+            scheduled_resolution_time=datetime(2026, 12, 2, 0, 0, tzinfo=UTC),
             unit_of_measure=None,
             api_json={"secret_extra": "should_not_appear"},
             previous_forecasts=[],
@@ -111,8 +111,8 @@ class TestQuestionSnapshot(unittest.TestCase):
         self.assertEqual(mc_snap["options"], ["Z", "A", "M"])
         self.assertNotIn("lower_bound", mc_snap)
 
-        lb = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
-        ub = datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc)
+        lb = datetime(2026, 1, 1, 0, 0, tzinfo=UTC)
+        ub = datetime(2027, 1, 1, 0, 0, tzinfo=UTC)
         dq = DateQuestion(
             question_text="When?",
             lower_bound=lb,
@@ -136,9 +136,13 @@ class TestPayloadsAndMemberValues(unittest.TestCase):
         self.assertEqual(payload, {"probability_yes": 0.2})
 
         posted: list[dict] = []
-        client = MetaculusClient(token="fake", sleep_seconds_between_requests=0, sleep_jitter_seconds=0)
+        client = MetaculusClient(
+            token="fake", sleep_seconds_between_requests=0, sleep_jitter_seconds=0
+        )
         with (
-            patch.object(client, "_post_question_prediction", side_effect=lambda qid, p: posted.append(p)),
+            patch.object(
+                client, "_post_question_prediction", side_effect=lambda qid, p: posted.append(p)
+            ),
             patch.object(client, "post_question_comment"),
         ):
             report = BinaryReport(question=q, prediction=0.2, explanation="# Summary")
@@ -163,9 +167,13 @@ class TestPayloadsAndMemberValues(unittest.TestCase):
         self.assertEqual(payload, {"probability_yes_per_category": {"A": 0.7, "B": 0.3}})
 
         posted: list[dict] = []
-        client = MetaculusClient(token="fake", sleep_seconds_between_requests=0, sleep_jitter_seconds=0)
+        client = MetaculusClient(
+            token="fake", sleep_seconds_between_requests=0, sleep_jitter_seconds=0
+        )
         with (
-            patch.object(client, "_post_question_prediction", side_effect=lambda qid, p: posted.append(p)),
+            patch.object(
+                client, "_post_question_prediction", side_effect=lambda qid, p: posted.append(p)
+            ),
             patch.object(client, "post_question_comment"),
         ):
             report = MultipleChoiceReport(question=q, prediction=pred, explanation="# Summary")
@@ -193,9 +201,13 @@ class TestPayloadsAndMemberValues(unittest.TestCase):
         self.assertAlmostEqual(cdf[-1], 0.94910495, delta=1e-8)
 
         posted: list[dict] = []
-        client = MetaculusClient(token="fake", sleep_seconds_between_requests=0, sleep_jitter_seconds=0)
+        client = MetaculusClient(
+            token="fake", sleep_seconds_between_requests=0, sleep_jitter_seconds=0
+        )
         with (
-            patch.object(client, "_post_question_prediction", side_effect=lambda qid, p: posted.append(p)),
+            patch.object(
+                client, "_post_question_prediction", side_effect=lambda qid, p: posted.append(p)
+            ),
             patch.object(client, "post_question_comment"),
         ):
             report = NumericReport(question=q, prediction=agg, explanation="# Summary")
@@ -203,7 +215,16 @@ class TestPayloadsAndMemberValues(unittest.TestCase):
         self.assertEqual(posted, [payload])
         self.assertEqual(
             member_value(dist),
-            {"percentiles": [[0.1, 10.0], [0.2, 20.0], [0.4, 40.0], [0.6, 60.0], [0.8, 80.0], [0.9, 90.0]]},
+            {
+                "percentiles": [
+                    [0.1, 10.0],
+                    [0.2, 20.0],
+                    [0.4, 40.0],
+                    [0.6, 60.0],
+                    [0.8, 80.0],
+                    [0.9, 90.0],
+                ]
+            },
         )
 
     def test_discrete_payload_matches_library(self) -> None:
@@ -227,9 +248,13 @@ class TestPayloadsAndMemberValues(unittest.TestCase):
         self.assertAlmostEqual(cdf[-1], 0.94910495, delta=1e-8)
 
         posted: list[dict] = []
-        client = MetaculusClient(token="fake", sleep_seconds_between_requests=0, sleep_jitter_seconds=0)
+        client = MetaculusClient(
+            token="fake", sleep_seconds_between_requests=0, sleep_jitter_seconds=0
+        )
         with (
-            patch.object(client, "_post_question_prediction", side_effect=lambda qid, p: posted.append(p)),
+            patch.object(
+                client, "_post_question_prediction", side_effect=lambda qid, p: posted.append(p)
+            ),
             patch.object(client, "post_question_comment"),
         ):
             report = DiscreteReport(question=q, prediction=agg, explanation="# Summary")

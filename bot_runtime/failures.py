@@ -133,7 +133,7 @@ def check_reply(response: Any) -> None:
 
 def _parse_nonnegative_seconds(raw: str) -> float | None:
     text = raw.strip()
-    if text.endswith("s") or text.endswith("S"):
+    if text.endswith(("s", "S")):
         text = text[:-1].strip()
     try:
         value = float(text)

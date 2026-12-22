@@ -7,8 +7,10 @@ import logging
 import os
 import sys
 import time
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import dotenv
 
@@ -93,9 +95,8 @@ def _validate_args(args: argparse.Namespace) -> str | None:
             return "--publish cannot be used with --mode question"
         if not args.url:
             return "--url is required with --mode question"
-    elif args.mode == "test_questions":
-        if args.url is not None:
-            return "--url cannot be used with --mode test_questions"
+    elif args.mode == "test_questions" and args.url is not None:
+        return "--url cannot be used with --mode test_questions"
     return None
 
 
@@ -111,9 +112,7 @@ def _print_summary(
     records = [
         r for r in store.read_forecasts().records if run_id is not None and r.run_id == run_id
     ]
-    events = [
-        e for e in store.read_events().records if run_id is not None and e.run_id == run_id
-    ]
+    events = [e for e in store.read_events().records if run_id is not None and e.run_id == run_id]
     started = next((e for e in events if e.event == "run_started"), None)
     skipped_ids = started.data.get("skipped_question_ids", []) if started else []
     deferred_ids = started.data.get("deferred_question_ids", []) if started else []
@@ -128,21 +127,11 @@ def _print_summary(
         if rec.status != "ok":
             failed_count += 1
 
-        models_used = sorted(
-            {
-                m.model
-                for m in rec.members
-                if m.status == "ok" and m.model
-            }
-        )
+        models_used = sorted({m.model for m in rec.members if m.status == "ok" and m.model})
         if not models_used and rec.llm_calls:
-            models_used = sorted(
-                {c.model for c in rec.llm_calls if c.outcome == "ok"}
-            )
+            models_used = sorted({c.model for c in rec.llm_calls if c.outcome == "ok"})
         models_str = ",".join(models_used) if models_used else "none"
-        research_str = (
-            ",".join(r.status for r in rec.research) if rec.research else "none"
-        )
+        research_str = ",".join(r.status for r in rec.research) if rec.research else "none"
         degraded_str = ",".join(reasons) if reasons else "none"
         print(
             redact_fn(
@@ -211,8 +200,7 @@ def main(
 
     lock_path = Path(lock_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_file = open(lock_path, "a+", encoding="utf-8")
-    try:
+    with open(lock_path, "a+", encoding="utf-8") as lock_file:
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -242,9 +230,7 @@ def main(
 
             if args.mode == "test_questions":
                 reports = asyncio.run(
-                    bot.forecast_on_tournament(
-                        ALLOWED_TOURNAMENT_SLUG, return_exceptions=True
-                    )
+                    bot.forecast_on_tournament(ALLOWED_TOURNAMENT_SLUG, return_exceptions=True)
                 )
             else:
                 question = bot.metaculus_client.get_question_by_url(args.url)
@@ -264,9 +250,7 @@ def main(
                         file=sys.stderr,
                     )
                     return 2
-                reports = asyncio.run(
-                    bot.forecast_questions([question], return_exceptions=True)
-                )
+                reports = asyncio.run(bot.forecast_questions([question], return_exceptions=True))
 
             _print_summary(
                 store=store,
@@ -284,12 +268,8 @@ def main(
             print(redact(f"Run failed: {type(exc).__name__}: {exc}"), file=sys.stderr)
             return 1
         finally:
-            try:
+            with suppress(OSError):
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-            except OSError:
-                pass
-    finally:
-        lock_file.close()
 
 
 if __name__ == "__main__":

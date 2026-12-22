@@ -24,7 +24,7 @@ from bot_runtime.resilient_llm import (
     member_scope,
     question_scope,
 )
-from bot_runtime.settings import ModelLink, ROUND_WAITS_S
+from bot_runtime.settings import ROUND_WAITS_S, ModelLink
 
 
 def _block_network(*args: Any, **kwargs: Any) -> Any:
@@ -48,7 +48,7 @@ def _make_response(
         return resp
     msg = Message(role="assistant", content=content)
     if reasoning_content is not None:
-        setattr(msg, "reasoning_content", reasoning_content)
+        msg.reasoning_content = reasoning_content
     choice = Choices(message=msg, finish_reason=finish_reason, index=0)
     if native_finish_reason is not None:
         choice.provider_specific_fields = {"native_finish_reason": native_finish_reason}
@@ -110,9 +110,7 @@ def _links_3() -> tuple[ModelLink, ModelLink, ModelLink]:
 
 class _IsolatedLlmTest(unittest.TestCase):
     def setUp(self) -> None:
-        self._env = patch.dict(
-            os.environ, {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}, clear=True
-        )
+        self._env = patch.dict(os.environ, {"LITELLM_LOCAL_MODEL_COST_MAP": "True"}, clear=True)
         self._env.start()
         self._c1 = patch.object(socket.socket, "connect", _block_network)
         self._c2 = patch.object(socket.socket, "connect_ex", _block_network)
@@ -143,7 +141,9 @@ class TestResilientLlm(_IsolatedLlmTest):
                 raise err
             return _make_response("fallback answer", model=model)
 
-        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=fake_acompletion):
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=fake_acompletion
+        ):
             out = asyncio.run(llm.invoke("hi"))
 
         self.assertEqual(out, "fallback answer")
@@ -191,7 +191,9 @@ class TestResilientLlm(_IsolatedLlmTest):
                 return _make_response("cut", model=model, finish_reason="length")
             return _make_response("full", model=model, finish_reason="stop")
 
-        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=trunc_then_ok):
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=trunc_then_ok
+        ):
             self.assertEqual(asyncio.run(llm_warm.invoke("hi")), "full")
         self.assertEqual(calls_warm, ["gemini/gemma-4-31b-it", "gemini/gemma-4-31b-it"])
 
@@ -244,9 +246,7 @@ class TestResilientLlm(_IsolatedLlmTest):
 
         async def all_400(*, model: str, **kwargs: Any) -> ModelResponse:
             calls.append(model)
-            err = litellm.BadRequestError(
-                message="bad request", model=model, llm_provider="gemini"
-            )
+            err = litellm.BadRequestError(message="bad request", model=model, llm_provider="gemini")
             err.status_code = 400
             raise err
 
@@ -318,7 +318,9 @@ class TestResilientLlm(_IsolatedLlmTest):
             async def run_five() -> None:
                 await asyncio.gather(*(llm.invoke("hi") for _ in range(5)))
 
-            with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=fake_probe):
+            with patch(
+                "forecasting_tools.ai_models.general_llm.acompletion", side_effect=fake_probe
+            ):
                 asyncio.run(run_five())
             self.assertEqual(probe_calls.count("gemini/gemma-4-31b-it"), 1)
 
@@ -348,7 +350,9 @@ class TestResilientLlm(_IsolatedLlmTest):
             err.status_code = 503
             raise err
 
-        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=or_fails_31b_works):
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=or_fails_31b_works
+        ):
             out = asyncio.run(llm.invoke("hi"))
         self.assertEqual(out, "31b back!")
         self.assertEqual(calls[-1], "gemini/gemma-4-31b-it")
@@ -422,8 +426,12 @@ class TestResilientLlm(_IsolatedLlmTest):
         # Shared daily quota on OpenRouter skips other :free model, while Google 31b daily 429 does not skip 26b
         clock2 = FakeClock()
         pool2 = ModelPool(clock=clock2.now, sleep=clock2.sleep, random=lambda: 0.0)
-        or_31 = ModelLink("openrouter/google/gemma-4-31b-it:free", "openrouter:free", 120.0, 2, 3.5, None)
-        or_26 = ModelLink("openrouter/google/gemma-4-26b-a4b-it:free", "openrouter:free", 120.0, 2, 3.5, None)
+        or_31 = ModelLink(
+            "openrouter/google/gemma-4-31b-it:free", "openrouter:free", 120.0, 2, 3.5, None
+        )
+        or_26 = ModelLink(
+            "openrouter/google/gemma-4-26b-a4b-it:free", "openrouter:free", 120.0, 2, 3.5, None
+        )
         g_31, g_26, _ = _links_3()
 
         pool2.record_daily_quota(or_31)
@@ -526,9 +534,7 @@ class TestResilientLlm(_IsolatedLlmTest):
 
         async def all_400(*, model: str, **kwargs: Any) -> ModelResponse:
             calls.append(model)
-            err = litellm.BadRequestError(
-                message="bad request", model=model, llm_provider="gemini"
-            )
+            err = litellm.BadRequestError(message="bad request", model=model, llm_provider="gemini")
             err.status_code = 400
             raise err
 
@@ -591,7 +597,9 @@ class TestResilientLlm(_IsolatedLlmTest):
             with question_scope(1200.0, 150, clock=clock.now):
                 return await llm.invoke("hi")
 
-        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=timeout_then_slow_503):
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=timeout_then_slow_503
+        ):
             out = asyncio.run(run_it())
 
         self.assertEqual(out, "fallback ok")

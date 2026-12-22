@@ -1,0 +1,46 @@
+# Linter and formatter settings for our own code.
+# Check:  ruff check . && ruff format --check .
+# Fix:    ruff check --fix . && ruff format .
+
+target-version = "py311" # oldest version allowed in pyproject.toml
+line-length = 100
+
+# Files from the upstream template: never lint or reformat them, so upstream updates merge cleanly.
+extend-exclude = [
+    "*.md", # Ruff would also reformat Python examples inside Markdown
+    ".claude",
+    "bot_helpers.py",
+    "integrations",
+    "main.py",
+    "main_with_no_framework.py",
+]
+force-exclude = true # also when an editor passes one of these files by name
+
+[lint]
+# Listed one by one so that a new Ruff version does not change the rules by itself.
+select = [
+    "E4", "E7", "E9", # basic errors
+    "F",     # unused or undefined names
+    "W",     # whitespace
+    "I",     # import order
+    "UP",    # old Python syntax
+    "B",     # likely bugs
+    "BLE",   # "except Exception" that hides errors
+    "ASYNC", # mistakes in async code
+    "DTZ",   # dates without a timezone
+    "T10",   # forgotten breakpoints
+    "C4",    # simpler comprehensions
+    "SIM",   # simpler code
+    "PIE",   # unnecessary code
+    "RUF",   # Ruff's own checks, including unused "noqa"
+]
+ignore = [
+    "UP042", # StrEnum changes what str() returns, and these values are written to the log
+]
+
+[lint.per-file-ignores]
+# A failure while logging must never stop a forecast, so catching everything is intended here.
+# Elsewhere, justify each case on its line: "# noqa: BLE001 - reason".
+"forecast_log/recorder.py" = ["BLE001"]
+# Nested "with" blocks keep the patches and the assertion apart.
+"tests/**" = ["SIM117"]

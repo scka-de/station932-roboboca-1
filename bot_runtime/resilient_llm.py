@@ -5,11 +5,12 @@ import math
 import random as _random
 import time
 from collections import deque
-from contextlib import contextmanager
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Iterator, Sequence
+from datetime import UTC, datetime
+from typing import Any
 
 from forecasting_tools.ai_models.ai_utils.response_types import TextTokenCostResponse
 from forecasting_tools.ai_models.general_llm import GeneralLlm, ModelInputType
@@ -181,11 +182,7 @@ def estimate_prompt_tokens(prompt: ModelInputType) -> int:
     if isinstance(prompt, str):
         chars = len(prompt)
     elif isinstance(prompt, list):
-        chars = sum(
-            len(str(item.get("content", "")))
-            for item in prompt
-            if isinstance(item, dict)
-        )
+        chars = sum(len(str(item.get("content", ""))) for item in prompt if isinstance(item, dict))
     else:
         chars = len(str(prompt))
     return math.ceil(chars / 3)
@@ -242,14 +239,10 @@ class ModelPool:
         """Return True if the model or its limit group is currently skipped or being probed."""
         now = self.clock()
         group = self._group(link.limit_group)
-        if group.skip_until > 0.0:
-            if now < group.skip_until or group.probing:
-                return True
+        if group.skip_until > 0.0 and (now < group.skip_until or group.probing):
+            return True
         breaker = self._breaker(link.model)
-        if breaker.skip_until > 0.0:
-            if now < breaker.skip_until or breaker.probing:
-                return True
-        return False
+        return breaker.skip_until > 0.0 and (now < breaker.skip_until or breaker.probing)
 
     def _try_claim_probe(self, link: ModelLink) -> tuple[bool, bool, bool]:
         """Return (allowed, model_probe, group_probe) atomically without awaiting."""
@@ -275,9 +268,7 @@ class ModelPool:
             breaker.probing = True
         return True, model_probe, group_probe
 
-    def release_probe(
-        self, link: ModelLink, *, model_probe: bool, group_probe: bool
-    ) -> None:
+    def release_probe(self, link: ModelLink, *, model_probe: bool, group_probe: bool) -> None:
         if model_probe:
             self._breaker(link.model).probing = False
         if group_probe:
@@ -312,9 +303,7 @@ class ModelPool:
     ) -> None:
         now = self.clock()
         if kind == FailureKind.DAILY_QUOTA:
-            self.record_daily_quota(
-                link, model_probe=model_probe, group_probe=group_probe
-            )
+            self.record_daily_quota(link, model_probe=model_probe, group_probe=group_probe)
             return
         if group_probe:
             group = self._group(link.limit_group)
@@ -354,17 +343,12 @@ class ModelPool:
         async with group.lock:
             while True:
                 now = self.clock()
-                while (
-                    group.token_window
-                    and (now - group.token_window[0][0]) >= TOKEN_WINDOW_S
-                ):
+                while group.token_window and (now - group.token_window[0][0]) >= TOKEN_WINDOW_S:
                     group.token_window.popleft()
 
                 wait_interval = 0.0
                 if group.last_start is not None:
-                    wait_interval = max(
-                        0.0, (group.last_start + link.min_interval_s) - now
-                    )
+                    wait_interval = max(0.0, (group.last_start + link.min_interval_s) - now)
 
                 wait_tokens = 0.0
                 if link.tokens_per_minute is not None:
@@ -402,9 +386,7 @@ class ModelPool:
                     )
                 await self.sleep(wait)
 
-    async def run_with_timeout(
-        self, timeout_s: float, coro: Awaitable[Any]
-    ) -> Any:
+    async def run_with_timeout(self, timeout_s: float, coro: Awaitable[Any]) -> Any:
         """Run a coroutine bounded by timeout_s using asyncio.timeout or the injected sleep."""
         if timeout_s <= 0.0:
             if asyncio.iscoroutine(coro):
@@ -424,16 +406,12 @@ class ModelPool:
             )
             if call_task in done:
                 timer_task.cancel()
-                try:
+                with suppress(BaseException):
                     await timer_task
-                except BaseException:
-                    pass
                 return call_task.result()
             call_task.cancel()
-            try:
+            with suppress(BaseException):
                 await call_task
-            except BaseException:
-                pass
             raise TimeoutError(f"Attempt timed out after {timeout_s:.1f}s")
         except asyncio.CancelledError:
             call_task.cancel()
@@ -444,9 +422,7 @@ class ModelPool:
 class ChainLink(GeneralLlm):
     """Single-try GeneralLlm link that captures reply metadata and validates replies immediately."""
 
-    async def _call_litellm_dropping_deprecated_temperature(
-        self, prompt: ModelInputType
-    ) -> Any:
+    async def _call_litellm_dropping_deprecated_temperature(self, prompt: ModelInputType) -> Any:
         # Never mutate self.litellm_kwargs because concurrent calls share this link.
         return await self._call_litellm(prompt)
 
@@ -464,8 +440,12 @@ class ChainLink(GeneralLlm):
             if usage is not None:
                 pt = getattr(usage, "prompt_tokens", None)
                 ct = getattr(usage, "completion_tokens", None)
-                meta.prompt_tokens = int(pt) if isinstance(pt, int) and not isinstance(pt, bool) else None
-                meta.completion_tokens = int(ct) if isinstance(ct, int) and not isinstance(ct, bool) else None
+                meta.prompt_tokens = (
+                    int(pt) if isinstance(pt, int) and not isinstance(pt, bool) else None
+                )
+                meta.completion_tokens = (
+                    int(ct) if isinstance(ct, int) and not isinstance(ct, bool) else None
+                )
             choices = getattr(response, "choices", None)
             if choices:
                 choice = choices[0]
@@ -530,7 +510,7 @@ class ResilientLlm(RecordingLlm):
                 provider=None,
                 link=link_idx,
                 attempt=0,
-                started_at=datetime.now(timezone.utc).isoformat(),
+                started_at=datetime.now(UTC).isoformat(),
                 seconds=0.0,
                 outcome=outcome,
                 finish_reason=None,
@@ -549,9 +529,7 @@ class ResilientLlm(RecordingLlm):
             return
         if scope.calls_made >= scope.max_calls:
             raise _record_terminal(
-                CallBudgetExceeded(
-                    f"Question call budget exhausted ({scope.max_calls} calls)"
-                )
+                CallBudgetExceeded(f"Question call budget exhausted ({scope.max_calls} calls)")
             )
         scope.calls_made += 1
 
@@ -567,7 +545,7 @@ class ResilientLlm(RecordingLlm):
     ) -> TextTokenCostResponse:
         meta = _AttemptMeta()
         token = _current_attempt_meta.set(meta)
-        started_at = datetime.now(timezone.utc).isoformat()
+        started_at = datetime.now(UTC).isoformat()
         t0 = self.pool.clock()
         try:
             response: TextTokenCostResponse = await self.pool.run_with_timeout(
@@ -620,8 +598,12 @@ class ResilientLlm(RecordingLlm):
                     outcome="ok",
                     finish_reason=meta.finish_reason,
                     http_status=200,
-                    prompt_tokens=meta.prompt_tokens if meta.prompt_tokens is not None else response.prompt_tokens_used,
-                    completion_tokens=meta.completion_tokens if meta.completion_tokens is not None else response.completion_tokens_used,
+                    prompt_tokens=meta.prompt_tokens
+                    if meta.prompt_tokens is not None
+                    else response.prompt_tokens_used,
+                    completion_tokens=meta.completion_tokens
+                    if meta.completion_tokens is not None
+                    else response.completion_tokens_used,
                     reply_sha256=None,
                     error=None,
                 ),
@@ -651,10 +633,8 @@ class ResilientLlm(RecordingLlm):
             )
             if sleep_task not in done:
                 sleep_task.cancel()
-                try:
+                with suppress(BaseException):
                     await sleep_task
-                except BaseException:
-                    pass
         except asyncio.CancelledError:
             sleep_task.cancel()
             raise
@@ -678,10 +658,7 @@ class ResilientLlm(RecordingLlm):
             if time_left() <= 0.0:
                 raise _record_terminal(DeadlineExceeded("Question deadline exhausted"))
 
-            if (
-                link.tokens_per_minute is not None
-                and est_tokens > link.tokens_per_minute
-            ):
+            if link.tokens_per_minute is not None and est_tokens > link.tokens_per_minute:
                 self._log_skip(link_idx, link, "skipped_too_large")
                 link_failures.append(f"{link.model}:skipped_too_large")
                 continue
@@ -715,9 +692,7 @@ class ResilientLlm(RecordingLlm):
                         self.pool.release_probe(
                             link, model_probe=model_probe, group_probe=group_probe
                         )
-                        raise _record_terminal(
-                            DeadlineExceeded("Question deadline exhausted")
-                        )
+                        raise _record_terminal(DeadlineExceeded("Question deadline exhausted"))
 
                     link_left = LINK_BUDGET_S - link_used
                     if link_left < MIN_ATTEMPT_BUDGET_S:
@@ -750,9 +725,7 @@ class ResilientLlm(RecordingLlm):
                     finally:
                         link_used += max(0.0, self.pool.clock() - call_t0)
                 except asyncio.CancelledError:
-                    self.pool.release_probe(
-                        link, model_probe=model_probe, group_probe=group_probe
-                    )
+                    self.pool.release_probe(link, model_probe=model_probe, group_probe=group_probe)
                     raise
                 except ChainFailed:
                     raise
@@ -788,8 +761,7 @@ class ResilientLlm(RecordingLlm):
                     if attempt >= link.attempts:
                         delay: float | None = None
                     elif (
-                        kind in (FailureKind.TRUNCATED, FailureKind.EMPTY)
-                        and self.temperature == 0
+                        kind in (FailureKind.TRUNCATED, FailureKind.EMPTY) and self.temperature == 0
                     ):
                         delay = None
                     else:
@@ -798,11 +770,7 @@ class ResilientLlm(RecordingLlm):
 
                     rem_link = LINK_BUDGET_S - link_used
                     rem_q = time_left()
-                    if (
-                        delay is None
-                        or (rem_link - delay) < MIN_ATTEMPT_BUDGET_S
-                        or delay >= rem_q
-                    ):
+                    if delay is None or (rem_link - delay) < MIN_ATTEMPT_BUDGET_S or delay >= rem_q:
                         self.pool.record_link_giveup(link, kind)
                         link_failures.append(f"{link.model}:{kind.value}")
                         break
@@ -819,9 +787,7 @@ class ResilientLlm(RecordingLlm):
             if time_left() <= 0.0:
                 raise _record_terminal(DeadlineExceeded("Question deadline exhausted"))
             try:
-                await self.pool.wait_for_pacing(
-                    link, est_tokens, check_breaker=False
-                )
+                await self.pool.wait_for_pacing(link, est_tokens, check_breaker=False)
             except DeadlineExceeded as exc:
                 raise _record_terminal(exc) from exc
 
@@ -846,12 +812,8 @@ class ResilientLlm(RecordingLlm):
             except Exception as exc:
                 kind = classify(exc)
                 observed_kinds.add(kind)
-                if time_left() <= 0.0 or (
-                    cut_by_deadline and kind == FailureKind.TIMEOUT
-                ):
-                    raise _record_terminal(
-                        DeadlineExceeded("Question deadline exhausted")
-                    ) from exc
+                if time_left() <= 0.0 or (cut_by_deadline and kind == FailureKind.TIMEOUT):
+                    raise _record_terminal(DeadlineExceeded("Question deadline exhausted")) from exc
                 link_failures.append(f"{link.model}:{kind.value}")
             else:
                 self.pool.record_success(link)
@@ -874,12 +836,10 @@ class ResilientLlm(RecordingLlm):
         all_indexed = [
             (idx, link, chain_link)
             for idx, (link, chain_link) in enumerate(
-                zip(self.links, self._chain_links)
+                zip(self.links, self._chain_links, strict=True)
             )
         ]
-        google_indexed = [
-            item for item in all_indexed if item[1].model.startswith("gemini/")
-        ]
+        google_indexed = [item for item in all_indexed if item[1].model.startswith("gemini/")]
 
         response, link_failures, observed_kinds = await self._walk_links(
             all_indexed, prompt=prompt, est_tokens=est_tokens
