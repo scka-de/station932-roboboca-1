@@ -26,8 +26,10 @@ class TestRunBotCli(unittest.TestCase):
     def setUp(self) -> None:
         self._c1 = patch.object(socket.socket, "connect", _block_network)
         self._c2 = patch.object(socket.socket, "connect_ex", _block_network)
+        self._c3 = patch.object(socket, "getaddrinfo", _block_network)
         self._c1.start()
         self._c2.start()
+        self._c3.start()
         self._tmpdir = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self._tmpdir.name)
         self.log_dir = self.tmp_path / "log"
@@ -41,6 +43,7 @@ class TestRunBotCli(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmpdir.cleanup()
+        self._c3.stop()
         self._c2.stop()
         self._c1.stop()
 
@@ -63,7 +66,7 @@ class TestRunBotCli(unittest.TestCase):
                     )
                 self.assertEqual(code, 2)
 
-    def test_mode_profiles_lists_eight_profiles_and_five_ready_without_metaculus_token(
+    def test_mode_profiles_lists_ten_profiles_with_engine_tools_and_key_status(
         self,
     ) -> None:
         env = {
@@ -85,9 +88,36 @@ class TestRunBotCli(unittest.TestCase):
         self.assertEqual(code, 0)
         text = out.getvalue()
         self.assertIn("baseline-noresearch [default]", text)
+        self.assertIn("engine: template", text)
+        self.assertIn("agent-free:", text)
+        self.assertIn("engine: agent", text)
+        self.assertIn("tools: fred, open_page, web_search, calc", text)
+        self.assertIn("missing tool key FRED_API_KEY", text)
+        self.assertIn("missing tool key TAVILY_API_KEY", text)
         self.assertIn("no outage rounds", text)
         self.assertEqual(text.count("status: ready"), 5)
-        self.assertEqual(text.count("status: not runnable:"), 3)
+        self.assertEqual(text.count("status: not runnable:"), 5)
+
+        env_with_tools = {
+            **env,
+            "FRED_API_KEY": "fake-fred-12345",
+            "TAVILY_API_KEY": "fake-tavily-12345",
+        }
+        out2, err2 = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, env_with_tools, clear=True),
+            redirect_stdout(out2),
+            redirect_stderr(err2),
+        ):
+            code2 = run_bot.main(
+                ["--mode", "profiles"],
+                log_dir=self.log_dir,
+                lock_path=self.lock_path,
+                load_dotenv_file=False,
+            )
+        self.assertEqual(code2, 0)
+        self.assertEqual(out2.getvalue().count("status: ready"), 7)
+        self.assertEqual(out2.getvalue().count("status: not runnable:"), 3)
 
     def test_unrunnable_and_invalid_profiles_exit_2_before_any_call(self) -> None:
         # Paid profile in stage 1
@@ -140,6 +170,29 @@ class TestRunBotCli(unittest.TestCase):
             )
         self.assertEqual(code, 2)
         self.assertIn("only the default profile may publish", err.getvalue())
+
+        out2, err2 = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    **self.valid_env,
+                    "FRED_API_KEY": "fake-fred-12345",
+                    "TAVILY_API_KEY": "fake-tavily-12345",
+                },
+                clear=True,
+            ),
+            redirect_stdout(out2),
+            redirect_stderr(err2),
+        ):
+            code2 = run_bot.main(
+                ["--mode", "test_questions", "--profile", "agent-free", "--publish"],
+                log_dir=self.log_dir,
+                lock_path=self.lock_path,
+                load_dotenv_file=False,
+            )
+        self.assertEqual(code2, 2)
+        self.assertIn("only the default profile may publish", err2.getvalue())
 
     def test_second_run_while_locked_exits_3(self) -> None:
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -363,6 +416,161 @@ class TestRunBotCli(unittest.TestCase):
         self.assertIn("attempted=2 failed=2", summary_text)
         self.assertIn("attempt_failure_rate=2/2 (100.0%)", summary_text)
         self.assertIn("cost_usd=n/a money_alarms=0", summary_text)
+
+    def test_fred_notice_printed_when_profile_uses_fred(self) -> None:
+        class _FakeAgentBot:
+            log_failures = 0
+            last_run_id = None
+            money_alarms: tuple[Any, ...] = ()
+
+            async def forecast_on_tournament(self, *args: Any, **kwargs: Any) -> list[Any]:
+                return []
+
+        env = {
+            **self.valid_env,
+            "FRED_API_KEY": "fake-fred-12345",
+            "TAVILY_API_KEY": "fake-tavily-12345",
+        }
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch("bot_runtime.bot.build_bot", return_value=_FakeAgentBot()),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = run_bot.main(
+                ["--mode", "test_questions", "--profile", "agent-free"],
+                log_dir=self.log_dir,
+                lock_path=self.lock_path,
+                load_dotenv_file=False,
+            )
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "This product uses the FRED® API but is not endorsed or certified "
+            "by the Federal Reserve Bank of St. Louis.",
+            out.getvalue(),
+        )
+
+    def test_summary_prints_agent_lines_and_counts_no_evidence_and_forced(self) -> None:
+        from forecast_log import ForecastLogStore, ForecastRecord, LogEvent
+        from forecast_log.records import SCHEMA_VERSION
+        from forecast_log.store import redact
+
+        store = ForecastLogStore(self.log_dir)
+        run_id = "run-agent-summary"
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="run_started",
+                run_id=run_id,
+                at="2027-01-01T00:00:00+00:00",
+                question_id=None,
+                data={
+                    "question_ids": [101, 102],
+                    "skipped_question_ids": [],
+                    "deferred_question_ids": [],
+                },
+            )
+        )
+        for qid in (101, 102):
+            store.append_forecast(
+                ForecastRecord(
+                    schema_version=SCHEMA_VERSION,
+                    record_id=f"rec-{qid}",
+                    run_id=run_id,
+                    variant="agent-free",
+                    account="main",
+                    config_hash="0123456789ab",
+                    source_hash="fedcba987654",
+                    question_id=qid,
+                    post_id=qid + 100,
+                    question_type="binary",
+                    question={"title": f"Q{qid}"},
+                    already_forecasted=False,
+                    started_at="2027-01-01T00:00:00+00:00",
+                    predicted_at="2027-01-01T00:00:30+00:00",
+                    finished_at="2027-01-01T00:00:35+00:00",
+                    status="ok",
+                    error=None,
+                    research=[],
+                    members=[],
+                    members_configured=1,
+                    members_used=1,
+                    aggregation="single",
+                    payload={"probability_yes": 0.5},
+                    payload_problems=[],
+                    publish=False,
+                    submit_status="dry_run",
+                    submitted_at=None,
+                    submit_error=None,
+                    comment_status="dry_run",
+                    cost_usd=0.0,
+                    llm_calls=None,
+                )
+            )
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="agent_finished",
+                run_id=run_id,
+                at="2027-01-01T00:00:30+00:00",
+                question_id=101,
+                data={
+                    "agent_run": "aaaa1111",
+                    "ok": True,
+                    "error": None,
+                    "steps": 7,
+                    "bad_replies": 0,
+                    "forced_by": None,
+                    "searches": 2,
+                    "pages": 3,
+                    "outcomes": {"open_page": {"ok": 2, "refused": 1}, "web_search": {"ok": 2}},
+                    "evidence": True,
+                },
+            )
+        )
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="agent_finished",
+                run_id=run_id,
+                at="2027-01-01T00:00:35+00:00",
+                question_id=102,
+                data={
+                    "agent_run": "bbbb2222",
+                    "ok": True,
+                    "error": None,
+                    "steps": 12,
+                    "bad_replies": 1,
+                    "forced_by": "steps",
+                    "searches": 1,
+                    "pages": 1,
+                    "outcomes": {"open_page": {"error": 1}, "web_search": {"error": 1}},
+                    "evidence": False,
+                },
+            )
+        )
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_bot._print_summary(
+                store=store,
+                run_id=run_id,
+                reports=["ok1", "ok2"],
+                redact_fn=redact,
+                profile_name="agent-free",
+            )
+
+        text = out.getvalue()
+        self.assertIn(
+            "agent: steps=7 searches=2 pages=3 failed_tools=1 bad_replies=0 forced_by=none evidence=yes",
+            text,
+        )
+        self.assertIn(
+            "agent: steps=12 searches=1 pages=1 failed_tools=2 bad_replies=1 forced_by=steps evidence=NO",
+            text,
+        )
+        self.assertIn("Agent summary: runs=2 no_evidence=1 forced=1", text)
 
 
 if __name__ == "__main__":

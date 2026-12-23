@@ -78,6 +78,8 @@ class TestProfiles(unittest.TestCase):
         self.fake_keys = {
             "GEMINI_API_KEY": "fake-gemini-key-12345678",
             "OPENROUTER_API_KEY": "fake-openrouter-key-12345678",
+            "FRED_API_KEY": "fake-fred-key-12345678",
+            "TAVILY_API_KEY": "fake-tavily-key-12345678",
         }
 
     def tearDown(self) -> None:
@@ -202,7 +204,7 @@ class TestProfiles(unittest.TestCase):
 
     def test_shipped_profiles_load_and_check_runnable(self) -> None:
         book = load_profiles(REAL_PROFILES_PATH)
-        self.assertEqual(len(book.profiles), 8)
+        self.assertEqual(len(book.profiles), 10)
         runnable = [
             name for name in book.profiles if not check_runnable(book, name, self.fake_keys)
         ]
@@ -214,6 +216,8 @@ class TestProfiles(unittest.TestCase):
                 "gemma-26b-only",
                 "nemotron-only",
                 "free-wide",
+                "agent-free",
+                "agent-nemotron",
             },
         )
 
@@ -521,6 +525,87 @@ max_output_usd_per_m = 0.60
         joined = "\n".join(ctx.exception.problems)
         self.assertIn("timeout_s", joined)
         self.assertIn("max_usd_per_run", joined)
+
+    def test_existing_template_identities_unchanged(self) -> None:
+        book = load_profiles(REAL_PROFILES_PATH)
+        expected = {
+            "baseline-noresearch": "86a0e6d6f0aa",
+            "gemma-31b-only": "68cbbca243b0",
+            "gemma-26b-only": "e1da2911ba1d",
+            "nemotron-only": "a1ada3814560",
+            "free-wide": "0ba64619c2b3",
+            "gemini-36-flash-only": "c4021aa1933d",
+            "glm-53-flash-only": "e883ab9ed675",
+            "free-then-paid": "60ff74f53be1",
+        }
+        for name, digest in expected.items():
+            self.assertEqual(short_hash(strategy_identity(book.profiles[name])), digest, name)
+
+    def test_agent_profile_validation_and_tool_keys_and_lightweight_import(self) -> None:
+        import subprocess
+        import sys
+
+        agent_ok = (
+            BASE_TOML
+            + """
+[profiles.my-agent]
+description = "Agent"
+engine = "agent"
+forecast = ["m1", "m2"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["fred", "open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+"""
+        )
+        book_ok = load_profiles(self._write_toml(agent_ok, "agent_ok.toml"))
+        self.assertEqual(book_ok.profiles["my-agent"].engine, "agent")
+        self.assertEqual(book_ok.profiles["my-agent"].parser, ())
+
+        # Missing or REPLACE_ME FRED_API_KEY
+        for fred_val in (None, "", "REPLACE_ME"):
+            env = {
+                "GEMINI_API_KEY": "fake-gemini-key-12345678",
+                "TAVILY_API_KEY": "fake-tavily-key-12345678",
+            }
+            if fred_val is not None:
+                env["FRED_API_KEY"] = fred_val
+            reasons = check_runnable(book_ok, "my-agent", env)
+            self.assertIn("missing tool key FRED_API_KEY", reasons)
+
+        # Invalid agent/template combinations
+        bad_cases = [
+            agent_ok + 'parser = ["m1"]\n',
+            agent_ok.replace('tools = ["fred", "open_page", "web_search", "calc"]\n', ""),
+            BASE_TOML + 'tools = ["calc"]\n',
+            agent_ok.replace('"calc"', '"unknown_tool"'),
+            agent_ok.replace("max_steps = 12", "max_steps = 100"),
+            agent_ok.replace('forecast = ["m1", "m2"]', 'forecast = ["or1"]'),
+            agent_ok.replace("max_context_chars = 36000", "max_context_chars = 50000"),
+        ]
+        for idx, text in enumerate(bad_cases):
+            with self.subTest(idx=idx), self.assertRaises(ProfileError):
+                load_profiles(self._write_toml(text, f"agent_bad_{idx}.toml"))
+
+        # Importing bot_runtime.profiles must not import forecasting_tools or litellm
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, bot_runtime.profiles; "
+                "assert 'forecasting_tools' not in sys.modules; "
+                "assert 'litellm' not in sys.modules",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

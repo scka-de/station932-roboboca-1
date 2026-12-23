@@ -1,0 +1,116 @@
+"""Parse one structured JSON action out of a model reply.
+
+Called by `agent.loop` on every assistant turn. Accepts either a bare JSON
+object, a single fenced JSON block, or prose containing one JSON action object,
+and rejects ambiguous multi-action replies that include `finish` or non-finite
+JSON numbers.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass
+from typing import Any
+
+_FENCE_RE = re.compile(r"^```[A-Za-z0-9_-]*\s*\n(.*?)\n```\s*$", re.DOTALL)
+
+
+class BadAction(ValueError):
+    """Raised when a model reply cannot be parsed into a single valid `Action`.
+
+    The error message is returned to the model on the next turn so it can
+    correct its formatting.
+    """
+
+
+@dataclass(frozen=True)
+class Action:
+    """One parsed tool invocation from the model (`thought`, `tool`, and `args`)."""
+
+    thought: str
+    tool: str
+    args: dict[str, Any]
+
+
+def _reject_constant(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant {token!r} is not allowed")
+
+
+def _strip_one_fence(text: str) -> str:
+    match = _FENCE_RE.match(text)
+    return match.group(1).strip() if match else text
+
+
+def _validate_action_dict(obj: dict[str, Any]) -> Action:
+    raw_tool = obj.get("tool")
+    if not isinstance(raw_tool, str) or not raw_tool.strip():
+        raise BadAction("'tool' must be a non-empty string")
+    tool = raw_tool.strip()
+
+    if "args" not in obj:
+        args: dict[str, Any] = {}
+    else:
+        raw_args = obj["args"]
+        if not isinstance(raw_args, dict):
+            raise BadAction("'args' must be a JSON object")
+        args = raw_args
+
+    raw_thought = obj.get("thought", "")
+    if raw_thought is None:
+        thought = ""
+    elif isinstance(raw_thought, str):
+        thought = raw_thought
+    else:
+        raise BadAction("'thought' must be a string")
+
+    return Action(thought=thought, tool=tool, args=args)
+
+
+def parse_action(reply: str) -> Action:
+    """Extract and validate one `Action` from `reply`, or raise `BadAction`.
+
+    Strips one surrounding code fence, tries decoding the full reply as a JSON
+    object first (allowing literal line breaks inside JSON strings), and
+    otherwise scans left-to-right for JSON objects containing a string `tool`
+    field. Rejects non-finite constants (`NaN`, `Infinity`) and refuses
+    multi-object replies if any object is `finish` so a draft can never be
+    submitted by accident.
+    """
+    if not isinstance(reply, str) or not reply.strip():
+        raise BadAction("empty reply; send exactly one JSON object")
+
+    text = _strip_one_fence(reply.strip())
+    decoder = json.JSONDecoder(parse_constant=_reject_constant, strict=False)
+
+    try:
+        whole = decoder.decode(text)
+    except ValueError:
+        whole = None
+    else:
+        if isinstance(whole, dict):
+            return _validate_action_dict(whole)
+        raise BadAction("reply must be a JSON object, not a list or primitive")
+
+    candidates: list[dict[str, Any]] = []
+    idx = 0
+    while True:
+        pos = text.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+        except ValueError:
+            idx = pos + 1
+            continue
+        idx = end
+        if isinstance(obj, dict) and isinstance(obj.get("tool"), str) and obj["tool"].strip():
+            candidates.append(obj)
+
+    if not candidates:
+        raise BadAction("no valid JSON action object found; send one JSON object with 'tool'")
+
+    if len(candidates) > 1 and any(c["tool"].strip() == "finish" for c in candidates):
+        raise BadAction("send exactly one JSON object")
+
+    return _validate_action_dict(candidates[0])

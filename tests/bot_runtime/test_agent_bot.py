@@ -1,0 +1,667 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import socket
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from forecasting_tools.data_models.questions import (
+    BinaryQuestion,
+    DateQuestion,
+    DiscreteQuestion,
+    MultipleChoiceQuestion,
+    NumericQuestion,
+)
+from litellm.files.main import ModelResponse
+
+from agent.fred import FredSeries
+from agent.search import SearchHit
+from agent.tools import Toolbox, build_toolbox
+from agent.web import Page
+from bot_runtime.agent_bot import AGENT_DIR, AgentBot, build_agent_bot
+from bot_runtime.bot import RoboBot, build_bot
+from bot_runtime.profiles import Profile, load_profiles, required_members, run_metadata
+from forecast_log import ForecastLogStore, config_hash
+from tests.bot_runtime.test_resilient_llm import _make_response
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REAL_PROFILES_PATH = REPO_ROOT / "bot_profiles.toml"
+_BOOK = load_profiles(REAL_PROFILES_PATH)
+_AGENT_FREE: Profile = _BOOK.profiles["agent-free"]
+_AGENT_FREE_FAST: Profile = replace(
+    _AGENT_FREE,
+    forecast=tuple(
+        replace(link, min_interval_s=0.0, tokens_per_minute=None) for link in _AGENT_FREE.forecast
+    ),
+)
+_TEMPLATE_DEFAULT: Profile = _BOOK.profiles[_BOOK.default_profile]
+
+
+def _block_network(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError("Network access is blocked in unit tests")
+
+
+def _make_binary(qid: int = 1001, post_id: int = 2001) -> BinaryQuestion:
+    return BinaryQuestion(
+        question_text=f"Will event {qid} happen?",
+        id_of_question=qid,
+        id_of_post=post_id,
+        page_url=f"https://www.metaculus.com/questions/{post_id}",
+        tournament_slugs=["bot-testing-area"],
+        already_forecasted=False,
+        api_json={"id": post_id, "question": {"id": qid, "my_forecasts": {"history": []}}},
+    )
+
+
+def _make_mc(qid: int = 1002, post_id: int = 2002) -> MultipleChoiceQuestion:
+    return MultipleChoiceQuestion(
+        question_text="Which option wins?",
+        id_of_question=qid,
+        id_of_post=post_id,
+        page_url=f"https://www.metaculus.com/questions/{post_id}",
+        options=["Alpha", "Beta", "Gamma"],
+        tournament_slugs=["bot-testing-area"],
+        already_forecasted=False,
+        api_json={"id": post_id, "question": {"id": qid, "my_forecasts": {"history": []}}},
+    )
+
+
+def _make_numeric(qid: int = 1003, post_id: int = 2003) -> NumericQuestion:
+    return NumericQuestion(
+        question_text="What will the index value be?",
+        id_of_question=qid,
+        id_of_post=post_id,
+        page_url=f"https://www.metaculus.com/questions/{post_id}",
+        lower_bound=0.0,
+        upper_bound=100.0,
+        open_lower_bound=False,
+        open_upper_bound=True,
+        cdf_size=201,
+        tournament_slugs=["bot-testing-area"],
+        already_forecasted=False,
+        api_json={"id": post_id, "question": {"id": qid, "my_forecasts": {"history": []}}},
+    )
+
+
+def _make_discrete(qid: int = 1004, post_id: int = 2004) -> DiscreteQuestion:
+    return DiscreteQuestion(
+        question_text="How many events occur?",
+        id_of_question=qid,
+        id_of_post=post_id,
+        page_url=f"https://www.metaculus.com/questions/{post_id}",
+        lower_bound=-0.5,
+        upper_bound=10.5,
+        nominal_lower_bound=0.0,
+        nominal_upper_bound=10.0,
+        open_lower_bound=False,
+        open_upper_bound=False,
+        cdf_size=12,
+        tournament_slugs=["bot-testing-area"],
+        already_forecasted=False,
+        api_json={"id": post_id, "question": {"id": qid, "my_forecasts": {"history": []}}},
+    )
+
+
+def _make_date(qid: int = 1005, post_id: int = 2005) -> DateQuestion:
+    return DateQuestion(
+        question_text="When will the launch happen?",
+        id_of_question=qid,
+        id_of_post=post_id,
+        page_url=f"https://www.metaculus.com/questions/{post_id}",
+        lower_bound=datetime(2027, 1, 1, tzinfo=UTC),
+        upper_bound=datetime(2028, 1, 1, tzinfo=UTC),
+        open_lower_bound=False,
+        open_upper_bound=True,
+        cdf_size=201,
+        tournament_slugs=["bot-testing-area"],
+        already_forecasted=False,
+        api_json={"id": post_id, "question": {"id": qid, "my_forecasts": {"history": []}}},
+    )
+
+
+class _FakeFredClient:
+    def search(self, text: str) -> list[dict[str, str]]:
+        return [
+            {
+                "id": "CPIAUCSL",
+                "title": "Consumer Price Index",
+                "units": "Index 1982-1984=100",
+                "frequency": "Monthly",
+                "seasonal_adjustment": "Seasonally Adjusted",
+                "last_date": "2026-11-01",
+            }
+        ]
+
+    def series(self, series_id: str) -> FredSeries:
+        dates = tuple(date(2024 + i // 12, (i % 12) + 1, 1) for i in range(30))
+        values = tuple(300.0 + float(i) for i in range(30))
+        return FredSeries(
+            series_id=series_id,
+            title="Consumer Price Index",
+            units="Index 1982-1984=100",
+            frequency="Monthly",
+            seasonal_adjustment="Seasonally Adjusted",
+            last_updated="2026-12-10",
+            dates=dates,
+            values=values,
+        )
+
+
+def _make_fake_toolbox_factory(profile: Profile) -> Any:
+    assert profile.limits is not None
+    limits = profile.limits
+    fred = _FakeFredClient()
+
+    def _read_page(url: str) -> Page:
+        return Page(
+            url="https://ensemble-api.open-meteo.com/v1/ensemble?latitude=40&longitude=-74",
+            text='{"daily":{"temperature_2m_max":[12.3,13.1,14.0]}} ' + ("data " * 50),
+            truncated=False,
+            attempts=1,
+        )
+
+    def _search(query: str, *, recent_days: int | None = None) -> list[SearchHit]:
+        return [
+            SearchHit(
+                title="Weather outlook",
+                url="https://example.org/outlook",
+                published="2026-12-20",
+                snippet="Mild temperatures expected next week.",
+            )
+        ]
+
+    def _factory() -> Toolbox:
+        return build_toolbox(
+            profile.tools,
+            limits,
+            read_page=_read_page,
+            search=_search,
+            fred=fred,  # type: ignore[arg-type]
+        )
+
+    return _factory
+
+
+class TestAgentBot(unittest.TestCase):
+    def setUp(self) -> None:
+        self._env = patch.dict(
+            os.environ,
+            {
+                "LITELLM_LOCAL_MODEL_COST_MAP": "True",
+                "METACULUS_TOKEN": "fake-token-12345678",
+                "GEMINI_API_KEY": "fake-gemini-12345678",
+                "OPENROUTER_API_KEY": "fake-openrouter-12345678",
+                "FRED_API_KEY": "fake-fred-secret-12345678",
+                "TAVILY_API_KEY": "fake-tavily-secret-12345678",
+            },
+            clear=True,
+        )
+        self._env.start()
+        self._c1 = patch.object(socket.socket, "connect", _block_network)
+        self._c2 = patch.object(socket.socket, "connect_ex", _block_network)
+        self._c3 = patch.object(socket, "getaddrinfo", _block_network)
+        self._c1.start()
+        self._c2.start()
+        self._c3.start()
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmpdir.name)
+        self.store = ForecastLogStore(self.tmp_path / "log")
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+        self._c3.stop()
+        self._c2.stop()
+        self._c1.stop()
+        self._env.stop()
+
+    def test_all_five_question_types_dry_run_ok(self) -> None:
+        meta = run_metadata(_BOOK, _AGENT_FREE)
+        bot = build_agent_bot(
+            profile=_AGENT_FREE_FAST,
+            run_metadata=meta,
+            publish=False,
+            reforecast=False,
+            max_questions=None,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(_AGENT_FREE_FAST),
+        )
+        reasoning = (
+            "Based on the available evidence and base rates, the distribution is well calibrated."
+        )
+
+        async def scripted_model(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            user_prompt = messages[1]["content"]
+            if "Type: binary" in user_prompt:
+                reply = json.dumps(
+                    {"tool": "finish", "args": {"reasoning": reasoning, "probability": 0.37}}
+                )
+            elif "Type: multiple_choice" in user_prompt:
+                reply = json.dumps(
+                    {
+                        "tool": "finish",
+                        "args": {
+                            "reasoning": reasoning,
+                            "probabilities": {"Alpha": 0.5, "Beta": 0.3, "Gamma": 0.2},
+                        },
+                    }
+                )
+            elif "Type: discrete" in user_prompt:
+                reply = json.dumps(
+                    {
+                        "tool": "finish",
+                        "args": {
+                            "reasoning": reasoning,
+                            "percentiles": {
+                                "5": 1,
+                                "10": 1,
+                                "20": 2,
+                                "40": 3,
+                                "50": 4,
+                                "60": 5,
+                                "80": 6,
+                                "90": 7,
+                                "95": 8,
+                            },
+                        },
+                    }
+                )
+            elif "Type: numeric" in user_prompt:
+                reply = json.dumps(
+                    {
+                        "tool": "finish",
+                        "args": {
+                            "reasoning": reasoning,
+                            "percentiles": {
+                                "5": 10,
+                                "10": 20,
+                                "20": 30,
+                                "40": 40,
+                                "50": 50,
+                                "60": 60,
+                                "80": 70,
+                                "90": 80,
+                                "95": 90,
+                            },
+                        },
+                    }
+                )
+            else:
+                reply = json.dumps(
+                    {
+                        "tool": "finish",
+                        "args": {
+                            "reasoning": reasoning,
+                            "percentiles": {
+                                "5": "2027-02-01",
+                                "10": "2027-03-01",
+                                "20": "2027-04-01",
+                                "40": "2027-05-01",
+                                "50": "2027-06-01",
+                                "60": "2027-07-01",
+                                "80": "2027-09-01",
+                                "90": "2027-10-01",
+                                "95": "2027-11-01",
+                            },
+                        },
+                    }
+                )
+            return _make_response(reply, model=model, cost=0.0)
+
+        questions = [
+            _make_binary(),
+            _make_mc(),
+            _make_numeric(),
+            _make_discrete(),
+            _make_date(),
+        ]
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=scripted_model
+        ):
+            reports = asyncio.run(bot.forecast_questions(questions))
+
+        self.assertEqual(len(reports), 5)
+        self.assertEqual(bot.log_failures, 0)
+        records = self.store.read_forecasts().records
+        self.assertEqual(len(records), 5)
+        for rec in records:
+            self.assertEqual(rec.status, "ok")
+            self.assertEqual(rec.submit_status, "dry_run")
+            self.assertEqual(rec.payload_problems, [])
+            if rec.question_type == "discrete":
+                assert rec.payload is not None
+                self.assertEqual(len(rec.payload["continuous_cdf"]), 12)
+
+    def test_roles_no_library_defaults_and_only_agent_calls(self) -> None:
+        meta = run_metadata(_BOOK, _AGENT_FREE)
+        bot = build_bot(
+            profile=_AGENT_FREE,
+            run_metadata=meta,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+        )
+        self.assertIsInstance(bot, AgentBot)
+        assert _AGENT_FREE.limits is not None
+        self.assertEqual(
+            bot._max_calls_per_question,
+            8 * (_AGENT_FREE.limits.max_steps + 1) * _AGENT_FREE.members,
+        )
+        self.assertEqual(bot._members_to_stop_rounds, required_members(_AGENT_FREE.members))
+
+        llm_dict = bot.make_llm_dict()
+        self.assertEqual(set(llm_dict.keys()), {"default", "parser", "summarizer", "researcher"})
+        self.assertEqual(llm_dict["parser"], "not_used")
+        self.assertEqual(llm_dict["summarizer"], "not_used")
+        self.assertEqual(llm_dict["researcher"], "not_used")
+
+        dumped = json.dumps(llm_dict).lower()
+        for forbidden in ("gpt-4", "claude", "perplexity", "sonar", "openai", "anthropic"):
+            self.assertNotIn(forbidden, dumped)
+
+        # Ensure scripted model receives ONLY the agent's calls (no parser/summarizer calls)
+        seen_calls: list[list[dict[str, str]]] = []
+        reasoning = "A well-reasoned binary forecast grounded in the question base rate."
+
+        async def scripted_once(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            seen_calls.append(messages)
+            return _make_response(
+                json.dumps(
+                    {"tool": "finish", "args": {"reasoning": reasoning, "probability": 0.42}}
+                ),
+                model=model,
+                cost=0.0,
+            )
+
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=scripted_once
+        ):
+            reports = asyncio.run(bot.forecast_questions([_make_binary(2001, 3001)]))
+
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(len(seen_calls), 1)
+        self.assertEqual(seen_calls[0][0]["role"], "system")
+
+    def test_config_hash_changes_with_tools_and_limits_and_robobot_unchanged(self) -> None:
+        meta_a = run_metadata(_BOOK, _AGENT_FREE)
+        bot_base = build_agent_bot(
+            profile=_AGENT_FREE,
+            run_metadata=meta_a,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(_AGENT_FREE),
+        )
+        h_base = config_hash(bot_base._build_log_config())
+
+        assert _AGENT_FREE.limits is not None
+        prof_steps = replace(
+            _AGENT_FREE,
+            limits=replace(_AGENT_FREE.limits, max_steps=_AGENT_FREE.limits.max_steps + 2),
+        )
+        bot_steps = build_agent_bot(
+            profile=prof_steps,
+            run_metadata=meta_a,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(prof_steps),
+        )
+        self.assertNotEqual(config_hash(bot_steps._build_log_config()), h_base)
+
+        prof_tools = replace(_AGENT_FREE, tools=("open_page", "calc"))
+        bot_tools = build_agent_bot(
+            profile=prof_tools,
+            run_metadata=meta_a,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(prof_tools),
+        )
+        self.assertNotEqual(config_hash(bot_tools._build_log_config()), h_base)
+
+        # RoboBot config dict must not include agent fields
+        meta_t = run_metadata(_BOOK, _TEMPLATE_DEFAULT)
+        robo = build_bot(
+            profile=_TEMPLATE_DEFAULT,
+            run_metadata=meta_t,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+        )
+        self.assertIsInstance(robo, RoboBot)
+        robo_cfg = robo._build_log_config()
+        self.assertNotIn("tools", robo_cfg)
+        self.assertNotIn("limits", robo_cfg)
+
+    def test_evidence_archiving_and_credits_in_reasoning(self) -> None:
+        meta = run_metadata(_BOOK, _AGENT_FREE)
+        bot = build_agent_bot(
+            profile=_AGENT_FREE_FAST,
+            run_metadata=meta,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(_AGENT_FREE_FAST),
+        )
+        replies = iter(
+            [
+                json.dumps({"tool": "fred_series", "args": {"series_id": "CPIAUCSL"}}),
+                json.dumps(
+                    {
+                        "tool": "open_page",
+                        "args": {
+                            "url": "https://ensemble-api.open-meteo.com/v1/ensemble?latitude=40"
+                        },
+                    }
+                ),
+                json.dumps({"tool": "web_search", "args": {"query": "weather outlook"}}),
+                json.dumps(
+                    {
+                        "tool": "finish",
+                        "args": {
+                            "reasoning": (
+                                "After reading FRED CPI data, Open-Meteo temperatures, and the "
+                                "search snippet, the probability is around 60%."
+                            ),
+                            "probability": 0.60,
+                        },
+                    }
+                ),
+            ]
+        )
+
+        async def scripted_evidence(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            return _make_response(next(replies), model=model, cost=0.0)
+
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=scripted_evidence
+        ):
+            reports = asyncio.run(bot.forecast_questions([_make_binary(2010, 3010)]))
+
+        self.assertEqual(len(reports), 1)
+        explanation = reports[0].explanation
+        self.assertIn("Data: FRED®, Federal Reserve Bank of St. Louis.", explanation)
+        self.assertIn("Weather data by Open-Meteo.com (CC BY 4.0)", explanation)
+
+        steps = [e for e in self.store.read_events().records if e.event == "agent_step"]
+        by_tool = {e.data["tool"]: e.data for e in steps}
+        self.assertIsNone(by_tool["fred_series"]["text_sha256"])
+
+        page_sha = by_tool["open_page"]["text_sha256"]
+        search_sha = by_tool["web_search"]["text_sha256"]
+        self.assertIsNotNone(page_sha)
+        self.assertIsNotNone(search_sha)
+        assert page_sha is not None and search_sha is not None
+        self.assertIn("temperature_2m_max", self.store.load_text(page_sha) or "")
+        self.assertIn("Weather outlook", self.store.load_text(search_sha) or "")
+
+    def test_member_retry_uses_two_different_agent_run_ids(self) -> None:
+        meta = run_metadata(_BOOK, _AGENT_FREE)
+        bot = build_agent_bot(
+            profile=_AGENT_FREE_FAST,
+            run_metadata=meta,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(_AGENT_FREE_FAST),
+        )
+        # First try: 3 bad replies -> AgentFailed; second try: valid finish -> ok
+        replies = iter(
+            [
+                "not json 1",
+                "not json 2",
+                "not json 3",
+                json.dumps(
+                    {
+                        "tool": "finish",
+                        "args": {
+                            "reasoning": (
+                                "Second attempt produced a valid forecast with clear reasoning."
+                            ),
+                            "probability": 0.45,
+                        },
+                    }
+                ),
+            ]
+        )
+
+        async def fail_then_succeed(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            return _make_response(next(replies), model=model, cost=0.0)
+
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=fail_then_succeed
+        ):
+            reports = asyncio.run(bot.forecast_questions([_make_binary(2020, 3020)]))
+
+        self.assertEqual(len(reports), 1)
+        finished = [e for e in self.store.read_events().records if e.event == "agent_finished"]
+        self.assertEqual(len(finished), 2)
+        self.assertFalse(finished[0].data["ok"])
+        self.assertTrue(finished[1].data["ok"])
+        self.assertNotEqual(finished[0].data["agent_run"], finished[1].data["agent_run"])
+
+    def test_source_hash_changes_when_agent_text_file_changes_one_byte(self) -> None:
+        meta = run_metadata(_BOOK, _AGENT_FREE)
+        bot1 = build_agent_bot(
+            profile=_AGENT_FREE,
+            run_metadata=meta,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(_AGENT_FREE),
+        )
+        _, _, hash1, sources1 = bot1._compute_code_identity("run-1")
+        self.assertIsNotNone(hash1)
+        self.assertIn("agent/prompt.md", sources1)
+        self.assertIn("agent/playbook.md", sources1)
+        self.assertIn("agent/sources.toml", sources1)
+
+        target_prompt = (AGENT_DIR / "prompt.md").resolve()
+        orig_read_bytes = Path.read_bytes
+
+        def _mutated_read_bytes(path_self: Path) -> bytes:
+            data = orig_read_bytes(path_self)
+            if path_self.resolve() == target_prompt:
+                return data + b" "
+            return data
+
+        with patch.object(Path, "read_bytes", new=_mutated_read_bytes):
+            _, _, hash2, _ = bot1._compute_code_identity("run-2")
+
+        self.assertIsNotNone(hash2)
+        self.assertNotEqual(hash1, hash2)
+
+    def test_ask_timeout_respects_smaller_of_loop_limit_and_time_left(self) -> None:
+        meta = run_metadata(_BOOK, _AGENT_FREE)
+        bot = build_agent_bot(
+            profile=_AGENT_FREE_FAST,
+            run_metadata=meta,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(_AGENT_FREE_FAST),
+        )
+        assert bot._model_pool is not None
+        pool = bot._model_pool
+        bot.configure_runtime(
+            pool=pool,
+            max_questions=1,
+            max_calls_per_question=100,
+            members_to_stop_rounds=1,
+            question_budget_s=1000.0,
+        )
+
+        # Spy on the outer pool.run_with_timeout call made by AgentForecaster._run_agent_forecast
+        orig_run_with_timeout = pool.run_with_timeout
+        ask_budgets: list[float] = []
+
+        async def spy_run_with_timeout(seconds: float, coro: Any) -> Any:
+            if getattr(coro, "__qualname__", "").endswith(".invoke"):
+                ask_budgets.append(seconds)
+            return await orig_run_with_timeout(seconds, coro)
+
+        reasoning = "A well-calibrated binary estimate grounded in available base rates."
+        replies = iter(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "outlook"}}),
+                json.dumps(
+                    {"tool": "finish", "args": {"reasoning": reasoning, "probability": 0.44}}
+                ),
+            ]
+        )
+
+        async def scripted(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            return _make_response(next(replies), model=model, cost=0.0)
+
+        with (
+            patch.object(pool, "run_with_timeout", side_effect=spy_run_with_timeout),
+            patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=scripted),
+        ):
+            reports = asyncio.run(bot.forecast_questions([_make_binary(2030, 3030)]))
+
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(len(ask_budgets), 2)
+        # Ordinary turns must reserve the last 300 s (1000 - 300 = 700), not pass full time_left
+        for budget in ask_budgets:
+            self.assertLessEqual(budget, 700.0)
+            self.assertGreater(budget, 650.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

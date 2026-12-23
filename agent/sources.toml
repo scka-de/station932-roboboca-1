@@ -1,0 +1,129 @@
+# Sources the agent checks before a web search, and access rules for the page reader.
+# Every entry was opened with the reader's own rules on 2026-12-23. Add one block per new source.
+# In addresses, {today}, {month_ago}, {year} and {last_year} are filled in when the file is loaded (dates as 2026-12-23).
+# credit: line to show when the source was used. Read the terms of a source before relying on it.
+schema_version = 1
+
+[access]
+user_agent = "forecast-research-bot/1.0"
+# A page is also closed to us when robots.txt closes it to any of these names.
+ai_names = ["gptbot", "chatgpt-user", "claudebot", "claude-user", "ccbot"]
+# Never opened, subdomains included. Metaculus: other people's forecasts must not leak into ours.
+# stlouisfed.org: FRED data comes only through its own tool, never through a saved page.
+blocked_domains = [
+    "metaculus.com", "stlouisfed.org", "kalshi.com", "polymarket.com", "natesilver.net", "boxofficemojo.com", "mnd.gov.tw", "cmegroup.com", "espn.com", "votehub.com",
+    "fiftyplusone.news", "db.nomics.world", "stockanalysis.com", "finance.yahoo.com", "ukmto.org", "understandingwar.org",
+    "crisisgroup.org", "govtrack.us", "realclearpolitics.com", "realclearpolling.com",
+]
+# Official documented APIs: their own terms apply, robots.txt is not consulted. Exact start of the address.
+api_prefixes = [
+    "https://www.federalregister.gov/api/v1/",
+    "https://api.frankfurter.dev/v1/",
+    "https://ensemble-api.open-meteo.com/v1/",
+    "https://earthquake.usgs.gov/fdsnws/event/1/",
+    "https://usdmdataservices.unl.edu/api/",
+    "https://ll.thespacedevs.com/2.3.0/",
+    "https://datasets-server.huggingface.co/",
+    "https://data.rcc-acis.org/",
+    "https://api.fdic.gov/banks/",
+]
+
+[[source]]
+name = "Wikipedia"
+url = "https://en.wikipedia.org/wiki/"
+good_for = "lists, counts, election polls, office holders. Edited by hand: check the date"
+
+[[source]]
+name = "CISA known exploited vulnerabilities"
+url = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+good_for = "entries with dateAdded; large file, use find with a month written as YYYY-MM"
+
+[[source]]
+name = "Federal Register"
+url = "https://www.federalregister.gov/api/v1/documents.json?conditions[presidential_document_type]=executive_order&conditions[type][]=PRESDOCU&per_page=20&order=newest&fields[]=title&fields[]=signing_date"
+good_for = "executive orders and US rules"
+
+[[source]]
+name = "TSA passengers"
+url = "https://www.tsa.gov/travel/passenger-volumes"
+good_for = "US air passengers per day"
+
+[[source]]
+name = "Frankfurter"
+url = "https://api.frankfurter.dev/v1/latest?base=USD&symbols=EUR"
+good_for = "currencies; past days: /v1/{month_ago}..{today}?base=USD&symbols=EUR"
+credit = "Exchange rates: Frankfurter (frankfurter.dev)"
+
+[[source]]
+name = "Open-Meteo ensemble"
+url = "https://ensemble-api.open-meteo.com/v1/ensemble?latitude=40.7&longitude=-74&daily=temperature_2m_max&models=gfs_seamless&forecast_days=10"
+good_for = "weather forecast by coordinates, all ensemble members"
+credit = "Weather data by Open-Meteo.com (CC BY 4.0)"
+
+[[source]]
+name = "ACIS stations"
+url = "https://data.rcc-acis.org/StnData?sid=KNYC&sdate={month_ago}&edate={today}&elems=maxt,mint,pcpn,snow,snwd&output=json"
+good_for = "US daily weather by station, in Fahrenheit and inches"
+
+[[source]]
+name = "NOAA global temperature"
+url = "https://www.ncei.noaa.gov/access/monitoring/climate-at-a-glance/global/time-series/globe/land_ocean/1/11/1850-{year}/data.csv"
+good_for = "monthly anomalies; the number before the years is the month"
+
+[[source]]
+name = "USGS earthquakes"
+url = "https://earthquake.usgs.gov/fdsnws/event/1/count?format=geojson&starttime={month_ago}&minmagnitude=6"
+good_for = "counts by magnitude and dates; use query instead of count for a list"
+credit = "U.S. Geological Survey"
+
+[[source]]
+name = "US Drought Monitor"
+url = "https://usdmdataservices.unl.edu/api/USStatistics/GetDroughtSeverityStatisticsByAreaPercent?aoi=conus&startdate={month_ago}&enddate={today}&statisticsType=1"
+good_for = "weekly percent of area by drought level"
+credit = "U.S. Drought Monitor, National Drought Mitigation Center, UNL, USDA, NOAA"
+
+[[source]]
+name = "US Treasury yields"
+url = "https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/{year}/all?type=daily_treasury_yield_curve&field_tdr_date_value={year}&page&_format=csv"
+good_for = "the official daily yields; replace the year twice for past years"
+
+[[source]]
+name = "Federal Reserve releases"
+url = "https://www.federalreserve.gov/newsevents/pressreleases.htm"
+good_for = "decisions and votes"
+
+[[source]]
+name = "LMArena leaderboard"
+url = "https://datasets-server.huggingface.co/rows?dataset=lmarena-ai%2Fleaderboard-dataset&config=text&split=latest&offset=0&length=20"
+good_for = "AI model rankings"
+credit = "LMArena leaderboard dataset (CC BY 4.0)"
+
+[[source]]
+name = "Launch Library"
+url = "https://ll.thespacedevs.com/2.3.0/launches/previous/?limit=10&mode=list"
+good_for = "rocket launches; upcoming instead of previous for planned ones; 15 calls an hour allowed"
+
+[[source]]
+name = "FDIC failures"
+url = "https://api.fdic.gov/banks/failures?limit=10&sort_by=FAILDATE&sort_order=DESC"
+good_for = "US bank failures"
+
+[[source]]
+name = "US courts"
+url = "https://www.uscourts.gov/judges-judgeships/judicial-vacancies/confirmation-listing"
+good_for = "confirmed federal judges"
+
+[[source]]
+name = "Wahlrecht"
+url = "https://www.wahlrecht.de/umfragen/insa.htm"
+good_for = "German polls; other institutes on the same site"
+
+[[source]]
+name = "Levada"
+url = "https://www.levada.ru/en/ratings/"
+good_for = "approval ratings in Russia"
+
+[[source]]
+name = "OpenSSL"
+url = "https://openssl-library.org/news/vulnerabilities/"
+good_for = "security advisories with severity"

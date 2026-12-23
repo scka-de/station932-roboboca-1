@@ -159,3 +159,31 @@ researcher = "no_research"
 members = 5
 forecast_temperature = 0.3
 parser_temperature = 0.0
+
+[profiles.agent-free]
+description = "Our agent on Google's free Gemma, all tools. Dry run only. The fred tool needs an account in the EEA, Switzerland or the UK."
+engine = "agent"
+forecast = ["gemma-31b", "gemma-26b"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["fred", "open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000     # Gemma allows 14400 tokens a minute, counted as characters / 3
+
+[profiles.agent-nemotron]
+description = "Same agent on Nemotron, without fred. Uses the 50 free OpenRouter calls a day: about 3 questions. Dry run only."
+engine = "agent"
+forecast = ["nemotron-ultra-or"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000

@@ -1074,6 +1074,7 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             run_label="test",
         )
         self.assertEqual(bot_5._max_calls_per_question, 150)
+        self.assertEqual(bot_5._members_to_stop_rounds, 3)
 
         prof_3 = replace(_DEFAULT_PROFILE, members=3)
         bot_3 = build_bot(
@@ -1086,6 +1087,7 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             run_label="test",
         )
         self.assertEqual(bot_3._max_calls_per_question, 90)
+        self.assertEqual(bot_3._members_to_stop_rounds, 2)
 
 
 if __name__ == "__main__":

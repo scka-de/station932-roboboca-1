@@ -17,11 +17,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent.limits import TOOL_NAMES, AgentLimits
 from bot_runtime.settings import LINK_BUDGET_S, RESEARCHER, ModelLink, is_free_model
 
 _SLUG_RE = re.compile(r"[a-z0-9-]+")
 _ALLOWED_ACCESS = frozenset({"free", "free_tier", "paid"})
 _ALLOWED_FUNDING = frozenset({"personal", "metaculus_credits"})
+_ALLOWED_ENGINES = frozenset({"template", "agent"})
 _MAX_PRIOR_LINK_BUDGET_S = 600.0
 _MAX_MEMBERS = 10
 _MAX_TEMPERATURE = 2.0
@@ -46,9 +48,10 @@ _MODEL_KEYS = frozenset(
         "max_output_usd_per_m",
     }
 )
-_PROFILE_KEYS = frozenset(
+_TEMPLATE_PROFILE_KEYS = frozenset(
     {
         "description",
+        "engine",
         "forecast",
         "parser",
         "researcher",
@@ -57,6 +60,33 @@ _PROFILE_KEYS = frozenset(
         "parser_temperature",
     }
 )
+_AGENT_PROFILE_KEYS = frozenset(
+    {
+        "description",
+        "engine",
+        "forecast",
+        "researcher",
+        "members",
+        "forecast_temperature",
+        "tools",
+        "max_steps",
+        "max_searches",
+        "max_pages",
+        "max_result_chars",
+        "max_context_chars",
+    }
+)
+_AGENT_LIMIT_BOUNDS: dict[str, tuple[int, int]] = {
+    "max_steps": (3, 40),
+    "max_searches": (0, 20),
+    "max_pages": (0, 30),
+    "max_result_chars": (1000, 50000),
+    "max_context_chars": (30000, 400000),
+}
+_TOOL_ENV_KEYS: dict[str, str] = {
+    "fred": "FRED_API_KEY",
+    "web_search": "TAVILY_API_KEY",
+}
 
 
 class ProfileError(ValueError):
@@ -75,8 +105,10 @@ class ProfileError(ValueError):
 class Profile:
     """One resolved forecasting strategy from `bot_profiles.toml`.
 
-    The profile's `name` becomes the forecast log's `variant`. Its `parser`
-    chain is also wired into the `summarizer` role (which stays disabled).
+    The profile's `name` becomes the forecast log's `variant`. For template
+    profiles (`engine="template"`), `parser` is also wired into the disabled
+    `summarizer` role. For agent profiles (`engine="agent"`), `parser` is empty
+    and `tools` plus `limits` define the agent's capabilities.
     """
 
     name: str
@@ -87,6 +119,9 @@ class Profile:
     members: int
     forecast_temperature: float
     parser_temperature: float
+    engine: str = "template"
+    tools: tuple[str, ...] = ()
+    limits: AgentLimits | None = None
 
 
 @dataclass(frozen=True)
@@ -451,7 +486,15 @@ def load_profiles(path: Path) -> ProfileBook:
                 problems.append(f"{ctx}: must be a table")
                 continue
 
-            _check_unknown_keys(raw_prof, _PROFILE_KEYS, ctx, problems)
+            engine = raw_prof.get("engine", "template")
+            if not isinstance(engine, str) or engine not in _ALLOWED_ENGINES:
+                problems.append(
+                    f"{ctx}.engine: must be one of {sorted(_ALLOWED_ENGINES)}, got {engine!r}"
+                )
+                continue
+
+            allowed_keys = _AGENT_PROFILE_KEYS if engine == "agent" else _TEMPLATE_PROFILE_KEYS
+            _check_unknown_keys(raw_prof, allowed_keys, ctx, problems)
             before = len(problems)
 
             description = raw_prof.get("description")
@@ -471,10 +514,6 @@ def load_profiles(path: Path) -> ProfileBook:
             if not _is_finite_number(f_temp) or not (0.0 <= float(f_temp) <= _MAX_TEMPERATURE):
                 problems.append(f"{ctx}.forecast_temperature: must be a finite number from 0 to 2")
 
-            p_temp = raw_prof.get("parser_temperature")
-            if not _is_finite_number(p_temp) or not (0.0 <= float(p_temp) <= _MAX_TEMPERATURE):
-                problems.append(f"{ctx}.parser_temperature: must be a finite number from 0 to 2")
-
             forecast_chain = _validate_chain(
                 raw_prof.get("forecast"),
                 context=f"{ctx}.forecast",
@@ -482,13 +521,72 @@ def load_profiles(path: Path) -> ProfileBook:
                 all_model_keys=all_model_keys,
                 problems=problems,
             )
-            parser_chain = _validate_chain(
-                raw_prof.get("parser"),
-                context=f"{ctx}.parser",
-                models=links,
-                all_model_keys=all_model_keys,
-                problems=problems,
-            )
+
+            parser_chain: tuple[ModelLink, ...] | None = ()
+            p_temp: Any = 0.0
+            tools_tuple: tuple[str, ...] = ()
+            limits_obj: AgentLimits | None = None
+
+            if engine == "template":
+                p_temp = raw_prof.get("parser_temperature")
+                if not _is_finite_number(p_temp) or not (0.0 <= float(p_temp) <= _MAX_TEMPERATURE):
+                    problems.append(
+                        f"{ctx}.parser_temperature: must be a finite number from 0 to 2"
+                    )
+                parser_chain = _validate_chain(
+                    raw_prof.get("parser"),
+                    context=f"{ctx}.parser",
+                    models=links,
+                    all_model_keys=all_model_keys,
+                    problems=problems,
+                )
+            else:
+                raw_tools = raw_prof.get("tools")
+                if not isinstance(raw_tools, list) or not raw_tools:
+                    problems.append(f"{ctx}.tools: must be a non-empty list of tool names")
+                else:
+                    seen_tools: set[str] = set()
+                    valid_tools: list[str] = []
+                    for tname in raw_tools:
+                        if not isinstance(tname, str) or tname not in TOOL_NAMES:
+                            problems.append(
+                                f"{ctx}.tools: unknown tool {tname!r} (allowed: {list(TOOL_NAMES)})"
+                            )
+                        elif tname in seen_tools:
+                            problems.append(f"{ctx}.tools: duplicate tool {tname!r}")
+                        else:
+                            seen_tools.add(tname)
+                            valid_tools.append(tname)
+                    tools_tuple = tuple(valid_tools)
+
+                limit_vals: dict[str, int] = {}
+                for field_name, (lo, hi) in _AGENT_LIMIT_BOUNDS.items():
+                    val = raw_prof.get(field_name)
+                    if not _is_strict_int(val) or not (lo <= val <= hi):
+                        problems.append(f"{ctx}.{field_name}: must be an integer from {lo} to {hi}")
+                    else:
+                        limit_vals[field_name] = int(val)
+                if len(limit_vals) == len(_AGENT_LIMIT_BOUNDS):
+                    limits_obj = AgentLimits(**limit_vals)
+
+                if forecast_chain is not None:
+                    if "fred" in tools_tuple and any(
+                        lnk.model.endswith(":free") for lnk in forecast_chain
+                    ):
+                        problems.append(
+                            f"{ctx}: 'fred' tool cannot be combined with ':free' models"
+                        )
+                    if limits_obj is not None:
+                        tpms = [
+                            lnk.tokens_per_minute
+                            for lnk in forecast_chain
+                            if lnk.tokens_per_minute is not None
+                        ]
+                        if tpms and (limits_obj.max_context_chars / 3.0) > min(tpms):
+                            problems.append(
+                                f"{ctx}.max_context_chars: {limits_obj.max_context_chars}/3 "
+                                f"exceeds smallest tokens_per_minute ({min(tpms)})"
+                            )
 
             if len(problems) == before and forecast_chain is not None and parser_chain is not None:
                 profile = Profile(
@@ -500,6 +598,9 @@ def load_profiles(path: Path) -> ProfileBook:
                     members=int(members),
                     forecast_temperature=float(f_temp),
                     parser_temperature=float(p_temp),
+                    engine=engine,
+                    tools=tools_tuple,
+                    limits=limits_obj,
                 )
                 profiles[name] = profile
                 missing_approval: list[str] = []
@@ -524,6 +625,11 @@ def load_profiles(path: Path) -> ProfileBook:
     )
 
 
+def _env_key_present(environ: Mapping[str, str], key_name: str) -> bool:
+    val = environ.get(key_name, "").strip()
+    return bool(val) and val != "REPLACE_ME"
+
+
 def check_runnable(
     book: ProfileBook,
     name: str,
@@ -532,8 +638,9 @@ def check_runnable(
     """Return human-readable reasons why profile `name` cannot run right now.
 
     Checks that the profile exists, all of its models are approved, no paid
-    models are used (until spending limits are enabled), and required provider
-    API keys are set in `environ`. Never includes secret values in the output.
+    models are used (until spending limits are enabled), required provider
+    API keys are set, and any tool keys (`FRED_API_KEY`, `TAVILY_API_KEY`) are
+    present and not `REPLACE_ME`. Never includes secret values in the output.
     Returns an empty list when the profile is ready to run.
     """
     profile = book.profiles.get(name)
@@ -554,18 +661,24 @@ def check_runnable(
             continue
         if link.model.startswith("gemini/"):
             if (
-                not environ.get("GEMINI_API_KEY", "").strip()
+                not _env_key_present(environ, "GEMINI_API_KEY")
                 and "GEMINI_API_KEY" not in missing_keys
             ):
                 missing_keys.add("GEMINI_API_KEY")
                 reasons.append("missing provider key GEMINI_API_KEY")
         elif (
             link.model.startswith("openrouter/")
-            and not environ.get("OPENROUTER_API_KEY", "").strip()
+            and not _env_key_present(environ, "OPENROUTER_API_KEY")
             and "OPENROUTER_API_KEY" not in missing_keys
         ):
             missing_keys.add("OPENROUTER_API_KEY")
             reasons.append("missing provider key OPENROUTER_API_KEY")
+
+    for tool_name in profile.tools:
+        env_key = _TOOL_ENV_KEYS.get(tool_name)
+        if env_key and not _env_key_present(environ, env_key) and env_key not in missing_keys:
+            missing_keys.add(env_key)
+            reasons.append(f"missing tool key {env_key}")
 
     return reasons
 
@@ -573,20 +686,36 @@ def check_runnable(
 def strategy_identity(profile: Profile) -> dict[str, Any]:
     """Return the strategy-only fields of `profile` that define forecast identity.
 
-    Includes forecast and parser model names, effective temperatures (`None`
-    when `send_temperature` is False), `max_output_tokens`, `researcher`, and
-    `members`. Excludes operational parameters such as timeouts and pacing so
-    tuning operations does not split a strategy's history.
+    Template profiles keep the exact legacy schema (`forecast`, `parser`,
+    `researcher`, `members`). Agent profiles record `engine`, `forecast`,
+    `members`, sorted `tools`, and `limits`. Operational parameters such as
+    timeouts and pacing are excluded so tuning them does not split history.
     """
+    forecast_list = [
+        {
+            "model": link.model,
+            "temperature": profile.forecast_temperature if link.send_temperature else None,
+            "max_output_tokens": link.max_output_tokens,
+        }
+        for link in profile.forecast
+    ]
+    if profile.engine == "agent":
+        assert profile.limits is not None
+        return {
+            "engine": "agent",
+            "forecast": forecast_list,
+            "members": profile.members,
+            "tools": sorted(profile.tools),
+            "limits": {
+                "max_steps": profile.limits.max_steps,
+                "max_searches": profile.limits.max_searches,
+                "max_pages": profile.limits.max_pages,
+                "max_result_chars": profile.limits.max_result_chars,
+                "max_context_chars": profile.limits.max_context_chars,
+            },
+        }
     return {
-        "forecast": [
-            {
-                "model": link.model,
-                "temperature": profile.forecast_temperature if link.send_temperature else None,
-                "max_output_tokens": link.max_output_tokens,
-            }
-            for link in profile.forecast
-        ],
+        "forecast": forecast_list,
         "parser": [
             {
                 "model": link.model,

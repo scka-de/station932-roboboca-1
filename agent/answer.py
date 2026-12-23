@@ -1,0 +1,394 @@
+"""Format `finish` instructions and validate agent answers into library prediction types.
+
+Called by `agent.loop` when building the initial user prompt (`answer_format`)
+and when validating a `finish` tool call (`read_answer`). Imports only payload
+validation from `forecast_log.records` so invalid forecasts are caught before
+returning to the bot framework.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from forecasting_tools.data_models.multiple_choice_report import (
+    PredictedOption,
+    PredictedOptionList,
+)
+from forecasting_tools.data_models.numeric_report import NumericDistribution, Percentile
+from forecasting_tools.data_models.questions import (
+    BinaryQuestion,
+    DateQuestion,
+    DiscreteQuestion,
+    MetaculusQuestion,
+    MultipleChoiceQuestion,
+    NumericQuestion,
+)
+
+from agent.calc import LEVELS
+from forecast_log.records import payload_problems, prediction_to_payload, question_snapshot
+
+_PERCENTILE_KEYS: tuple[str, ...] = ("5", "10", "20", "40", "50", "60", "80", "90", "95")
+_MIN_REASONING_CHARS = 50
+_MAX_REASONING_CHARS = 4000
+_MAX_ERROR_CHARS = 300
+
+
+class AnswerError(ValueError):
+    """Raised when `finish` arguments are invalid for the question.
+
+    The error message is written directly for the model so it can fix the
+    answer on its next turn.
+    """
+
+
+@dataclass(frozen=True)
+class Answer:
+    """Validated prediction object ready for `forecasting_tools`, plus public reasoning."""
+
+    prediction: float | PredictedOptionList | NumericDistribution
+    reasoning: str
+
+
+def _short_error(text: str) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) > _MAX_ERROR_CHARS:
+        return cleaned[: _MAX_ERROR_CHARS - 3] + "..."
+    return cleaned
+
+
+def _check_finite_number(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise AnswerError(f"{name} must be a number, not {type(value).__name__}")
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise AnswerError(f"{name} is too large to represent as a finite number") from exc
+    if not math.isfinite(out):
+        raise AnswerError(f"{name} must be a finite number")
+    return out
+
+
+def _parse_iso_timestamp(value: Any, key: str) -> float:
+    if not isinstance(value, str) or not value.strip():
+        raise AnswerError(f"percentile {key!r} must be an ISO date string like '2027-06-15'")
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+        dt = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+        return dt.timestamp()
+    except (ValueError, OverflowError) as exc:
+        raise AnswerError(
+            f"percentile {key!r} is not a valid ISO date or datetime: {value!r}"
+        ) from exc
+
+
+def _format_utc_date(dt: datetime) -> str:
+    aware = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+    return aware.strftime("%Y-%m-%d")
+
+
+def answer_format(question: MetaculusQuestion) -> str:
+    """Describe the exact `finish` arguments for `question` with placeholders and bounds.
+
+    Puts `reasoning` first and uses non-numeric placeholders so echoing the
+    example back unchanged fails validation. Raises `TypeError` for unsupported
+    question types.
+    """
+    if isinstance(question, BinaryQuestion):
+        example = {
+            "thought": "<short final note>",
+            "tool": "finish",
+            "args": {
+                "reasoning": "<public reasoning, 80 to 300 words>",
+                "probability": "<number from 0.01 to 0.99>",
+            },
+        }
+        return (
+            "Finish format (binary question): give a probability strictly between 0 and 1 "
+            "(not a percent; clamped to 0.01..0.99).\n"
+            f"Example: {json.dumps(example)}"
+        )
+
+    if isinstance(question, MultipleChoiceQuestion):
+        probs_example = dict.fromkeys(question.options, "<number in 0..1>")
+        example = {
+            "thought": "<short final note>",
+            "tool": "finish",
+            "args": {
+                "reasoning": "<public reasoning, 80 to 300 words>",
+                "probabilities": probs_example,
+            },
+        }
+        return (
+            "Finish format (multiple choice): give every listed option exactly once with "
+            f"probabilities summing to 1.0. Options: {question.options}.\n"
+            f"Example: {json.dumps(example)}"
+        )
+
+    if isinstance(question, (DiscreteQuestion, NumericQuestion)):
+        lo_val = (
+            question.nominal_lower_bound
+            if isinstance(question, DiscreteQuestion) and question.nominal_lower_bound is not None
+            else question.lower_bound
+        )
+        hi_val = (
+            question.nominal_upper_bound
+            if isinstance(question, DiscreteQuestion) and question.nominal_upper_bound is not None
+            else question.upper_bound
+        )
+        lo_desc = f"{lo_val} ({'open' if question.open_lower_bound else 'closed'})"
+        hi_desc = f"{hi_val} ({'open' if question.open_upper_bound else 'closed'})"
+        unit = question.unit_of_measure or "no unit"
+        pcts = dict.fromkeys(_PERCENTILE_KEYS, "<number>")
+        example = {
+            "thought": "<short final note>",
+            "tool": "finish",
+            "args": {
+                "reasoning": "<public reasoning, 80 to 300 words>",
+                "percentiles": pcts,
+            },
+        }
+        kind = "discrete" if isinstance(question, DiscreteQuestion) else "numeric"
+        return (
+            f"Finish format ({kind} question): give all nine non-decreasing percentiles "
+            f"5, 10, 20, 40, 50, 60, 80, 90, 95. Unit: {unit}. "
+            f"Bounds: lower={lo_desc}, upper={hi_desc}.\n"
+            f"Example: {json.dumps(example)}"
+        )
+
+    if isinstance(question, DateQuestion):
+        lo_desc = f"{_format_utc_date(question.lower_bound)} ({'open' if question.open_lower_bound else 'closed'})"
+        hi_desc = f"{_format_utc_date(question.upper_bound)} ({'open' if question.open_upper_bound else 'closed'})"
+        pcts = dict.fromkeys(_PERCENTILE_KEYS, "<ISO date YYYY-MM-DD>")
+        example = {
+            "thought": "<short final note>",
+            "tool": "finish",
+            "args": {
+                "reasoning": "<public reasoning, 80 to 300 words>",
+                "percentiles": pcts,
+            },
+        }
+        return (
+            "Finish format (date question): give all nine non-decreasing ISO dates "
+            f"5, 10, 20, 40, 50, 60, 80, 90, 95 (UTC when no offset). "
+            f"Bounds: lower={lo_desc}, upper={hi_desc}.\n"
+            f"Example: {json.dumps(example)}"
+        )
+
+    raise TypeError(f"Unsupported question type: {type(question).__name__}")
+
+
+def _read_reasoning(args: Mapping[str, Any]) -> str:
+    raw = args.get("reasoning")
+    if not isinstance(raw, str):
+        raise AnswerError("reasoning must be a string of at least 50 characters")
+    text = raw.strip()
+    if len(text) < _MIN_REASONING_CHARS:
+        raise AnswerError(
+            f"reasoning is too short ({len(text)} chars); write at least {_MIN_REASONING_CHARS} characters"
+        )
+    return text[:_MAX_REASONING_CHARS]
+
+
+def _read_binary(args: Mapping[str, Any]) -> float:
+    if "probability" not in args:
+        raise AnswerError("missing 'probability' field")
+    val = _check_finite_number(args["probability"], "probability")
+    if val <= 0.0 or val >= 1.0:
+        raise AnswerError(
+            "probability must be strictly between 0 and 1: use a number from 0.01 to 0.99, not percent"
+        )
+    return max(0.01, min(0.99, val))
+
+
+def _read_multiple_choice(
+    args: Mapping[str, Any], question: MultipleChoiceQuestion
+) -> PredictedOptionList:
+    raw = args.get("probabilities")
+    if not isinstance(raw, Mapping):
+        raise AnswerError("'probabilities' must be an object mapping option names to numbers")
+
+    canonical = {opt.strip().lower(): opt for opt in question.options}
+    matched: dict[str, float] = {}
+    extra: list[str] = []
+
+    for k, v in raw.items():
+        if not isinstance(k, str):
+            raise AnswerError("option names in 'probabilities' must be strings")
+        norm = k.strip().lower()
+        opt = canonical.get(norm)
+        if opt is None:
+            extra.append(k)
+            continue
+        if opt in matched:
+            raise AnswerError(f"option {opt!r} was given more than once")
+        num = _check_finite_number(v, f"probability for {opt!r}")
+        if num < 0.0 or num > 1.0:
+            raise AnswerError(f"probability for {opt!r} must be in [0, 1], got {num}")
+        matched[opt] = num
+
+    missing = [opt for opt in question.options if opt not in matched]
+    if missing or extra:
+        parts: list[str] = []
+        if missing:
+            parts.append(f"missing options: {missing}")
+        if extra:
+            parts.append(f"unknown options: {extra}")
+        raise AnswerError("; ".join(parts))
+
+    ordered_vals = [matched[opt] for opt in question.options]
+    total = sum(ordered_vals)
+    if total < 0.98 or total > 1.02:
+        raise AnswerError(f"probabilities sum to {total:.4f}; they must sum to 1.0 (0.98 to 1.02)")
+
+    k_opts = len(ordered_vals)
+    floor = min(0.005, 0.5 / k_opts)
+    vals = [v / total for v in ordered_vals]
+    locked: set[int] = set()
+    while True:
+        newly_below = [i for i in range(k_opts) if i not in locked and vals[i] < floor]
+        if not newly_below:
+            break
+        locked.update(newly_below)
+        for i in locked:
+            vals[i] = floor
+        rem_mass = 1.0 - floor * len(locked)
+        free_idxs = [i for i in range(k_opts) if i not in locked]
+        free_sum = sum(vals[i] for i in free_idxs)
+        if free_sum <= 0.0:
+            even = rem_mass / len(free_idxs)
+            for i in free_idxs:
+                vals[i] = even
+        else:
+            scale = rem_mass / free_sum
+            for i in free_idxs:
+                vals[i] *= scale
+
+    return PredictedOptionList(
+        predicted_options=[
+            PredictedOption(option_name=opt, probability=prob)
+            for opt, prob in zip(question.options, vals, strict=True)
+        ]
+    )
+
+
+def _read_percentiles_map(args: Mapping[str, Any]) -> Mapping[str, Any]:
+    raw = args.get("percentiles")
+    if not isinstance(raw, Mapping):
+        raise AnswerError(
+            "'percentiles' must be an object with keys 5, 10, 20, 40, 50, 60, 80, 90, 95"
+        )
+    keys = {str(k) if isinstance(k, str) else repr(k) for k in raw}
+    expected = set(_PERCENTILE_KEYS)
+    if keys != expected:
+        missing = sorted(expected - keys, key=int)
+        extra = sorted(keys - expected)
+        parts: list[str] = []
+        if missing:
+            parts.append(f"missing percentiles: {missing}")
+        if extra:
+            parts.append(f"unexpected percentiles: {extra}")
+        raise AnswerError("; ".join(parts))
+    return raw
+
+
+def _read_numeric(
+    args: Mapping[str, Any], question: NumericQuestion | DiscreteQuestion
+) -> NumericDistribution:
+    raw = _read_percentiles_map(args)
+    vals = [_check_finite_number(raw[k], f"percentile {k!r}") for k in _PERCENTILE_KEYS]
+    for i in range(len(vals) - 1):
+        if vals[i] > vals[i + 1]:
+            raise AnswerError(
+                f"percentiles must be non-decreasing: p{_PERCENTILE_KEYS[i]}={vals[i]} > p{_PERCENTILE_KEYS[i + 1]}={vals[i + 1]}"
+            )
+    if not question.open_lower_bound and vals[0] < question.lower_bound:
+        raise AnswerError(
+            f"lower bound {question.lower_bound} is closed; p5 ({vals[0]}) cannot be below it"
+        )
+    if not question.open_upper_bound and vals[-1] > question.upper_bound:
+        raise AnswerError(
+            f"upper bound {question.upper_bound} is closed; p95 ({vals[-1]}) cannot be above it"
+        )
+    declared = [Percentile(percentile=lv, value=val) for lv, val in zip(LEVELS, vals, strict=True)]
+    try:
+        return NumericDistribution.from_question(declared, question)
+    except Exception as exc:
+        raise AnswerError(_short_error(f"{type(exc).__name__}: {exc}")) from exc
+
+
+def _read_date(args: Mapping[str, Any], question: DateQuestion) -> NumericDistribution:
+    raw = _read_percentiles_map(args)
+    vals = [_parse_iso_timestamp(raw[k], k) for k in _PERCENTILE_KEYS]
+    for i in range(len(vals) - 1):
+        if vals[i] > vals[i + 1]:
+            raise AnswerError(
+                f"percentiles must be non-decreasing: p{_PERCENTILE_KEYS[i]} > p{_PERCENTILE_KEYS[i + 1]}"
+            )
+    lo_ts = question.lower_bound.timestamp()
+    hi_ts = question.upper_bound.timestamp()
+    if not question.open_lower_bound and vals[0] < lo_ts:
+        raise AnswerError(
+            f"lower bound {_format_utc_date(question.lower_bound)} is closed; p5 cannot be before it"
+        )
+    if not question.open_upper_bound and vals[-1] > hi_ts:
+        raise AnswerError(
+            f"upper bound {_format_utc_date(question.upper_bound)} is closed; p95 cannot be after it"
+        )
+    declared = [Percentile(percentile=lv, value=val) for lv, val in zip(LEVELS, vals, strict=True)]
+    try:
+        return NumericDistribution.from_question(declared, question)
+    except Exception as exc:
+        raise AnswerError(_short_error(f"{type(exc).__name__}: {exc}")) from exc
+
+
+def read_answer(args: Mapping[str, Any], question: MetaculusQuestion) -> Answer:
+    """Validate `finish` arguments and convert them into the library's prediction type.
+
+    Runs `prediction_to_payload` and `payload_problems` on the constructed
+    prediction so invalid distributions or edge-case library errors surface as
+    `AnswerError` (message <= 300 chars). Raises `TypeError` for unsupported
+    question types.
+    """
+    if not isinstance(
+        question,
+        (BinaryQuestion, MultipleChoiceQuestion, NumericQuestion, DiscreteQuestion, DateQuestion),
+    ):
+        raise TypeError(f"Unsupported question type: {type(question).__name__}")
+
+    if not isinstance(args, Mapping):
+        raise AnswerError("finish args must be a JSON object")
+
+    reasoning = _read_reasoning(args)
+
+    prediction: float | PredictedOptionList | NumericDistribution
+    if isinstance(question, BinaryQuestion):
+        prediction = _read_binary(args)
+    elif isinstance(question, MultipleChoiceQuestion):
+        prediction = _read_multiple_choice(args, question)
+    elif isinstance(question, (DiscreteQuestion, NumericQuestion)):
+        prediction = _read_numeric(args, question)
+    else:
+        prediction = _read_date(args, question)
+
+    try:
+        payload = prediction_to_payload(prediction, question)
+        if payload is None:
+            raise AnswerError("prediction produced no payload")
+        problems = payload_problems(payload, question_snapshot(question))
+    except AnswerError:
+        raise
+    except Exception as exc:
+        raise AnswerError(_short_error(f"{type(exc).__name__}: {exc}")) from exc
+
+    if problems:
+        raise AnswerError(_short_error("; ".join(problems)))
+
+    return Answer(prediction=prediction, reasoning=reasoning)

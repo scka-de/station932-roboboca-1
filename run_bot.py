@@ -35,6 +35,10 @@ from bot_runtime.settings import ALLOWED_TOURNAMENT_SLUG
 DEFAULT_LOG_DIR = Path("benchmarks/forecast_log")
 DEFAULT_LOCK_PATH = Path("benchmarks/run_bot.lock")
 DEFAULT_PROFILES_PATH = Path(__file__).resolve().parent / "bot_profiles.toml"
+FRED_API_NOTICE = (
+    "This product uses the FRED® API but is not endorsed or certified "
+    "by the Federal Reserve Bank of St. Louis."
+)
 
 
 class _RedactingFormatter(logging.Formatter):
@@ -127,22 +131,49 @@ def _validate_args(args: argparse.Namespace) -> str | None:
 
 
 def _print_profiles(book: ProfileBook, environ: Mapping[str, str]) -> None:
-    """Print every configured profile, its chains, and whether it can run now."""
+    """Print every configured profile, its engine, chains or tools, and whether it can run now."""
     for name, profile in book.profiles.items():
         mark = " [default]" if name == book.default_profile else ""
         forecast_chain = " -> ".join(link.key or link.model for link in profile.forecast)
-        parser_chain = " -> ".join(link.key or link.model for link in profile.parser)
         rounds_note = (
             "" if any(link.retry_in_rounds for link in profile.forecast) else " | no outage rounds"
         )
         reasons = check_runnable(book, name, environ)
         status = "ready" if not reasons else "not runnable: " + "; ".join(reasons)
         print(f"{name}{mark}: {profile.description}")
-        print(
-            f"  forecast: {forecast_chain} | parser: {parser_chain} | "
-            f"members: {profile.members}{rounds_note}"
-        )
+        if profile.engine == "agent":
+            tools_str = ", ".join(profile.tools)
+            print(
+                f"  engine: {profile.engine} | forecast: {forecast_chain} | "
+                f"tools: {tools_str} | members: {profile.members}{rounds_note}"
+            )
+        else:
+            parser_chain = " -> ".join(link.key or link.model for link in profile.parser)
+            print(
+                f"  engine: {profile.engine} | forecast: {forecast_chain} | "
+                f"parser: {parser_chain} | members: {profile.members}{rounds_note}"
+            )
         print(f"  status: {status}")
+
+
+def _format_agent_finished_line(data: Mapping[str, Any]) -> str:
+    """Format one `agent_finished` event payload as a compact summary line."""
+    outcomes = data.get("outcomes")
+    failed_tools = 0
+    if isinstance(outcomes, Mapping):
+        for tool_counts in outcomes.values():
+            if isinstance(tool_counts, Mapping):
+                for status, count in tool_counts.items():
+                    if status != "ok" and isinstance(count, int):
+                        failed_tools += count
+    forced = data.get("forced_by") or "none"
+    evidence = "yes" if data.get("evidence") else "NO"
+    return (
+        f"agent: steps={data.get('steps', 0)} searches={data.get('searches', 0)} "
+        f"pages={data.get('pages', 0)} failed_tools={failed_tools} "
+        f"bad_replies={data.get('bad_replies', 0)} forced_by={forced} "
+        f"evidence={evidence}"
+    )
 
 
 def _print_summary(
@@ -153,7 +184,7 @@ def _print_summary(
     redact_fn: Any,
     profile_name: str,
 ) -> None:
-    """Print redacted per-question status lines and an overall failure-rate summary."""
+    """Print redacted per-question status lines, agent lines, and an overall summary."""
     from forecast_log import degraded_reasons
 
     records = [
@@ -164,6 +195,8 @@ def _print_summary(
     skipped_ids = started.data.get("skipped_question_ids", []) if started else []
     deferred_ids = started.data.get("deferred_question_ids", []) if started else []
     money_alarms = sum(1 for e in events if e.event == "money_alarm")
+    agent_finished_events = [e for e in events if e.event == "agent_finished"]
+    printed_agent_events: set[int] = set()
 
     degraded_count = 0
     failed_count = 0
@@ -189,6 +222,14 @@ def _print_summary(
                 f"degraded={degraded_str} submit={rec.submit_status}"
             )
         )
+        for idx, ev in enumerate(agent_finished_events):
+            if ev.question_id == rec.question_id and idx not in printed_agent_events:
+                printed_agent_events.add(idx)
+                print(redact_fn(_format_agent_finished_line(ev.data)))
+
+    for idx, ev in enumerate(agent_finished_events):
+        if idx not in printed_agent_events:
+            print(redact_fn(_format_agent_finished_line(ev.data)))
 
     attempted = (
         len(started.data.get("question_ids", []))
@@ -214,6 +255,15 @@ def _print_summary(
             f"cost_usd={cost_str} money_alarms={money_alarms}"
         )
     )
+    if agent_finished_events:
+        no_evidence = sum(1 for e in agent_finished_events if not e.data.get("evidence"))
+        forced_count = sum(1 for e in agent_finished_events if e.data.get("forced_by"))
+        print(
+            redact_fn(
+                f"Agent summary: runs={len(agent_finished_events)} "
+                f"no_evidence={no_evidence} forced={forced_count}"
+            )
+        )
     print(f"Forecast log: {store.forecasts_path}")
     print(f"Run ID: {run_id}")
 
@@ -314,6 +364,9 @@ def main(
                 store=store,
                 run_label=args.mode,
             )
+
+            if "fred" in profile.tools:
+                print(FRED_API_NOTICE)
 
             if args.mode == "test_questions":
                 reports = asyncio.run(

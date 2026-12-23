@@ -1,12 +1,12 @@
-"""Production bot (`RoboBot`) and runtime safety guards built on the template bot.
+"""Production bots (`RoboBot`, `AgentBot`) and runtime safety guards.
 
-Called by `run_bot.py` via `build_bot()`. Wraps `FallTemplateBot2026` with two
-mixins around `ForecastLogMixin`:
+Called by `run_bot.py` via `build_bot()`. Wraps `FallTemplateBot2026` (or
+`AgentForecaster` for agent profiles) with two mixins around `ForecastLogMixin`:
 - `QuestionGuardMixin` (outer): orders and caps the question queue, runs one
   question at a time with an `asyncio.Lock`, and falls back to empty research.
 - `MemberGuardMixin` (inner): enforces pre-flight safety checks, opens the
-  per-question and per-member `ContextVar` scopes, caps research time, and
-  retries invalid ensemble member forecasts.
+  per-question and per-member `ContextVar` scopes, caps research time, retries
+  invalid ensemble member forecasts, and exposes runtime configuration.
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from forecasting_tools.data_models.forecast_report import (
     ForecastReport,
@@ -60,6 +60,9 @@ from forecast_log import (
     read_already_forecasted,
 )
 from main import FallTemplateBot2026
+
+if TYPE_CHECKING:
+    from bot_runtime.agent_bot import AgentBot
 
 logger = logging.getLogger(__name__)
 
@@ -376,16 +379,6 @@ class MemberGuardMixin:
         if problems:
             raise InvalidForecast("; ".join(problems))
 
-
-class RoboBot(QuestionGuardMixin, ForecastLogMixin, MemberGuardMixin, FallTemplateBot2026):
-    """Forecasting bot combining runtime guards, forecast logging, and the template bot.
-
-    Mixin order matters: `QuestionGuardMixin` runs first (queueing, lock,
-    research fallback), then `ForecastLogMixin` records the run and question,
-    then `MemberGuardMixin` runs pre-checks, scopes, and member retries around
-    `FallTemplateBot2026`.
-    """
-
     def configure_runtime(
         self,
         *,
@@ -415,6 +408,16 @@ class RoboBot(QuestionGuardMixin, ForecastLogMixin, MemberGuardMixin, FallTempla
         return list(self._model_pool.money_alarms)
 
 
+class RoboBot(QuestionGuardMixin, ForecastLogMixin, MemberGuardMixin, FallTemplateBot2026):
+    """Forecasting bot combining runtime guards, forecast logging, and the template bot.
+
+    Mixin order matters: `QuestionGuardMixin` runs first (queueing, lock,
+    research fallback), then `ForecastLogMixin` records the run and question,
+    then `MemberGuardMixin` runs pre-checks, scopes, and member retries around
+    `FallTemplateBot2026`.
+    """
+
+
 def _bot_runtime_sources() -> list[Path]:
     runtime_dir = Path(__file__).resolve().parent
     return sorted(p for p in runtime_dir.glob("*.py") if p.is_file())
@@ -429,14 +432,27 @@ def build_bot(
     max_questions: int | None,
     store: ForecastLogStore,
     run_label: str,
-) -> RoboBot:
-    """Build a configured `RoboBot` from a resolved `Profile` with guards and logging enabled.
+) -> RoboBot | AgentBot:
+    """Build a configured bot from a resolved `Profile` with guards and logging enabled.
 
-    Called by `run_bot.main()`. Wires a single shared `ModelPool`, a
-    `GuardedMetaculusClient`, `ResilientLlm` instances for `default`, `parser`,
-    and `summarizer` (using `profile.parser`), sets `variant = profile.name`,
-    and attaches `run_metadata` for `run_started`. Returns the ready `RoboBot`.
+    Called by `run_bot.main()`. Dispatches agent profiles to `build_agent_bot()`
+    and template profiles to `RoboBot`. Wires a single shared `ModelPool`, a
+    `GuardedMetaculusClient`, `ResilientLlm` instances for configured roles,
+    sets `variant = profile.name`, and attaches `run_metadata` for `run_started`.
     """
+    if profile.engine == "agent":
+        from bot_runtime.agent_bot import build_agent_bot
+
+        return build_agent_bot(
+            profile=profile,
+            run_metadata=run_metadata,
+            publish=publish,
+            reforecast=reforecast,
+            max_questions=max_questions,
+            store=store,
+            run_label=run_label,
+        )
+
     pool = ModelPool()
     client = GuardedMetaculusClient()
     llms: dict[str, Any] = {
