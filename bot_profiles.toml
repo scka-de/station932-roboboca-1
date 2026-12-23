@@ -64,15 +64,25 @@ attempts = 2
 min_interval_s = 3.5
 retry_in_rounds = false
 
+[models.nemotron-super-or]
+model = "openrouter/nvidia/nemotron-3.5-super-vl:free"
+access = "free"
+approved = true
+limit_group = "openrouter:free"
+timeout_s = 120
+attempts = 2
+min_interval_s = 3.5
+retry_in_rounds = false
+
 [models.gemini-36-flash]
 model = "gemini/gemini-3.6-flash"
 access = "free_tier"
-approved = false
+approved = true             # 2026-12-23: only while the key's project has no billing account
 limit_group = "gemini/gemini-3.6-flash"
 timeout_s = 120
-attempts = 2
-min_interval_s = 6.5        # placeholder until the owner reads the limits in AI Studio
-retry_in_rounds = false
+attempts = 3
+min_interval_s = 13.0       # free tier: 5 requests a minute and 20 a day (AI Studio, 2026-12-23)
+retry_in_rounds = true      # Google often answers 503 for a few minutes
 
 [models.glm-53-flash]
 model = "openrouter/z-ai/glm-5.3-flash"
@@ -178,6 +188,34 @@ max_context_chars = 36000     # Gemma allows 14400 tokens a minute, counted as c
 description = "Same agent on Nemotron, without fred. Uses the 50 free OpenRouter calls a day: about 3 questions. Dry run only."
 engine = "agent"
 forecast = ["nemotron-ultra-or"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+
+[profiles.agent-gemini-flash]
+description = "Same agent on Gemini 3.6 Flash (free tier), all tools. Up to 13 calls a question and 20 a day: one question a day. Dry run only."
+engine = "agent"
+forecast = ["gemini-36-flash"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["fred", "open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+
+[profiles.agent-nemotron-super]
+description = "Same agent on Nemotron 3.5 Super, with Ultra as backup, without fred. Shares the 50 free OpenRouter calls a day. Dry run only."
+engine = "agent"
+forecast = ["nemotron-super-or", "nemotron-ultra-or"]
 researcher = "no_research"
 members = 1
 forecast_temperature = 0.3

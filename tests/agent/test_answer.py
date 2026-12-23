@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import unittest
 from datetime import UTC, datetime
+from typing import Any
 
 from forecasting_tools.data_models.multiple_choice_report import PredictedOptionList
 from forecasting_tools.data_models.numeric_report import NumericDistribution
@@ -92,7 +93,12 @@ class TestAnswer(unittest.TestCase):
             0.99,
             delta=1e-6,
         )
-        for bad in (0, 1, 7, True, "0.1"):
+        self.assertAlmostEqual(
+            read_answer({"reasoning": VALID_REASONING, "probability": "0.1"}, q).prediction,  # type: ignore[arg-type]
+            0.1,
+            delta=1e-6,
+        )
+        for bad in (0, 1, 7, True):
             with self.subTest(bad=bad), self.assertRaises(AnswerError):
                 read_answer({"reasoning": VALID_REASONING, "probability": bad}, q)
 
@@ -280,6 +286,123 @@ class TestAnswer(unittest.TestCase):
         ans = read_answer({"reasoning": "x" * 50, "probability": 0.4}, q)
         self.assertEqual(len(ans.reasoning), 50)
         self.assertAlmostEqual(float(ans.prediction), 0.4, places=9)
+
+    def test_percentile_key_spellings_bad_keys_and_duplicates(self) -> None:
+        q_num = self._numeric(open_lower=False, open_upper=True, lower=0.0, upper=100.0)
+        base_num = {
+            "5": 10.0,
+            "10": 20.0,
+            "20": 30.0,
+            "40": 40.0,
+            "50": 50.0,
+            "60": 60.0,
+            "80": 70.0,
+            "90": 80.0,
+            "95": 90.0,
+        }
+        ref_num = read_answer({"reasoning": VALID_REASONING, "percentiles": base_num}, q_num)
+        assert isinstance(ref_num.prediction, NumericDistribution)
+        ref_num_cdf = [p.percentile for p in ref_num.prediction.get_cdf()]
+
+        q_date = self._date(open_lower=True, open_upper=True)
+        base_date = {
+            "5": "2027-02-01",
+            "10": "2027-03-01",
+            "20": "2027-04-01",
+            "40": "2027-05-01",
+            "50": "2027-06-01",
+            "60": "2027-07-01",
+            "80": "2027-08-01",
+            "90": "2027-09-01",
+            "95": "2027-10-01",
+        }
+        ref_date = read_answer({"reasoning": VALID_REASONING, "percentiles": base_date}, q_date)
+        assert isinstance(ref_date.prediction, NumericDistribution)
+        ref_date_cdf = [p.percentile for p in ref_date.prediction.get_cdf()]
+
+        def _transform_keys(mapping: dict[str, Any], style: str) -> dict[str, Any]:
+            out: dict[str, Any] = {}
+            for k, v in mapping.items():
+                if style == "ordinal":
+                    out[f"{k}th"] = v
+                elif style == "p_lower":
+                    out[f"p{k}"] = v
+                elif style == "p_upper":
+                    out[f"P{k}"] = v
+                elif style == "spaces":
+                    out[f" {k} "] = v
+                elif style == "percent":
+                    out[f"{k}%"] = v
+                elif style == "float":
+                    out[f"{k}.0"] = v
+                elif style == "zero_pad":
+                    out[k.zfill(2)] = v
+            return out
+
+        for style in ("ordinal", "p_lower", "p_upper", "spaces", "percent", "float", "zero_pad"):
+            with self.subTest(style=style):
+                ans_n = read_answer(
+                    {"reasoning": VALID_REASONING, "percentiles": _transform_keys(base_num, style)},
+                    q_num,
+                )
+                assert isinstance(ans_n.prediction, NumericDistribution)
+                self.assertEqual([p.percentile for p in ans_n.prediction.get_cdf()], ref_num_cdf)
+
+                ans_d = read_answer(
+                    {
+                        "reasoning": VALID_REASONING,
+                        "percentiles": _transform_keys(base_date, style),
+                    },
+                    q_date,
+                )
+                assert isinstance(ans_d.prediction, NumericDistribution)
+                self.assertEqual([p.percentile for p in ans_d.prediction.get_cdf()], ref_date_cdf)
+
+        for bad_key in ("0.05", "five", "105", "5thh"):
+            with self.subTest(bad_key=bad_key):
+                bad_map = {bad_key if k == "5" else k: v for k, v in base_num.items()}
+                with self.assertRaises(AnswerError):
+                    read_answer({"reasoning": VALID_REASONING, "percentiles": bad_map}, q_num)
+
+        dup_map = {**base_num, "5th": 10.0}
+        with self.assertRaises(AnswerError) as ctx_dup:
+            read_answer({"reasoning": VALID_REASONING, "percentiles": dup_map}, q_num)
+        self.assertIn("given twice", str(ctx_dup.exception))
+
+    def test_numbers_written_as_text_accepted_and_ambiguous_strings_refused(self) -> None:
+        q_bin = self._binary()
+        for text_prob in ("0.04", " 0.04 "):
+            ans_b = read_answer({"reasoning": VALID_REASONING, "probability": text_prob}, q_bin)
+            self.assertAlmostEqual(float(ans_b.prediction), 0.04, delta=1e-6)  # type: ignore[arg-type]
+
+        q_mc = self._mc(["A", "B"])
+        ans_mc = read_answer(
+            {"reasoning": VALID_REASONING, "probabilities": {"A": "0.7", "B": 0.3}}, q_mc
+        )
+        assert isinstance(ans_mc.prediction, PredictedOptionList)
+        by_name = {o.option_name: o.probability for o in ans_mc.prediction.predicted_options}
+        self.assertAlmostEqual(by_name["A"], 0.7, delta=1e-6)
+        self.assertAlmostEqual(by_name["B"], 0.3, delta=1e-6)
+
+        q_num = self._numeric(open_lower=False, open_upper=True, lower=0.0, upper=100.0)
+        pcts_str = {
+            "5": "12.5",
+            "10": 20.0,
+            "20": 30.0,
+            "40": 40.0,
+            "50": 50.0,
+            "60": 60.0,
+            "80": 70.0,
+            "90": 80.0,
+            "95": 90.0,
+        }
+        ans_num = read_answer({"reasoning": VALID_REASONING, "percentiles": pcts_str}, q_num)
+        assert isinstance(ans_num.prediction, NumericDistribution)
+        self.assertAlmostEqual(ans_num.prediction.declared_percentiles[0].value, 12.5, delta=1e-6)
+
+        for bad in ("4%", "1,000", "1e3", ".5", "nan", "", True, "4"):
+            with self.subTest(bad=bad), self.assertRaises(AnswerError):
+                read_answer({"reasoning": VALID_REASONING, "probability": bad}, q_bin)
 
 
 if __name__ == "__main__":

@@ -356,6 +356,7 @@ async def run_agent(
 
     step = 0
     bad_replies = 0
+    bad_answers = 0
     consecutive_bad = 0
     forced_by: str | None = None
     forced_extra_used = False
@@ -486,6 +487,7 @@ async def run_agent(
                 try:
                     answer = read_answer(action.args, question)
                 except AnswerError as exc:
+                    bad_answers += 1
                     err_msg = clean(str(exc))
                     _emit_step(
                         tool="finish",
@@ -603,6 +605,7 @@ async def run_agent(
                 "error": finished_error,
                 "steps": step,
                 "bad_replies": bad_replies,
+                "bad_answers": bad_answers,
                 "forced_by": forced_by,
                 "searches": usage_final.searches,
                 "pages": usage_final.pages,

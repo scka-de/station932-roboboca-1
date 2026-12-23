@@ -681,6 +681,48 @@ class TestLoop(unittest.TestCase):
                 else:
                     self.assertNotIn(expected_note, captured_msg[0])
 
+    def test_bad_replies_and_bad_answers_counted_separately(self) -> None:
+        replies = iter(
+            [
+                "not valid json",
+                json.dumps(
+                    {"tool": "finish", "args": {"reasoning": GOOD_REASONING, "probability": 2.0}}
+                ),
+                _finish_reply(0.35),
+            ]
+        )
+        events: list[tuple[str, dict[str, Any]]] = []
+        tb = build_toolbox(
+            ("calc",),
+            self._limits(max_steps=6),
+            read_page=lambda u: Page(u, "ok", False, 1),
+            search=None,
+            fred=None,
+        )
+
+        async def ask_counts(msgs: list[dict[str, str]], timeout_s: float) -> str:
+            return next(replies)
+
+        run = asyncio.run(
+            run_agent(
+                _binary_q(),
+                ask=ask_counts,
+                toolbox=tb,
+                limits=self._limits(max_steps=6),
+                texts=AgentTexts(prompt="p", playbook="b", sources="s", credits={}),
+                now=datetime(2027, 1, 5, 12, 0, tzinfo=UTC),
+                clock=lambda: 0.0,
+                time_left=lambda: 1200.0,
+                record=lambda ev, data: events.append((ev, data)),
+                clean=lambda s: s,
+                archive=lambda s: None,
+            )
+        )
+        self.assertAlmostEqual(float(run.answer.prediction), 0.35, places=6)
+        finished = next(d for e, d in events if e == "agent_finished")
+        self.assertEqual(finished["bad_replies"], 1)
+        self.assertEqual(finished["bad_answers"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

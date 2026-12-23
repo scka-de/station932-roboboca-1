@@ -204,7 +204,7 @@ class TestProfiles(unittest.TestCase):
 
     def test_shipped_profiles_load_and_check_runnable(self) -> None:
         book = load_profiles(REAL_PROFILES_PATH)
-        self.assertEqual(len(book.profiles), 10)
+        self.assertEqual(len(book.profiles), 12)
         runnable = [
             name for name in book.profiles if not check_runnable(book, name, self.fake_keys)
         ]
@@ -218,12 +218,11 @@ class TestProfiles(unittest.TestCase):
                 "free-wide",
                 "agent-free",
                 "agent-nemotron",
+                "gemini-36-flash-only",
+                "agent-gemini-flash",
+                "agent-nemotron-super",
             },
         )
-
-        r_flash = check_runnable(book, "gemini-36-flash-only", self.fake_keys)
-        self.assertTrue(any("not approved" in r for r in r_flash))
-        self.assertFalse(any("paid" in r for r in r_flash))
 
         for paid_name in ("glm-53-flash-only", "free-then-paid"):
             reasons = check_runnable(book, paid_name, self.fake_keys)

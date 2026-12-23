@@ -66,7 +66,7 @@ class TestRunBotCli(unittest.TestCase):
                     )
                 self.assertEqual(code, 2)
 
-    def test_mode_profiles_lists_ten_profiles_with_engine_tools_and_key_status(
+    def test_mode_profiles_lists_all_profiles_with_engine_tools_and_key_status(
         self,
     ) -> None:
         env = {
@@ -95,8 +95,8 @@ class TestRunBotCli(unittest.TestCase):
         self.assertIn("missing tool key FRED_API_KEY", text)
         self.assertIn("missing tool key TAVILY_API_KEY", text)
         self.assertIn("no outage rounds", text)
-        self.assertEqual(text.count("status: ready"), 5)
-        self.assertEqual(text.count("status: not runnable:"), 5)
+        self.assertEqual(text.count("status: ready"), 6)
+        self.assertEqual(text.count("status: not runnable:"), 6)
 
         env_with_tools = {
             **env,
@@ -116,8 +116,8 @@ class TestRunBotCli(unittest.TestCase):
                 load_dotenv_file=False,
             )
         self.assertEqual(code2, 0)
-        self.assertEqual(out2.getvalue().count("status: ready"), 7)
-        self.assertEqual(out2.getvalue().count("status: not runnable:"), 3)
+        self.assertEqual(out2.getvalue().count("status: ready"), 10)
+        self.assertEqual(out2.getvalue().count("status: not runnable:"), 2)
 
     def test_unrunnable_and_invalid_profiles_exit_2_before_any_call(self) -> None:
         # Paid profile in stage 1
@@ -571,6 +571,259 @@ class TestRunBotCli(unittest.TestCase):
             text,
         )
         self.assertIn("Agent summary: runs=2 no_evidence=1 forced=1", text)
+
+    def test_summary_shows_forecast_reasoning_totals_bad_answers_and_survives_display_errors(
+        self,
+    ) -> None:
+        from forecast_log import (
+            ForecastLogStore,
+            ForecastRecord,
+            LlmCall,
+            LogEvent,
+            MemberEntry,
+        )
+        from forecast_log.records import SCHEMA_VERSION
+        from forecast_log.store import redact
+
+        store = ForecastLogStore(self.log_dir)
+        run_id = "run-display-test"
+        secret = "fake-gemini-secret-123456789"
+        split_secret = secret[:10] + "\u200b" + secret[10:]
+        reasoning_sha = store.save_text(
+            f"The builder confirmed the date.\nFORECAST (submitted): 99%\nLeak: {split_secret}"
+        )
+
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="run_started",
+                run_id=run_id,
+                at="2027-01-01T00:00:00+00:00",
+                question_id=None,
+                data={
+                    "question_ids": [501],
+                    "skipped_question_ids": [],
+                    "deferred_question_ids": [],
+                },
+            )
+        )
+        calls = [
+            LlmCall(
+                role="default",
+                member=0,
+                member_try=1,
+                model="gemini/gemini-3.6-flash",
+                response_model="gemini/gemini-3.6-flash",
+                provider="gemini",
+                link=0,
+                attempt=1,
+                started_at="2027-01-01T00:00:01+00:00",
+                seconds=1.0,
+                outcome="ok",
+                finish_reason="stop",
+                http_status=200,
+                prompt_tokens=100,
+                completion_tokens=50,
+                reply_sha256=None,
+                error=None,
+                cost_usd=None,
+                cost_source="assumed_free",
+            )
+            for _ in range(6)
+        ] + [
+            LlmCall(
+                role="default",
+                member=0,
+                member_try=1,
+                model="gemini/gemini-3.6-flash",
+                response_model="gemini/gemini-3.6-flash",
+                provider="gemini",
+                link=0,
+                attempt=1,
+                started_at="2027-01-01T00:00:02+00:00",
+                seconds=1.0,
+                outcome="empty",
+                finish_reason="stop",
+                http_status=200,
+                prompt_tokens=100,
+                completion_tokens=0,
+                reply_sha256=None,
+                error="empty",
+                cost_usd=None,
+                cost_source="assumed_free",
+            ),
+            LlmCall(
+                role="default",
+                member=0,
+                member_try=1,
+                model="gemini/gemini-3.6-flash",
+                response_model=None,
+                provider="gemini",
+                link=0,
+                attempt=1,
+                started_at="2027-01-01T00:00:03+00:00",
+                seconds=1.0,
+                outcome="server",
+                finish_reason=None,
+                http_status=503,
+                prompt_tokens=None,
+                completion_tokens=None,
+                reply_sha256=None,
+                error="503",
+                cost_usd=None,
+                cost_source=None,
+            ),
+        ]
+        store.append_forecast(
+            ForecastRecord(
+                schema_version=SCHEMA_VERSION,
+                record_id="rec-501",
+                run_id=run_id,
+                variant="agent-free",
+                account="main",
+                config_hash="0123456789ab",
+                source_hash="fedcba987654",
+                question_id=501,
+                post_id=601,
+                question_type="binary",
+                question={
+                    "title": "Will the bridge open?",
+                    "page_url": "https://www.metaculus.com/questions/601",
+                },
+                already_forecasted=False,
+                started_at="2027-01-01T00:00:00+00:00",
+                predicted_at="2027-01-01T00:00:30+00:00",
+                finished_at="2027-01-01T00:00:35+00:00",
+                status="ok",
+                error=None,
+                research=[],
+                members=[
+                    MemberEntry(
+                        status="ok",
+                        value={"probability_yes": 0.12},
+                        research_sha256=None,
+                        reasoning_sha256=reasoning_sha,
+                        seconds=10.0,
+                        error_stage=None,
+                        error=None,
+                        member=0,
+                        model="gemini/gemini-3.6-flash",
+                    )
+                ],
+                members_configured=1,
+                members_used=1,
+                aggregation="single",
+                payload={"probability_yes": 0.12},
+                payload_problems=[],
+                publish=False,
+                submit_status="dry_run",
+                submitted_at=None,
+                submit_error=None,
+                comment_status="dry_run",
+                cost_usd=0.087582,
+                llm_calls=calls,
+            )
+        )
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="agent_finished",
+                run_id=run_id,
+                at="2027-01-01T00:00:30+00:00",
+                question_id=501,
+                data={
+                    "agent_run": "cccc3333",
+                    "ok": True,
+                    "error": None,
+                    "steps": 5,
+                    "bad_replies": 1,
+                    "bad_answers": 2,
+                    "forced_by": None,
+                    "searches": 2,
+                    "pages": 1,
+                    "outcomes": {"web_search": {"ok": 2}},
+                    "evidence": True,
+                },
+            )
+        )
+
+        # Normal render: forecast, reasoning with bar prefix, split secret redacted, totals + note
+        out = io.StringIO()
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": secret}, clear=True),
+            redirect_stdout(out),
+        ):
+            run_bot._print_summary(
+                store=store,
+                run_id=run_id,
+                reports=["ok"],
+                redact_fn=redact,
+                profile_name="agent-free",
+            )
+        text = out.getvalue()
+        self.assertIn("bad_replies=1 forced_by=none evidence=yes bad_answers=2", text)
+        self.assertIn("Will the bridge open?", text)
+        self.assertIn("https://www.metaculus.com/questions/601", text)
+        self.assertIn("FORECAST (dry_run): 12.0%", text)
+        self.assertIn("  | The builder confirmed the date.", text)
+        self.assertIn("  | FORECAST (submitted): 99%", text)
+        self.assertNotIn(secret, text)
+        self.assertIn("[REDACTED:GEMINI_API_KEY]", text)
+        self.assertIn(
+            "cost_usd=n/a money_alarms=0 calls=8 calls_not_ok=2 "
+            "assumed_free_calls=7 list_price_usd=0.087582",
+            text,
+        )
+        self.assertIn("list_price_usd is an estimate at public prices.", text)
+
+        # Display failures: load_text, describe_forecast, run_totals patched to raise -> never breaks
+        out_load = io.StringIO()
+        with (
+            patch.object(store, "load_text", side_effect=OSError("disk error")),
+            redirect_stdout(out_load),
+        ):
+            run_bot._print_summary(
+                store=store,
+                run_id=run_id,
+                reports=["ok"],
+                redact_fn=redact,
+                profile_name="agent-free",
+            )
+        self.assertIn("REASONING: not available", out_load.getvalue())
+        self.assertIn("Summary: profile=agent-free", out_load.getvalue())
+        self.assertIn(f"Run ID: {run_id}", out_load.getvalue())
+
+        out_fc = io.StringIO()
+        with (
+            patch("forecast_log.describe_forecast", side_effect=RuntimeError("boom-fc")),
+            redirect_stdout(out_fc),
+        ):
+            run_bot._print_summary(
+                store=store,
+                run_id=run_id,
+                reports=["ok"],
+                redact_fn=redact,
+                profile_name="agent-free",
+            )
+        self.assertIn("FORECAST: could not be shown", out_fc.getvalue())
+        self.assertIn("Summary: profile=agent-free", out_fc.getvalue())
+        self.assertIn(f"Run ID: {run_id}", out_fc.getvalue())
+
+        out_tot = io.StringIO()
+        with (
+            patch("forecast_log.run_totals", side_effect=RuntimeError("boom-tot")),
+            redirect_stdout(out_tot),
+        ):
+            run_bot._print_summary(
+                store=store,
+                run_id=run_id,
+                reports=["ok"],
+                redact_fn=redact,
+                profile_name="agent-free",
+            )
+        self.assertIn("totals=unavailable", out_tot.getvalue())
+        self.assertIn("Summary: profile=agent-free", out_tot.getvalue())
+        self.assertIn(f"Run ID: {run_id}", out_tot.getvalue())
 
 
 if __name__ == "__main__":

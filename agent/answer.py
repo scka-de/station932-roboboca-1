@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -33,6 +34,8 @@ from agent.calc import LEVELS
 from forecast_log.records import payload_problems, prediction_to_payload, question_snapshot
 
 _PERCENTILE_KEYS: tuple[str, ...] = ("5", "10", "20", "40", "50", "60", "80", "90", "95")
+_PERCENTILE_KEY_RE = re.compile(r"p?(\d{1,2})(?:\.0)?(?:st|nd|rd|th|%)?")
+_PLAIN_NUMBER_RE = re.compile(r"[+-]?\d+(?:\.\d+)?")
 _MIN_REASONING_CHARS = 50
 _MAX_REASONING_CHARS = 4000
 _MAX_ERROR_CHARS = 300
@@ -62,6 +65,17 @@ def _short_error(text: str) -> str:
 
 
 def _check_finite_number(value: Any, name: str) -> float:
+    if isinstance(value, str):
+        trimmed = value.strip()
+        if _PLAIN_NUMBER_RE.fullmatch(trimmed) is None:
+            raise AnswerError(f"{name} must be a number, not str")
+        try:
+            out = float(trimmed)
+        except OverflowError as exc:
+            raise AnswerError(f"{name} is too large to represent as a finite number") from exc
+        if not math.isfinite(out):
+            raise AnswerError(f"{name} must be a finite number")
+        return out
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise AnswerError(f"{name} must be a number, not {type(value).__name__}")
     try:
@@ -279,13 +293,24 @@ def _read_multiple_choice(
     )
 
 
-def _read_percentiles_map(args: Mapping[str, Any]) -> Mapping[str, Any]:
+def _read_percentiles_map(args: Mapping[str, Any]) -> dict[str, Any]:
     raw = args.get("percentiles")
     if not isinstance(raw, Mapping):
         raise AnswerError(
             "'percentiles' must be an object with keys 5, 10, 20, 40, 50, 60, 80, 90, 95"
         )
-    keys = {str(k) if isinstance(k, str) else repr(k) for k in raw}
+    normalized: dict[str, Any] = {}
+    for k, v in raw.items():
+        if isinstance(k, str):
+            match = _PERCENTILE_KEY_RE.fullmatch(k.strip().lower())
+            norm_key = str(int(match.group(1))) if match is not None else k
+        else:
+            norm_key = repr(k)
+        if norm_key in normalized:
+            raise AnswerError(f"percentile {norm_key!r} is given twice")
+        normalized[norm_key] = v
+
+    keys = set(normalized.keys())
     expected = set(_PERCENTILE_KEYS)
     if keys != expected:
         missing = sorted(expected - keys, key=int)
@@ -296,7 +321,7 @@ def _read_percentiles_map(args: Mapping[str, Any]) -> Mapping[str, Any]:
         if extra:
             parts.append(f"unexpected percentiles: {extra}")
         raise AnswerError("; ".join(parts))
-    return raw
+    return normalized
 
 
 def _read_numeric(

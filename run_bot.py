@@ -172,7 +172,7 @@ def _format_agent_finished_line(data: Mapping[str, Any]) -> str:
         f"agent: steps={data.get('steps', 0)} searches={data.get('searches', 0)} "
         f"pages={data.get('pages', 0)} failed_tools={failed_tools} "
         f"bad_replies={data.get('bad_replies', 0)} forced_by={forced} "
-        f"evidence={evidence}"
+        f"evidence={evidence} bad_answers={data.get('bad_answers', 0)}"
     )
 
 
@@ -184,9 +184,15 @@ def _print_summary(
     redact_fn: Any,
     profile_name: str,
 ) -> None:
-    """Print redacted per-question status lines, agent lines, and an overall summary."""
-    from forecast_log import degraded_reasons
+    """Print redacted per-question status lines, forecast/reasoning blocks, and run totals."""
+    from forecast_log import (
+        degraded_reasons,
+        describe_forecast,
+        describe_reasoning,
+        run_totals,
+    )
 
+    log = logging.getLogger("run_bot")
     records = [
         r for r in store.read_forecasts().records if run_id is not None and r.run_id == run_id
     ]
@@ -227,6 +233,31 @@ def _print_summary(
                 printed_agent_events.add(idx)
                 print(redact_fn(_format_agent_finished_line(ev.data)))
 
+        print()
+        try:
+            forecast_lines = describe_forecast(rec)
+        except Exception as exc:  # noqa: BLE001 - display failures must never break a run summary
+            log.warning(
+                "Could not render forecast for question %s (%s)",
+                rec.question_id,
+                type(exc).__name__,
+            )
+            forecast_lines = ["FORECAST: could not be shown"]
+        for line in forecast_lines:
+            print(redact_fn(line))
+
+        try:
+            reasoning_lines = describe_reasoning(rec, store.load_text)
+        except Exception as exc:  # noqa: BLE001 - display failures must never break a run summary
+            log.warning(
+                "Could not render reasoning for question %s (%s)",
+                rec.question_id,
+                type(exc).__name__,
+            )
+            reasoning_lines = ["REASONING: not available"]
+        for line in reasoning_lines:
+            print(redact_fn(line))
+
     for idx, ev in enumerate(agent_finished_events):
         if idx not in printed_agent_events:
             print(redact_fn(_format_agent_finished_line(ev.data)))
@@ -244,17 +275,39 @@ def _print_summary(
     else:
         rate_str = "n/a"
 
-    costs = [rec.cost_usd for rec in records if rec.cost_usd is not None]
-    cost_str = f"{sum(costs):.6f}" if costs else "n/a"
+    totals: Any = None
+    try:
+        totals = run_totals(records)
+    except Exception as exc:  # noqa: BLE001 - totals failures must never break a run summary
+        log.warning("Could not compute run totals (%s)", type(exc).__name__)
 
-    print(
-        redact_fn(
-            f"Summary: profile={profile_name} attempted={attempted} failed={failed_count} "
-            f"degraded={degraded_count} skipped={len(skipped_ids)} "
-            f"deferred={len(deferred_ids)} attempt_failure_rate={rate_str} "
-            f"cost_usd={cost_str} money_alarms={money_alarms}"
+    if totals is not None:
+        cost_str = f"{totals.reported_usd:.6f}" if totals.reported_usd is not None else "n/a"
+        list_str = f"{totals.list_price_usd:.6f}" if totals.list_price_usd is not None else "n/a"
+        print(
+            redact_fn(
+                f"Summary: profile={profile_name} attempted={attempted} failed={failed_count} "
+                f"degraded={degraded_count} skipped={len(skipped_ids)} "
+                f"deferred={len(deferred_ids)} attempt_failure_rate={rate_str} "
+                f"cost_usd={cost_str} money_alarms={money_alarms} "
+                f"calls={totals.calls} calls_not_ok={totals.calls_not_ok} "
+                f"assumed_free_calls={totals.assumed_free_calls} list_price_usd={list_str}"
+            )
         )
-    )
+        if totals.list_price_usd is not None:
+            print(
+                "list_price_usd is an estimate at public prices. No provider reported a charge; "
+                "it is free only while billing is off on the key's project."
+            )
+    else:
+        print(
+            redact_fn(
+                f"Summary: profile={profile_name} attempted={attempted} failed={failed_count} "
+                f"degraded={degraded_count} skipped={len(skipped_ids)} "
+                f"deferred={len(deferred_ids)} attempt_failure_rate={rate_str} "
+                f"cost_usd=n/a money_alarms={money_alarms} totals=unavailable"
+            )
+        )
     if agent_finished_events:
         no_evidence = sum(1 for e in agent_finished_events if not e.data.get("evidence"))
         forced_count = sum(1 for e in agent_finished_events if e.data.get("forced_by"))
