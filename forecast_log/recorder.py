@@ -782,6 +782,17 @@ class ForecastLogMixin:
             )
             return code_version, code_dirty, None, {}
 
+    def log_identity(self) -> tuple[str, str | None]:
+        """Return `(config_hash, source_hash)` that the next run of this bot would log.
+
+        Archives the source files into the forecast log store, just as a run
+        does. Raises `RuntimeError` if `enable_forecast_log()` was not called.
+        """
+        self._require_log_enabled()
+        _, cfg_hash = self._safe_build_config_and_hash(None)
+        _, _, src_hash, _ = self._compute_code_identity(None)
+        return cfg_hash, src_hash
+
     @overload
     async def forecast_on_tournament(
         self,

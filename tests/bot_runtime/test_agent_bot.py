@@ -735,6 +735,112 @@ class TestAgentBot(unittest.TestCase):
         self.assertEqual(len(finished), 1)
         self.assertTrue(finished[0].data["kept_answer"])
 
+    def test_utc_now_sources_text_set_call_limit_and_log_identity(self) -> None:
+        meta = run_metadata(_BOOK, _AGENT_FREE)
+        clock_now = [datetime(2027, 3, 1, 8, 0, tzinfo=UTC)]
+        custom_sources = "SOURCES: use web_search first."
+        seen_messages: list[list[dict[str, str]]] = []
+
+        bot = build_agent_bot(
+            profile=_AGENT_FREE_FAST,
+            run_metadata=meta,
+            publish=False,
+            reforecast=True,
+            max_questions=None,
+            store=self.store,
+            run_label="bench",
+            make_toolbox=_make_fake_toolbox_factory(_AGENT_FREE_FAST),
+            utc_now=lambda: clock_now[0],
+            sources_text=custom_sources,
+        )
+
+        # log_identity archives source files and matches the next record's hashes
+        cfg_before, src_before = bot.log_identity()
+        self.assertNotEqual(cfg_before, "unknown")
+        self.assertIsNotNone(src_before)
+        self.assertTrue(self.store.texts_dir.is_dir() and any(self.store.texts_dir.iterdir()))
+
+        # set_call_limit rejects values below 1 and accepts positive integers
+        for bad in (0, -3, True):
+            with self.assertRaises(ValueError):
+                bot.set_call_limit(bad)  # type: ignore[arg-type]
+        bot.set_call_limit(4)
+
+        # Question closes on 2027-03-28 (far ahead of 2027-03-01, even if real date is later)
+        q = BinaryQuestion(
+            question_text="Will the test event happen?",
+            id_of_question=9001,
+            id_of_post=9001,
+            page_url="https://bench.example/q1",
+            close_time=datetime(2027, 3, 28, 23, 0, tzinfo=UTC),
+            already_forecasted=False,
+            date_accessed=clock_now[0],
+        )
+        reasoning = "Checked the available information and computed the calibrated probability."
+        turn = {"n": 0}
+
+        async def scripted(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            seen_messages.append(messages)
+            turn["n"] += 1
+            if turn["n"] == 1:
+                return _make_response(
+                    json.dumps({"tool": "web_search", "args": {"query": "test event"}}),
+                    model=model,
+                    cost=0.0,
+                )
+            return _make_response(
+                json.dumps(
+                    {"tool": "finish", "args": {"reasoning": reasoning, "probability": 0.42}}
+                ),
+                model=model,
+                cost=0.0,
+            )
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=scripted):
+            reports = asyncio.run(bot.forecast_questions([q], return_exceptions=True))
+
+        self.assertEqual(len(reports), 1)
+        self.assertFalse(isinstance(reports[0], BaseException))
+
+        # Prompt carries custom clock, custom sources, empty credits (no Open-Meteo credit appended)
+        all_text = "\n".join(m["content"] for batch in seen_messages for m in batch)
+        self.assertIn("2027-03-01 08:00 UTC", all_text)
+        self.assertIn(custom_sources, all_text)
+        self.assertNotIn("SOURCES (check these before web_search):", all_text)
+        self.assertEqual(bot._agent_texts.credits, {})  # type: ignore[union-attr]
+        real_today = datetime.now(UTC).date().isoformat()
+        if real_today != "2027-03-01":
+            self.assertNotIn(real_today, all_text)
+
+        records = self.store.read_forecasts().records
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].status, "ok")
+        self.assertEqual((records[0].config_hash, records[0].source_hash), (cfg_before, src_before))
+
+        # set_call_limit(1) stops a multi-step agent with CallBudgetExceeded
+        bot.set_call_limit(1)
+
+        async def always_search(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            return _make_response(
+                json.dumps({"tool": "web_search", "args": {"query": "more"}}),
+                model=model,
+                cost=0.0,
+            )
+
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=always_search
+        ):
+            reports2 = asyncio.run(bot.forecast_questions([q], return_exceptions=True))
+        self.assertEqual(len(reports2), 1)
+        self.assertIsInstance(reports2[0], BaseException)
+        rec2 = self.store.read_forecasts().records[-1]
+        self.assertEqual(rec2.status, "failed")
+        self.assertIn("CallBudgetExceeded", rec2.error or "")
+
 
 if __name__ == "__main__":
     unittest.main()

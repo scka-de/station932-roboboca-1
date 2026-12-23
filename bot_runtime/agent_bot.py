@@ -13,6 +13,7 @@ import os
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -225,6 +226,8 @@ def build_agent_bot(
     run_label: str,
     environ: Mapping[str, str] = os.environ,
     make_toolbox: Callable[[], Toolbox] | None = None,
+    utc_now: Callable[[], datetime] | None = None,
+    sources_text: str | None = None,
 ) -> AgentBot:
     """Build a configured `AgentBot` from an agent `Profile` with shared tool backends.
 
@@ -232,13 +235,28 @@ def build_agent_bot(
     underlying framework never falls back to paid library defaults. Creates one
     `PageReader`, `TavilySearch`, and `FredClient` per bot (when `make_toolbox`
     is None) and a fresh `Toolbox` per agent run so per-run counters stay isolated.
-    Raises `ValueError` if `profile` is not a valid agent profile.
+    When `utc_now` is provided, its date supplies `today` for `load_texts` once
+    and the callable is passed to `configure_runtime` so every question reads
+    that clock. When `sources_text` is provided, it replaces `AgentTexts.sources`
+    and clears `AgentTexts.credits`. Raises `ValueError` if `profile` is not a
+    valid agent profile.
     """
     if profile.engine != "agent" or profile.limits is None:
         raise ValueError(f"Profile {profile.name!r} is not an agent profile")
 
     limits = profile.limits
-    texts, rules = load_texts(AGENT_DIR, today=datetime.now(UTC).date())
+    if utc_now is not None:
+        initial_now = utc_now()
+        today = (
+            initial_now.astimezone(UTC).date()
+            if initial_now.tzinfo is not None
+            else initial_now.date()
+        )
+    else:
+        today = datetime.now(UTC).date()
+    texts, rules = load_texts(AGENT_DIR, today=today)
+    if sources_text is not None:
+        texts = replace(texts, sources=sources_text, credits={})
 
     pool = ModelPool()
     client = GuardedMetaculusClient()
@@ -269,6 +287,7 @@ def build_agent_bot(
         max_questions=max_questions,
         max_calls_per_question=8 * (limits.max_steps + 1) * profile.members,
         members_to_stop_rounds=required_members(profile.members),
+        utc_now=utc_now,
     )
 
     if make_toolbox is None:

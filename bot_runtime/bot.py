@@ -400,6 +400,15 @@ class MemberGuardMixin:
         self._research_budget_s = research_budget_s
         self._question_budget_s = question_budget_s
 
+    def set_call_limit(self, max_calls: int) -> None:
+        """Set the model calls allowed for each question from now on.
+
+        Raises `ValueError` if `max_calls` is below 1.
+        """
+        if isinstance(max_calls, bool) or not isinstance(max_calls, int) or max_calls < 1:
+            raise ValueError(f"max_calls must be an integer >= 1, got {max_calls!r}")
+        self._max_calls_per_question = max_calls
+
     @property
     def money_alarms(self) -> list[dict[str, Any]]:
         """Return any money alarms recorded on the bot's shared `ModelPool`."""
