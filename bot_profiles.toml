@@ -74,6 +74,16 @@ attempts = 2
 min_interval_s = 3.5
 retry_in_rounds = false
 
+[models.nemotron-lightning-or]
+model = "openrouter/nvidia/nemotron-3.5-lightning:free"
+access = "free"
+approved = true
+limit_group = "openrouter:free"
+timeout_s = 120
+attempts = 2
+min_interval_s = 3.5
+retry_in_rounds = false
+
 [models.gemini-36-flash]
 model = "gemini/gemini-3.6-flash"
 access = "free_tier"
@@ -213,9 +223,9 @@ max_result_chars = 4000
 max_context_chars = 36000
 
 [profiles.agent-nemotron-super]
-description = "Same agent on Nemotron 3.5 Super, with Ultra as backup, without fred. Shares the 50 free OpenRouter calls a day. Dry run only."
+description = "Same agent on Nemotron 3.5 Super, with the smaller Lightning as backup, without fred. Shares the 50 free OpenRouter calls a day. Dry run only."
 engine = "agent"
-forecast = ["nemotron-super-or", "nemotron-ultra-or"]
+forecast = ["nemotron-super-or", "nemotron-lightning-or"]
 researcher = "no_research"
 members = 1
 forecast_temperature = 0.3
