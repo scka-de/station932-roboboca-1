@@ -22,6 +22,7 @@ from bot_runtime.resilient_llm import (
     ModelPool,
     ResilientLlm,
     member_scope,
+    note_member_succeeded,
     question_scope,
 )
 from bot_runtime.settings import ROUND_WAITS_S, ModelLink
@@ -39,10 +40,21 @@ def _make_response(
     native_finish_reason: str | None = None,
     reasoning_content: str | None = None,
     no_choices: bool = False,
+    cost: float | None = None,
+    reasoning_tokens: int | None = None,
 ) -> ModelResponse:
     resp = ModelResponse()
     resp.model = model
-    resp.usage = Usage(prompt_tokens=10, completion_tokens=5, total_tokens=15)
+    usage_kwargs: dict[str, Any] = {
+        "prompt_tokens": 10,
+        "completion_tokens": 5,
+        "total_tokens": 15,
+    }
+    if reasoning_tokens is not None:
+        usage_kwargs["completion_tokens_details"] = {"reasoning_tokens": reasoning_tokens}
+    resp.usage = Usage(**usage_kwargs)
+    if cost is not None:
+        resp.usage.cost = cost
     if no_choices:
         resp.choices = []
         return resp
@@ -102,9 +114,36 @@ class FakeClock:
 
 def _links_3() -> tuple[ModelLink, ModelLink, ModelLink]:
     return (
-        ModelLink("gemini/gemma-4-31b-it", "gemini/gemma-4-31b-it", 120.0, 3, 2.2, 14_400),
-        ModelLink("gemini/gemma-4-26b-a4b-it", "gemini/gemma-4-26b-a4b-it", 120.0, 3, 2.2, 14_400),
-        ModelLink("openrouter/google/gemma-4-31b-it:free", "openrouter:free", 120.0, 2, 3.5, None),
+        ModelLink(
+            "gemini/gemma-4-31b-it",
+            "gemini/gemma-4-31b-it",
+            120.0,
+            3,
+            2.2,
+            14_400,
+            key="gemma-31b",
+            retry_in_rounds=True,
+        ),
+        ModelLink(
+            "gemini/gemma-4-26b-a4b-it",
+            "gemini/gemma-4-26b-a4b-it",
+            120.0,
+            3,
+            2.2,
+            14_400,
+            key="gemma-26b",
+            retry_in_rounds=True,
+        ),
+        ModelLink(
+            "openrouter/google/gemma-4-31b-it:free",
+            "openrouter:free",
+            120.0,
+            2,
+            3.5,
+            None,
+            key="gemma-31b-or",
+            retry_in_rounds=False,
+        ),
     )
 
 
@@ -371,7 +410,7 @@ class TestResilientLlm(_IsolatedLlmTest):
 
         async def run_all_skipped() -> None:
             # Short deadline (< 60 + 120) isolates the single breaker last-chance walk
-            with question_scope(100.0, 150, clock=clock.now):
+            with question_scope(100.0, 150, members_to_stop_rounds=3, clock=clock.now):
                 await llm.invoke("hi")
 
         with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=all_fail):
@@ -453,7 +492,7 @@ class TestResilientLlm(_IsolatedLlmTest):
             return _make_response("never")
 
         async def run_hang_1200() -> None:
-            with question_scope(1200.0, 100, clock=clock.now):
+            with question_scope(1200.0, 100, members_to_stop_rounds=3, clock=clock.now):
                 await llm.invoke("hi")
 
         with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=hang):
@@ -471,7 +510,7 @@ class TestResilientLlm(_IsolatedLlmTest):
             return _make_response("never")
 
         async def run_hang_360() -> None:
-            with question_scope(360.0, 100, clock=clock2.now):
+            with question_scope(360.0, 100, members_to_stop_rounds=3, clock=clock2.now):
                 await llm2.invoke("hi")
 
         with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=hang2):
@@ -490,7 +529,7 @@ class TestResilientLlm(_IsolatedLlmTest):
             return _make_response("ok", model=model)
 
         async def run_budget() -> None:
-            with question_scope(1200.0, 4, clock=clock3.now):
+            with question_scope(1200.0, 4, members_to_stop_rounds=3, clock=clock3.now):
                 for _ in range(5):
                     await llm3.invoke("hi")
 
@@ -539,7 +578,7 @@ class TestResilientLlm(_IsolatedLlmTest):
             raise err
 
         async def run_400() -> None:
-            with question_scope(1200.0, 150, clock=clock.now):
+            with question_scope(1200.0, 150, members_to_stop_rounds=3, clock=clock.now):
                 await llm.invoke("hi")
 
         with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=all_400):
@@ -594,7 +633,7 @@ class TestResilientLlm(_IsolatedLlmTest):
             return _make_response("fallback ok", model=model)
 
         async def run_it() -> str:
-            with question_scope(1200.0, 150, clock=clock.now):
+            with question_scope(1200.0, 150, members_to_stop_rounds=3, clock=clock.now):
                 return await llm.invoke("hi")
 
         with patch(
@@ -612,6 +651,251 @@ class TestResilientLlm(_IsolatedLlmTest):
                 "gemini/gemma-4-26b-a4b-it",
             ],
         )
+
+    def test_default_request_and_custom_request_options_and_to_dict(self) -> None:
+        clock = FakeClock()
+        pool = ModelPool(clock=clock.now, sleep=clock.sleep, random=lambda: 0.0)
+        links = _links_3()
+        llm_default = ResilientLlm("default", links, pool, temperature=0.3)
+        llm_parser = ResilientLlm("parser", links, pool, temperature=0.0)
+        seen_kwargs: list[dict[str, Any]] = []
+
+        async def capture(**kwargs: Any) -> ModelResponse:
+            seen_kwargs.append(dict(kwargs))
+            return _make_response("ok", model=kwargs["model"])
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=capture):
+            asyncio.run(llm_default.invoke("hi"))
+            asyncio.run(llm_parser.invoke("hi"))
+
+        self.assertNotIn("max_tokens", seen_kwargs[0])
+        self.assertNotIn("extra_body", seen_kwargs[0])
+        self.assertEqual(seen_kwargs[0]["temperature"], 0.3)
+        self.assertNotIn("max_tokens", seen_kwargs[1])
+        self.assertNotIn("extra_body", seen_kwargs[1])
+        self.assertEqual(seen_kwargs[1]["temperature"], 0.0)
+
+        # Custom options: max_output_tokens=4000, send_temperature=False
+        custom_link = ModelLink(
+            "gemini/gemma-4-31b-it",
+            "gemini/gemma-4-31b-it",
+            120.0,
+            2,
+            2.2,
+            14_400,
+            key="gemma-31b-short",
+            send_temperature=False,
+            max_output_tokens=4000,
+        )
+        llm_custom = ResilientLlm("default", (custom_link,), pool, temperature=0.3)
+        custom_kwargs: list[dict[str, Any]] = []
+
+        async def capture_custom(**kwargs: Any) -> ModelResponse:
+            custom_kwargs.append(dict(kwargs))
+            return _make_response("ok", model=kwargs["model"])
+
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=capture_custom
+        ):
+            asyncio.run(llm_custom.invoke("hi"))
+
+        self.assertEqual(custom_kwargs[0]["max_tokens"], 4000)
+        self.assertNotIn("temperature", custom_kwargs[0])
+        d_custom = llm_custom.to_dict()
+        self.assertEqual(
+            d_custom,
+            {
+                "original_model": "gemini/gemma-4-31b-it",
+                "temperature": None,
+                "max_tokens": 4000,
+                "fallbacks": [],
+            },
+        )
+        # Changing timeout_s or attempts does not change to_dict()
+        alt_link = ModelLink(
+            "gemini/gemma-4-31b-it",
+            "gemini/gemma-4-31b-it",
+            60.0,
+            1,
+            5.0,
+            10_000,
+            key="gemma-31b-short",
+            send_temperature=False,
+            max_output_tokens=4000,
+        )
+        self.assertEqual(
+            ResilientLlm("default", (alt_link,), pool, temperature=0.9).to_dict(),
+            d_custom,
+        )
+
+    def test_paid_link_rejected_in_resilient_llm(self) -> None:
+        pool = ModelPool()
+        paid_link = ModelLink(
+            "openrouter/z-ai/glm-5.3-flash",
+            "openrouter:personal",
+            120.0,
+            3,
+            0.5,
+            None,
+            key="glm-53-flash",
+            access="paid",
+            funding="personal",
+            max_output_tokens=8000,
+            max_input_usd_per_m=0.15,
+            max_output_usd_per_m=0.60,
+        )
+        with self.assertRaises(ValueError):
+            ResilientLlm("default", (paid_link,), pool, temperature=0.3)
+
+    def test_rounds_retry_only_links_with_retry_in_rounds_flag(self) -> None:
+        clock = FakeClock()
+        pool = ModelPool(clock=clock.now, sleep=clock.sleep, random=lambda: 0.0)
+        links = (
+            ModelLink(
+                "openrouter/google/gemma-4-31b-it:free",
+                "openrouter:free",
+                120.0,
+                1,
+                1.0,
+                None,
+                retry_in_rounds=True,
+            ),
+            ModelLink(
+                "gemini/gemma-4-31b-it",
+                "gemini/gemma-4-31b-it",
+                120.0,
+                1,
+                1.0,
+                None,
+                retry_in_rounds=False,
+            ),
+        )
+        llm = ResilientLlm("default", links, pool, temperature=0.3)
+        calls: list[str] = []
+
+        async def fail_then_recover(*, model: str, **kwargs: Any) -> ModelResponse:
+            calls.append(model)
+            if len(calls) <= 2:
+                err = litellm.ServiceUnavailableError(message="503", model=model, llm_provider="x")
+                err.status_code = 503
+                raise err
+            return _make_response("back", model=model)
+
+        async def run_it() -> str:
+            with question_scope(1200.0, 150, members_to_stop_rounds=3, clock=clock.now):
+                return await llm.invoke("hi")
+
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=fail_then_recover
+        ):
+            out = asyncio.run(run_it())
+
+        self.assertEqual(out, "back")
+        # Initial walk tried both; round 2 retried only the OpenRouter link with retry_in_rounds=True
+        self.assertEqual(
+            calls,
+            [
+                "openrouter/google/gemma-4-31b-it:free",
+                "gemini/gemma-4-31b-it",
+                "openrouter/google/gemma-4-31b-it:free",
+            ],
+        )
+
+    def test_wakeup_with_threshold_2_of_3_members(self) -> None:
+        clock = FakeClock()
+        pool = ModelPool(clock=clock.now, sleep=clock.sleep, random=lambda: 0.0)
+        links = (
+            ModelLink(
+                "gemini/gemma-4-31b-it",
+                "gemini/gemma-4-31b-it",
+                120.0,
+                1,
+                0.0,
+                None,
+                retry_in_rounds=True,
+            ),
+        )
+        llm = ResilientLlm("default", links, pool, temperature=0.3)
+
+        async def fail_once(*, model: str, **kwargs: Any) -> ModelResponse:
+            err = litellm.ServiceUnavailableError(message="503", model=model, llm_provider="gemini")
+            err.status_code = 503
+            raise err
+
+        async def run_scenario() -> float:
+            with question_scope(1200.0, 150, members_to_stop_rounds=2, clock=clock.now):
+                waiter = asyncio.create_task(llm.invoke("hi"))
+
+                async def siblings_finish() -> None:
+                    await clock.sleep(10.0)
+                    note_member_succeeded()
+                    note_member_succeeded()
+
+                sib = asyncio.create_task(siblings_finish())
+                with self.assertRaises(AllModelsFailed):
+                    await waiter
+                await sib
+                return clock.now()
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=fail_once):
+            finished_at = asyncio.run(run_scenario())
+
+        # Woke immediately instead of sleeping 60s
+        self.assertLess(finished_at, 60.0)
+
+    def test_free_link_nonzero_cost_triggers_alarm_and_skips_later(self) -> None:
+        clock = FakeClock()
+        pool = ModelPool(clock=clock.now, sleep=clock.sleep, random=lambda: 0.0)
+        links = (
+            ModelLink(
+                "openrouter/google/gemma-4-31b-it:free",
+                "openrouter:free",
+                120.0,
+                2,
+                0.0,
+                None,
+                key="gemma-31b-or",
+                access="free",
+            ),
+            ModelLink(
+                "gemini/gemma-4-26b-a4b-it",
+                "gemini/gemma-4-26b-a4b-it",
+                120.0,
+                2,
+                0.0,
+                None,
+                key="gemma-26b",
+                access="free",
+            ),
+        )
+        llm = ResilientLlm("default", links, pool, temperature=0.3)
+        calls: list[str] = []
+
+        async def charge_on_first(*, model: str, **kwargs: Any) -> ModelResponse:
+            calls.append(model)
+            if model == "openrouter/google/gemma-4-31b-it:free":
+                return _make_response("charged reply", model=model, cost=0.002, reasoning_tokens=17)
+            return _make_response("second reply", model=model)
+
+        with (
+            patch(
+                "forecasting_tools.ai_models.general_llm.acompletion", side_effect=charge_on_first
+            ),
+            self.assertLogs("bot_runtime.resilient_llm", level="ERROR") as logs,
+        ):
+            r1 = asyncio.run(llm.invoke("q1"))
+            r2 = asyncio.run(llm.invoke("q2"))
+
+        self.assertEqual(r1, "charged reply")
+        self.assertEqual(r2, "second reply")
+        self.assertEqual(
+            calls,
+            ["openrouter/google/gemma-4-31b-it:free", "gemini/gemma-4-26b-a4b-it"],
+        )
+        self.assertEqual(len(pool.money_alarms), 1)
+        self.assertAlmostEqual(pool.money_alarms[0]["usd"], 0.002, places=9)
+        self.assertTrue(pool.is_cost_blocked("openrouter/google/gemma-4-31b-it:free"))
+        self.assertTrue(any("MONEY_ALARM" in line for line in logs.output))
 
 
 if __name__ == "__main__":

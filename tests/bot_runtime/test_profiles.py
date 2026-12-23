@@ -1,0 +1,527 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from bot_runtime.profiles import (
+    ProfileError,
+    check_runnable,
+    differences,
+    load_profiles,
+    operation_settings,
+    required_members,
+    run_metadata,
+    short_hash,
+    strategy_identity,
+)
+from bot_runtime.settings import ModelLink
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REAL_PROFILES_PATH = REPO_ROOT / "bot_profiles.toml"
+
+BASE_TOML = """
+schema_version = 1
+default_profile = "base"
+
+[spending]
+max_usd_per_run = 0.0
+max_usd_per_day = 0.0
+
+[models.m1]
+model = "gemini/gemma-4-31b-it"
+access = "free"
+approved = true
+limit_group = "gemini/gemma-4-31b-it"
+timeout_s = 120
+attempts = 3
+min_interval_s = 2.2
+tokens_per_minute = 14400
+retry_in_rounds = true
+
+[models.m2]
+model = "gemini/gemma-4-26b-a4b-it"
+access = "free"
+approved = true
+limit_group = "gemini/gemma-4-26b-a4b-it"
+timeout_s = 120
+attempts = 3
+min_interval_s = 2.2
+tokens_per_minute = 14400
+retry_in_rounds = true
+
+[models.or1]
+model = "openrouter/google/gemma-4-31b-it:free"
+access = "free"
+approved = true
+limit_group = "openrouter:free"
+timeout_s = 120
+attempts = 2
+min_interval_s = 3.5
+retry_in_rounds = false
+
+[profiles.base]
+description = "Base profile"
+forecast = ["m1", "m2", "or1"]
+parser = ["m2", "m1", "or1"]
+researcher = "no_research"
+members = 5
+forecast_temperature = 0.3
+parser_temperature = 0.0
+"""
+
+
+class TestProfiles(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmpdir.name)
+        self.fake_keys = {
+            "GEMINI_API_KEY": "fake-gemini-key-12345678",
+            "OPENROUTER_API_KEY": "fake-openrouter-key-12345678",
+        }
+
+    def tearDown(self) -> None:
+        self._tmpdir.cleanup()
+
+    def _write_toml(self, text: str, name: str = "profiles.toml") -> Path:
+        p = self.tmp_path / name
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_default_profile_matches_baseline_settings(self) -> None:
+        book = load_profiles(REAL_PROFILES_PATH)
+        self.assertEqual(book.default_profile, "baseline-noresearch")
+        prof = book.profiles["baseline-noresearch"]
+
+        expected_forecast = (
+            ModelLink(
+                model="gemini/gemma-4-31b-it",
+                limit_group="gemini/gemma-4-31b-it",
+                timeout_s=120.0,
+                attempts=3,
+                min_interval_s=2.2,
+                tokens_per_minute=14_400,
+                key="gemma-31b",
+                access="free",
+                funding=None,
+                retry_in_rounds=True,
+                send_temperature=True,
+                max_output_tokens=None,
+                max_input_usd_per_m=0.0,
+                max_output_usd_per_m=0.0,
+            ),
+            ModelLink(
+                model="gemini/gemma-4-26b-a4b-it",
+                limit_group="gemini/gemma-4-26b-a4b-it",
+                timeout_s=120.0,
+                attempts=3,
+                min_interval_s=2.2,
+                tokens_per_minute=14_400,
+                key="gemma-26b",
+                access="free",
+                funding=None,
+                retry_in_rounds=True,
+                send_temperature=True,
+                max_output_tokens=None,
+                max_input_usd_per_m=0.0,
+                max_output_usd_per_m=0.0,
+            ),
+            ModelLink(
+                model="openrouter/google/gemma-4-31b-it:free",
+                limit_group="openrouter:free",
+                timeout_s=120.0,
+                attempts=2,
+                min_interval_s=3.5,
+                tokens_per_minute=None,
+                key="gemma-31b-or",
+                access="free",
+                funding=None,
+                retry_in_rounds=False,
+                send_temperature=True,
+                max_output_tokens=None,
+                max_input_usd_per_m=0.0,
+                max_output_usd_per_m=0.0,
+            ),
+        )
+        expected_parser = (
+            ModelLink(
+                model="gemini/gemma-4-26b-a4b-it",
+                limit_group="gemini/gemma-4-26b-a4b-it",
+                timeout_s=120.0,
+                attempts=3,
+                min_interval_s=2.2,
+                tokens_per_minute=14_400,
+                key="gemma-26b",
+                access="free",
+                funding=None,
+                retry_in_rounds=True,
+                send_temperature=True,
+                max_output_tokens=None,
+                max_input_usd_per_m=0.0,
+                max_output_usd_per_m=0.0,
+            ),
+            ModelLink(
+                model="gemini/gemma-4-31b-it",
+                limit_group="gemini/gemma-4-31b-it",
+                timeout_s=120.0,
+                attempts=3,
+                min_interval_s=2.2,
+                tokens_per_minute=14_400,
+                key="gemma-31b",
+                access="free",
+                funding=None,
+                retry_in_rounds=True,
+                send_temperature=True,
+                max_output_tokens=None,
+                max_input_usd_per_m=0.0,
+                max_output_usd_per_m=0.0,
+            ),
+            ModelLink(
+                model="openrouter/google/gemma-4-26b-a4b-it:free",
+                limit_group="openrouter:free",
+                timeout_s=120.0,
+                attempts=2,
+                min_interval_s=3.5,
+                tokens_per_minute=None,
+                key="gemma-26b-or",
+                access="free",
+                funding=None,
+                retry_in_rounds=False,
+                send_temperature=True,
+                max_output_tokens=None,
+                max_input_usd_per_m=0.0,
+                max_output_usd_per_m=0.0,
+            ),
+        )
+        self.assertEqual(prof.forecast, expected_forecast)
+        self.assertEqual(prof.parser, expected_parser)
+        self.assertEqual(prof.researcher, "no_research")
+        self.assertEqual(prof.members, 5)
+        self.assertEqual(prof.forecast_temperature, 0.3)
+        self.assertEqual(prof.parser_temperature, 0.0)
+
+    def test_shipped_profiles_load_and_check_runnable(self) -> None:
+        book = load_profiles(REAL_PROFILES_PATH)
+        self.assertEqual(len(book.profiles), 8)
+        runnable = [
+            name for name in book.profiles if not check_runnable(book, name, self.fake_keys)
+        ]
+        self.assertEqual(
+            set(runnable),
+            {
+                "baseline-noresearch",
+                "gemma-31b-only",
+                "gemma-26b-only",
+                "nemotron-only",
+                "free-wide",
+            },
+        )
+
+        r_flash = check_runnable(book, "gemini-36-flash-only", self.fake_keys)
+        self.assertTrue(any("not approved" in r for r in r_flash))
+        self.assertFalse(any("paid" in r for r in r_flash))
+
+        for paid_name in ("glm-53-flash-only", "free-then-paid"):
+            reasons = check_runnable(book, paid_name, self.fake_keys)
+            self.assertTrue(any("not approved" in r for r in reasons))
+            self.assertTrue(any("paid models are not supported yet" in r for r in reasons))
+
+        # Missing keys reported without exposing values
+        missing_reasons = check_runnable(book, "baseline-noresearch", {})
+        self.assertIn("missing provider key GEMINI_API_KEY", missing_reasons)
+        self.assertIn("missing provider key OPENROUTER_API_KEY", missing_reasons)
+
+    def test_missing_file_raises_profile_error(self) -> None:
+        with self.assertRaises(ProfileError) as ctx:
+            load_profiles(self.tmp_path / "does-not-exist.toml")
+        self.assertTrue(ctx.exception.problems)
+
+    def test_typo_and_multiple_problems_all_collected(self) -> None:
+        bad = BASE_TOML.replace("attempts = 3", "atempts = 3", 1)
+        p = self._write_toml(bad, "typo.toml")
+        with self.assertRaises(ProfileError) as ctx:
+            load_profiles(p)
+        joined = "\n".join(ctx.exception.problems)
+        self.assertIn("atempts", joined)
+
+        bad2 = (
+            BASE_TOML
+            + """
+[profiles.Bad_Name]
+description = "bad"
+forecast = ["nonexistent"]
+parser = ["m1"]
+researcher = "no_research"
+members = 5
+forecast_temperature = 0.3
+parser_temperature = 0.0
+"""
+        )
+        p2 = self._write_toml(bad2, "two_problems.toml")
+        with self.assertRaises(ProfileError) as ctx2:
+            load_profiles(p2)
+        joined2 = "\n".join(ctx2.exception.problems)
+        self.assertIn("Bad_Name", joined2)
+        self.assertIn("nonexistent", joined2)
+        self.assertGreaterEqual(len(ctx2.exception.problems), 2)
+
+    def test_paid_model_called_free_rejected(self) -> None:
+        bad = BASE_TOML.replace(
+            'model = "openrouter/google/gemma-4-31b-it:free"',
+            'model = "openrouter/z-ai/glm-5.3-flash"',
+        )
+        with self.assertRaises(ProfileError):
+            load_profiles(self._write_toml(bad, "paid_as_free.toml"))
+
+    def test_shared_limit_group_free_and_paid_rejected(self) -> None:
+        bad = (
+            BASE_TOML
+            + """
+[models.paid1]
+model = "openrouter/z-ai/glm-5.3-flash"
+access = "paid"
+funding = "personal"
+approved = false
+limit_group = "openrouter:free"
+timeout_s = 120
+attempts = 2
+min_interval_s = 3.5
+retry_in_rounds = false
+max_output_tokens = 8000
+max_input_usd_per_m = 0.15
+max_output_usd_per_m = 0.75
+"""
+        )
+        with self.assertRaises(ProfileError) as ctx:
+            load_profiles(self._write_toml(bad, "shared_group.toml"))
+        self.assertTrue(any("limit_group" in msg for msg in ctx.exception.problems))
+
+    def test_same_model_under_two_keys_and_duplicate_in_chain(self) -> None:
+        ok_toml = (
+            BASE_TOML
+            + """
+[models.m1_short]
+model = "gemini/gemma-4-31b-it"
+access = "free"
+approved = true
+limit_group = "gemini/gemma-4-31b-it"
+timeout_s = 120
+attempts = 3
+min_interval_s = 2.2
+tokens_per_minute = 14400
+retry_in_rounds = true
+max_output_tokens = 4000
+
+[profiles.short]
+description = "Uses shorter output limit"
+forecast = ["m1_short"]
+parser = ["m2"]
+researcher = "no_research"
+members = 5
+forecast_temperature = 0.3
+parser_temperature = 0.0
+"""
+        )
+        book = load_profiles(self._write_toml(ok_toml, "two_keys_ok.toml"))
+        self.assertEqual(book.profiles["short"].forecast[0].max_output_tokens, 4000)
+
+        dup_toml = ok_toml.replace('forecast = ["m1_short"]', 'forecast = ["m1", "m1_short"]')
+        with self.assertRaises(ProfileError) as ctx:
+            load_profiles(self._write_toml(dup_toml, "dup_chain.toml"))
+        self.assertTrue(any("more than once" in msg for msg in ctx.exception.problems))
+
+    def test_reachability_bounds(self) -> None:
+        def make_chain_toml(n_links: int, attempts_list: list[int]) -> str:
+            parts = [
+                'schema_version = 1\ndefault_profile = "p"\n'
+                "[spending]\nmax_usd_per_run = 0.0\nmax_usd_per_day = 0.0\n"
+            ]
+            keys = []
+            for idx in range(n_links):
+                k = f"m{idx}"
+                keys.append(k)
+                parts.append(
+                    f'[models.{k}]\nmodel = "gemini/gemma-4-{idx}b-it"\naccess = "free"\n'
+                    f'approved = true\nlimit_group = "g{idx}"\ntimeout_s = 120\n'
+                    f"attempts = {attempts_list[idx]}\nmin_interval_s = 1.0\nretry_in_rounds = true\n"
+                )
+            keys_str = ", ".join(f'"{k}"' for k in keys)
+            parts.append(
+                f'[profiles.p]\ndescription = "d"\nforecast = [{keys_str}]\n'
+                f'parser = ["m0"]\nresearcher = "no_research"\nmembers = 5\n'
+                "forecast_temperature = 0.3\nparser_temperature = 0.0\n"
+            )
+            return "\n".join(parts)
+
+        # 3x120 (200) + 3x120 (200) + last -> 400 valid
+        load_profiles(self._write_toml(make_chain_toml(3, [3, 3, 2]), "reach_400.toml"))
+        # 3x120 (200) + 3x120 (200) + 2x120 (200) + last -> 600 valid
+        load_profiles(self._write_toml(make_chain_toml(4, [3, 3, 2, 2]), "reach_600.toml"))
+        # Five links of 3x120 -> prior sum 800 > 600 error
+        with self.assertRaises(ProfileError) as ctx:
+            load_profiles(self._write_toml(make_chain_toml(5, [3, 3, 3, 3, 3]), "reach_800.toml"))
+        self.assertTrue(any("unreachable" in msg for msg in ctx.exception.problems))
+
+    def test_operation_and_strategy_hashes_and_send_temperature_false(self) -> None:
+        base_paid = """
+schema_version = 1
+default_profile = "p"
+
+[spending]
+max_usd_per_run = 0.10
+max_usd_per_day = 0.50
+
+[models.m1]
+model = "openrouter/z-ai/glm-5.3-flash"
+access = "paid"
+funding = "personal"
+approved = true
+limit_group = "openrouter:personal"
+timeout_s = 120
+attempts = 3
+min_interval_s = 0.5
+retry_in_rounds = true
+send_temperature = true
+max_output_tokens = 8000
+max_input_usd_per_m = 0.15
+max_output_usd_per_m = 0.60
+
+[models.m2]
+model = "gemini/gemma-4-26b-a4b-it"
+access = "free"
+approved = true
+limit_group = "gemini/gemma-4-26b-a4b-it"
+timeout_s = 120
+attempts = 3
+min_interval_s = 2.2
+retry_in_rounds = true
+
+[profiles.p]
+description = "d"
+forecast = ["m1", "m2"]
+parser = ["m2"]
+researcher = "no_research"
+members = 5
+forecast_temperature = 0.3
+parser_temperature = 0.0
+"""
+        b0 = load_profiles(self._write_toml(base_paid, "b0.toml"))
+        id0 = strategy_identity(b0.profiles["p"])
+        op0 = short_hash(operation_settings(b0, b0.profiles["p"]))
+        meta0 = run_metadata(b0, b0.profiles["p"])
+        self.assertEqual(meta0["operation_hash"], op0)
+
+        # Operation changes keep identity equal and change operation_hash
+        op_mutations = [
+            ("timeout_s = 120", "timeout_s = 60"),
+            ("attempts = 3", "attempts = 2"),
+            ("min_interval_s = 0.5", "min_interval_s = 1.5"),
+            ('limit_group = "openrouter:personal"', 'limit_group = "openrouter:other"'),
+            ("retry_in_rounds = true", "retry_in_rounds = false"),
+            ("max_input_usd_per_m = 0.15", "max_input_usd_per_m = 0.20"),
+            ('funding = "personal"', 'funding = "metaculus_credits"'),
+            ("max_usd_per_run = 0.10", "max_usd_per_run = 0.25"),
+        ]
+        for idx, (old, new) in enumerate(op_mutations):
+            mutated = load_profiles(
+                self._write_toml(base_paid.replace(old, new, 1), f"op_{idx}.toml")
+            )
+            self.assertEqual(strategy_identity(mutated.profiles["p"]), id0)
+            self.assertNotEqual(short_hash(operation_settings(mutated, mutated.profiles["p"])), op0)
+
+        # Strategy changes alter identity
+        strat_mutations = [
+            ('forecast = ["m1", "m2"]', 'forecast = ["m2", "m1"]'),
+            ('model = "gemini/gemma-4-26b-a4b-it"', 'model = "gemini/gemma-4-31b-it"'),
+            ("forecast_temperature = 0.3", "forecast_temperature = 0.7"),
+            ("members = 5", "members = 3"),
+            ("max_output_tokens = 8000", "max_output_tokens = 4000"),
+            ("send_temperature = true", "send_temperature = false"),
+        ]
+        for idx, (old, new) in enumerate(strat_mutations):
+            mutated = load_profiles(
+                self._write_toml(base_paid.replace(old, new, 1), f"strat_{idx}.toml")
+            )
+            self.assertNotEqual(strategy_identity(mutated.profiles["p"]), id0)
+
+        # When send_temperature is false everywhere, changing temperatures does not change identity
+        no_temp_a = base_paid.replace("send_temperature = true", "send_temperature = false")
+        no_temp_a = no_temp_a.replace(
+            "retry_in_rounds = true\n\n[profiles.p]",
+            "retry_in_rounds = true\nsend_temperature = false\n\n[profiles.p]",
+        )
+        no_temp_b = no_temp_a.replace(
+            "forecast_temperature = 0.3", "forecast_temperature = 0.9"
+        ).replace("parser_temperature = 0.0", "parser_temperature = 0.4")
+        ba = load_profiles(self._write_toml(no_temp_a, "nt_a.toml"))
+        bb = load_profiles(self._write_toml(no_temp_b, "nt_b.toml"))
+        self.assertEqual(
+            strategy_identity(ba.profiles["p"]),
+            strategy_identity(bb.profiles["p"]),
+        )
+        self.assertEqual(
+            short_hash(strategy_identity(ba.profiles["p"])),
+            short_hash(strategy_identity(bb.profiles["p"])),
+        )
+
+    def test_required_members_and_differences(self) -> None:
+        expected = {1: 1, 2: 1, 3: 2, 4: 2, 5: 3, 7: 4}
+        for m, req in expected.items():
+            self.assertEqual(required_members(m), req)
+
+        self.assertEqual(
+            differences({"b": 2, "a": 1}, {"a": 1, "b": 3, "c": 4}),
+            [("b", 2, 3), ("c", None, 4)],
+        )
+
+    def test_paid_models_conflicting_funding_in_same_limit_group_rejected(self) -> None:
+        bad = (
+            BASE_TOML
+            + """
+[models.paid_personal]
+model = "openrouter/z-ai/glm-5.3-flash"
+access = "paid"
+funding = "personal"
+approved = false
+limit_group = "openrouter:shared"
+timeout_s = 120
+attempts = 3
+min_interval_s = 0.5
+retry_in_rounds = true
+max_output_tokens = 8000
+max_input_usd_per_m = 0.15
+max_output_usd_per_m = 0.60
+
+[models.paid_credits]
+model = "openrouter/google/gemini-2.5-flash"
+access = "paid"
+funding = "metaculus_credits"
+approved = false
+limit_group = "openrouter:shared"
+timeout_s = 120
+attempts = 3
+min_interval_s = 0.5
+retry_in_rounds = true
+max_output_tokens = 8000
+max_input_usd_per_m = 0.15
+max_output_usd_per_m = 0.60
+"""
+        )
+        with self.assertRaises(ProfileError) as ctx:
+            load_profiles(self._write_toml(bad, "funding_conflict.toml"))
+        self.assertTrue(any("funding" in msg for msg in ctx.exception.problems))
+
+    def test_huge_number_too_large_for_float_raises_profile_error(self) -> None:
+        huge = "9" * 400
+        bad = BASE_TOML.replace("timeout_s = 120", f"timeout_s = {huge}", 1).replace(
+            "max_usd_per_run = 0.0", f"max_usd_per_run = {huge}", 1
+        )
+        with self.assertRaises(ProfileError) as ctx:
+            load_profiles(self._write_toml(bad, "huge_int.toml"))
+        joined = "\n".join(ctx.exception.problems)
+        self.assertIn("timeout_s", joined)
+        self.assertIn("max_usd_per_run", joined)
+
+
+if __name__ == "__main__":
+    unittest.main()

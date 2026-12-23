@@ -50,6 +50,7 @@ class TestRunBotCli(unittest.TestCase):
             ["--mode", "tournament"],
             ["--mode", "question", "--url", "https://www.metaculus.com/questions/1/", "--publish"],
             ["--mode", "question"],
+            ["--mode", "profiles", "--publish"],
         ):
             with self.subTest(argv=argv):
                 out, err = io.StringIO(), io.StringIO()
@@ -62,13 +63,34 @@ class TestRunBotCli(unittest.TestCase):
                     )
                 self.assertEqual(code, 2)
 
-    def test_bad_model_policy_exits_2_before_any_call(self) -> None:
-        bad_models = {
-            "default": ("openrouter/openai/gpt-4o",),
-            "parser": ("gemini/gemma-4-26b-a4b-it",),
-            "summarizer": ("gemini/gemma-4-26b-a4b-it",),
-            "researcher": ("asknews/news-summaries",),
+    def test_mode_profiles_lists_eight_profiles_and_five_ready_without_metaculus_token(
+        self,
+    ) -> None:
+        env = {
+            "GEMINI_API_KEY": "fake-gemini-secret-123456789",
+            "OPENROUTER_API_KEY": "fake-openrouter-secret-111222333",
         }
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, env, clear=True),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = run_bot.main(
+                ["--mode", "profiles"],
+                log_dir=self.log_dir,
+                lock_path=self.lock_path,
+                load_dotenv_file=False,
+            )
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("baseline-noresearch [default]", text)
+        self.assertIn("no outage rounds", text)
+        self.assertEqual(text.count("status: ready"), 5)
+        self.assertEqual(text.count("status: not runnable:"), 3)
+
+    def test_unrunnable_and_invalid_profiles_exit_2_before_any_call(self) -> None:
+        # Paid profile in stage 1
         out, err = io.StringIO(), io.StringIO()
         with (
             patch.dict(os.environ, self.valid_env, clear=True),
@@ -76,15 +98,48 @@ class TestRunBotCli(unittest.TestCase):
             redirect_stderr(err),
         ):
             code = run_bot.main(
-                ["--mode", "test_questions"],
+                ["--mode", "test_questions", "--profile", "glm-53-flash-only"],
                 log_dir=self.log_dir,
                 lock_path=self.lock_path,
-                model_map=bad_models,
                 load_dotenv_file=False,
             )
         self.assertEqual(code, 2)
-        self.assertIn("openrouter/openai/gpt-4o", err.getvalue())
-        self.assertIn("asknews/news-summaries", err.getvalue())
+        self.assertIn("not approved", err.getvalue())
+        self.assertIn("paid models are not supported yet", err.getvalue())
+
+        # Bad TOML file exits 2
+        bad_file = self.tmp_path / "bad.toml"
+        bad_file.write_text("schema_version = 99\n", encoding="utf-8")
+        out2, err2 = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, self.valid_env, clear=True),
+            redirect_stdout(out2),
+            redirect_stderr(err2),
+        ):
+            code2 = run_bot.main(
+                ["--mode", "test_questions"],
+                log_dir=self.log_dir,
+                lock_path=self.lock_path,
+                profiles_path=bad_file,
+                load_dotenv_file=False,
+            )
+        self.assertEqual(code2, 2)
+
+    def test_publish_non_default_profile_exits_2_without_network(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, self.valid_env, clear=True),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = run_bot.main(
+                ["--mode", "test_questions", "--publish", "--profile", "free-wide"],
+                log_dir=self.log_dir,
+                lock_path=self.lock_path,
+                load_dotenv_file=False,
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("only the default profile may publish", err.getvalue())
 
     def test_second_run_while_locked_exits_3(self) -> None:
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -142,6 +197,7 @@ class TestRunBotCli(unittest.TestCase):
         class _FakeBot:
             log_failures = 0
             last_run_id = None
+            money_alarms: tuple[Any, ...] = ()
 
             class _Client:
                 @staticmethod
@@ -168,6 +224,61 @@ class TestRunBotCli(unittest.TestCase):
             )
         self.assertEqual(code, 2)
         self.assertIn("bot-testing-area", err.getvalue())
+
+    def test_money_alarm_exits_1_and_reports_in_summary(self) -> None:
+        from forecast_log import ForecastLogStore, LogEvent
+        from forecast_log.records import SCHEMA_VERSION
+
+        store = ForecastLogStore(self.log_dir)
+
+        class _AlarmBot:
+            log_failures = 0
+            last_run_id = "run-alarm"
+            money_alarms = ({"model": "openrouter/google/gemma-4-31b-it:free", "usd": 0.002},)
+
+            async def forecast_on_tournament(self, *args: Any, **kwargs: Any) -> list[Any]:
+                store.append_event(
+                    LogEvent(
+                        schema_version=SCHEMA_VERSION,
+                        event="run_started",
+                        run_id="run-alarm",
+                        at="2027-01-01T00:00:00+00:00",
+                        question_id=None,
+                        data={"question_ids": [101], "skipped_question_ids": []},
+                    )
+                )
+                store.append_event(
+                    LogEvent(
+                        schema_version=SCHEMA_VERSION,
+                        event="money_alarm",
+                        run_id="run-alarm",
+                        at="2027-01-01T00:00:05+00:00",
+                        question_id=101,
+                        data={
+                            "model": "openrouter/google/gemma-4-31b-it:free",
+                            "usd": 0.002,
+                            "reason": "reported cost",
+                        },
+                    )
+                )
+                return ["ok-report"]
+
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, self.valid_env, clear=True),
+            patch("bot_runtime.bot.build_bot", return_value=_AlarmBot()),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = run_bot.main(
+                ["--mode", "test_questions"],
+                log_dir=self.log_dir,
+                lock_path=self.lock_path,
+                load_dotenv_file=False,
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("profile=baseline-noresearch", out.getvalue())
+        self.assertIn("money_alarms=1", out.getvalue())
 
     def test_subprocess_no_mode_and_tournament_exit_2_fast(self) -> None:
         for extra in ([], ["--mode", "tournament"]):
@@ -244,11 +355,14 @@ class TestRunBotCli(unittest.TestCase):
                 run_id=run_id,
                 reports=[RuntimeError("boom"), RuntimeError("no record")],
                 redact_fn=redact,
+                profile_name="baseline-noresearch",
             )
 
         summary_text = out.getvalue()
+        self.assertIn("profile=baseline-noresearch", summary_text)
         self.assertIn("attempted=2 failed=2", summary_text)
         self.assertIn("attempt_failure_rate=2/2 (100.0%)", summary_text)
+        self.assertIn("cost_usd=n/a money_alarms=0", summary_text)
 
 
 if __name__ == "__main__":

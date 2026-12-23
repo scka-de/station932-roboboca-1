@@ -19,6 +19,7 @@ Concurrency and scopes:
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import random as _random
 import time
@@ -34,6 +35,7 @@ from forecasting_tools.ai_models.ai_utils.response_types import TextTokenCostRes
 from forecasting_tools.ai_models.general_llm import GeneralLlm, ModelInputType
 
 from bot_runtime.failures import (
+    BadReply,
     FailureKind,
     check_reply,
     classify,
@@ -48,14 +50,15 @@ from bot_runtime.settings import (
     DAILY_QUOTA_COOLDOWN_S,
     LINK_BUDGET_S,
     MIN_ATTEMPT_BUDGET_S,
-    MIN_MEMBERS_TO_STOP_ROUNDS,
     ROUND_MIN_TIME_AFTER_WAIT_S,
     ROUND_WAITS_S,
     TOKEN_WINDOW_S,
     ModelLink,
 )
-from forecast_log.recorder import RecordingLlm, record_llm_call
+from forecast_log.recorder import RecordingLlm, record_event, record_llm_call
 from forecast_log.records import LlmCall
+
+logger = logging.getLogger(__name__)
 
 _BREAKER_KINDS = frozenset(
     {
@@ -92,6 +95,7 @@ class CallBudgetExceeded(ChainFailed):
 class _QuestionScope:
     deadline_at: float
     max_calls: int
+    members_to_stop_rounds: int
     clock: Callable[[], float]
     calls_made: int = 0
     successful_members: int = 0
@@ -110,6 +114,8 @@ class _AttemptMeta:
     finish_reason: str | None = None
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    reported_cost_usd: float | None = None
     reply_text: str | None = None
 
 
@@ -129,9 +135,10 @@ def question_scope(
     deadline_s: float,
     max_calls: int,
     *,
+    members_to_stop_rounds: int,
     clock: Callable[[], float] = time.monotonic,
 ) -> Iterator[None]:
-    """Bind a question's time deadline and call cap to the current async context.
+    """Bind a question's time deadline, call cap, and round threshold to the current async context.
 
     Called by `MemberGuardMixin._run_individual_question` around one question.
     Stores a shared `_QuestionScope` in a `ContextVar` so every `async` task
@@ -141,6 +148,7 @@ def question_scope(
     scope = _QuestionScope(
         deadline_at=clock() + deadline_s,
         max_calls=max_calls,
+        members_to_stop_rounds=members_to_stop_rounds,
         clock=clock,
     )
     token = _current_question_scope.set(scope)
@@ -196,19 +204,24 @@ def successful_members() -> int:
     return scope.successful_members if scope is not None else 0
 
 
+def _enough_members_succeeded() -> bool:
+    scope = _current_question_scope.get()
+    return scope is not None and scope.successful_members >= scope.members_to_stop_rounds
+
+
 def note_member_succeeded() -> None:
     """Record one succeeded ensemble member and wake siblings waiting for another round.
 
     Called by `MemberGuardMixin._make_prediction` after a member validates.
-    Once `MIN_MEMBERS_TO_STOP_ROUNDS` members succeed, resolves every pending
-    `asyncio.Future` in the question scope so stalled siblings stop sleeping
-    immediately instead of holding up aggregation.
+    Once the active scope's `members_to_stop_rounds` threshold is reached,
+    resolves every pending `asyncio.Future` in the question scope so stalled
+    siblings stop sleeping immediately instead of holding up aggregation.
     """
     scope = _current_question_scope.get()
     if scope is None:
         return
     scope.successful_members += 1
-    if scope.successful_members >= MIN_MEMBERS_TO_STOP_ROUNDS:
+    if scope.successful_members >= scope.members_to_stop_rounds:
         waiters = list(scope._round_waiters)
         scope._round_waiters.clear()
         for fut in waiters:
@@ -276,7 +289,18 @@ class ModelPool:
         self.random = random
         self._groups: dict[str, _GroupState] = {}
         self._breakers: dict[str, _ModelBreaker] = {}
+        self._cost_blocked_models: set[str] = set()
+        self.money_alarms: list[dict[str, Any]] = []
         self._use_native_timeout = sleep is asyncio.sleep
+
+    def is_cost_blocked(self, model: str) -> bool:
+        """Return True if `model` triggered a money alarm and is blocked for this run."""
+        return model in self._cost_blocked_models
+
+    def record_money_alarm(self, model: str, *, usd: float, reason: str) -> None:
+        """Block `model` for the rest of this run and record the alarm."""
+        self._cost_blocked_models.add(model)
+        self.money_alarms.append({"model": model, "usd": usd, "reason": reason})
 
     def _group(self, limit_group: str) -> _GroupState:
         state = self._groups.get(limit_group)
@@ -535,6 +559,27 @@ class ChainLink(GeneralLlm):
                 meta.completion_tokens = (
                     int(ct) if isinstance(ct, int) and not isinstance(ct, bool) else None
                 )
+                details = getattr(usage, "completion_tokens_details", None)
+                if details is not None:
+                    rt = (
+                        details.get("reasoning_tokens")
+                        if isinstance(details, dict)
+                        else getattr(details, "reasoning_tokens", None)
+                    )
+                    if isinstance(rt, int) and not isinstance(rt, bool):
+                        meta.reasoning_tokens = rt
+                raw_cost = getattr(usage, "cost", None)
+                if raw_cost is None:
+                    usage_extra = getattr(usage, "model_extra", None)
+                    if isinstance(usage_extra, dict):
+                        raw_cost = usage_extra.get("cost")
+                if (
+                    isinstance(raw_cost, (int, float))
+                    and not isinstance(raw_cost, bool)
+                    and math.isfinite(raw_cost)
+                    and raw_cost >= 0.0
+                ):
+                    meta.reported_cost_usd = float(raw_cost)
             choices = getattr(response, "choices", None)
             if choices:
                 choice = choices[0]
@@ -565,34 +610,52 @@ class ResilientLlm(RecordingLlm):
         *,
         temperature: float,
     ) -> None:
-        """Build a chain for `role` over `links`; raises `ValueError` if `links` is empty."""
+        """Build a chain for `role` over `links`; raises `ValueError` if empty or paid."""
         if not links:
             raise ValueError("ResilientLlm requires at least one ModelLink")
+        for link in links:
+            if link.access == "paid":
+                raise ValueError(f"Paid model link {link.model!r} is not supported yet")
         self.role = role
         self.links = tuple(links)
         self.pool = pool
         self.temperature = temperature
-        self._chain_links = tuple(
-            ChainLink(
+        chain_links: list[ChainLink] = []
+        for link in self.links:
+            link_kwargs: dict[str, Any] = {}
+            if link.max_output_tokens is not None:
+                link_kwargs["max_tokens"] = link.max_output_tokens
+            eff_temp = temperature if link.send_temperature else None
+            cl = ChainLink(
                 model=link.model,
-                temperature=temperature,
+                temperature=eff_temp,
                 timeout=link.timeout_s,
                 allowed_tries=1,
+                **link_kwargs,
             )
-            for link in self.links
-        )
+            if not link.send_temperature:
+                cl.litellm_kwargs.pop("temperature", None)
+            chain_links.append(cl)
+        self._chain_links = tuple(chain_links)
         first = self.links[0]
         super().__init__(
             model=first.model,
-            temperature=temperature,
+            temperature=temperature if first.send_temperature else None,
             timeout=first.timeout_s,
             allowed_tries=1,
         )
 
+    def _link_to_dict(self, link: ModelLink) -> dict[str, Any]:
+        return {
+            "original_model": link.model,
+            "temperature": self.temperature if link.send_temperature else None,
+            "max_tokens": link.max_output_tokens,
+        }
+
     def to_dict(self) -> dict[str, Any]:
-        """Serialize the primary link and all fallbacks for run-config logging and hashing."""
-        primary = self._chain_links[0].to_dict()
-        primary["fallbacks"] = [cl.to_dict() for cl in self._chain_links[1:]]
+        """Serialize strategy-only fields of the primary link and all fallbacks for config hashing."""
+        primary = self._link_to_dict(self.links[0])
+        primary["fallbacks"] = [self._link_to_dict(link) for link in self.links[1:]]
         return primary
 
     def _log_skip(self, link_idx: int, link: ModelLink, outcome: str) -> None:
@@ -630,6 +693,27 @@ class ResilientLlm(RecordingLlm):
             )
         scope.calls_made += 1
 
+    def _resolve_non_paid_cost(
+        self,
+        link: ModelLink,
+        meta: _AttemptMeta,
+        *,
+        answered_or_http200: bool,
+    ) -> tuple[float | None, str | None]:
+        """Classify cost for a non-paid link and fire a money alarm if any cost > 0 was charged."""
+        reported = meta.reported_cost_usd
+        if reported is not None:
+            if reported == 0.0:
+                return 0.0, "free"
+            reason = f"non-paid link ({link.access}) reported cost {reported:.6f} USD"
+            logger.error("MONEY_ALARM model=%s usd=%.6f reason=%s", link.model, reported, reason)
+            self.pool.record_money_alarm(link.model, usd=reported, reason=reason)
+            record_event("money_alarm", {"model": link.model, "usd": reported, "reason": reason})
+            return reported, "reported"
+        if answered_or_http200:
+            return None, "assumed_free"
+        return None, None
+
     async def _run_single_attempt(
         self,
         *,
@@ -662,6 +746,9 @@ class ResilientLlm(RecordingLlm):
             elapsed = max(0.0, self.pool.clock() - t0)
             kind = classify(exc)
             http_status = extract_http_status(exc)
+            cost_usd, cost_source = self._resolve_non_paid_cost(
+                link, meta, answered_or_http200=isinstance(exc, BadReply)
+            )
             record_llm_call(
                 LlmCall(
                     role=self.role,
@@ -681,12 +768,18 @@ class ResilientLlm(RecordingLlm):
                     completion_tokens=meta.completion_tokens,
                     reply_sha256=None,
                     error=f"{type(exc).__name__}: {exc}",
+                    cost_usd=cost_usd,
+                    cost_source=cost_source,
+                    reasoning_tokens=meta.reasoning_tokens,
                 ),
                 reply_text=meta.reply_text,
             )
             raise
         else:
             elapsed = max(0.0, self.pool.clock() - t0)
+            cost_usd, cost_source = self._resolve_non_paid_cost(
+                link, meta, answered_or_http200=True
+            )
             record_llm_call(
                 LlmCall(
                     role=self.role,
@@ -710,6 +803,9 @@ class ResilientLlm(RecordingLlm):
                     else response.completion_tokens_used,
                     reply_sha256=None,
                     error=None,
+                    cost_usd=cost_usd,
+                    cost_source=cost_source,
+                    reasoning_tokens=meta.reasoning_tokens,
                 ),
                 reply_text=response.data or meta.reply_text,
             )
@@ -722,13 +818,13 @@ class ResilientLlm(RecordingLlm):
 
         Registers an `asyncio.Future` on the active question scope and races it
         against `self.pool.sleep(wait_s)` so `note_member_succeeded()` can wake
-        this task immediately when `MIN_MEMBERS_TO_STOP_ROUNDS` is reached.
+        this task immediately when `members_to_stop_rounds` is reached.
         """
         scope = _current_question_scope.get()
         if scope is None:
             await self.pool.sleep(wait_s)
             return
-        if scope.successful_members >= MIN_MEMBERS_TO_STOP_ROUNDS:
+        if scope.successful_members >= scope.members_to_stop_rounds:
             return
 
         loop = asyncio.get_running_loop()
@@ -773,6 +869,11 @@ class ResilientLlm(RecordingLlm):
             if time_left() <= 0.0:
                 raise _record_terminal(DeadlineExceeded("Question deadline exhausted"))
 
+            if self.pool.is_cost_blocked(link.model):
+                self._log_skip(link_idx, link, "skipped_cost")
+                link_failures.append(f"{link.model}:skipped_cost")
+                continue
+
             if link.tokens_per_minute is not None and est_tokens > link.tokens_per_minute:
                 self._log_skip(link_idx, link, "skipped_too_large")
                 link_failures.append(f"{link.model}:skipped_too_large")
@@ -798,6 +899,12 @@ class ResilientLlm(RecordingLlm):
                 if not proceed:
                     self._log_skip(link_idx, link, "skipped_breaker")
                     skipped_by_breaker.append((link_idx, link, chain_link))
+                    break
+
+                if self.pool.is_cost_blocked(link.model):
+                    self.pool.release_probe(link, model_probe=model_probe, group_probe=group_probe)
+                    self._log_skip(link_idx, link, "skipped_cost")
+                    link_failures.append(f"{link.model}:skipped_cost")
                     break
 
                 is_probe = model_probe or group_probe
@@ -876,7 +983,9 @@ class ResilientLlm(RecordingLlm):
                     if attempt >= link.attempts:
                         delay: float | None = None
                     elif (
-                        kind in (FailureKind.TRUNCATED, FailureKind.EMPTY) and self.temperature == 0
+                        kind in (FailureKind.TRUNCATED, FailureKind.EMPTY)
+                        and link.send_temperature
+                        and self.temperature == 0
                     ):
                         delay = None
                     else:
@@ -901,10 +1010,18 @@ class ResilientLlm(RecordingLlm):
         for link_idx, link, chain_link in skipped_by_breaker:
             if time_left() <= 0.0:
                 raise _record_terminal(DeadlineExceeded("Question deadline exhausted"))
+            if self.pool.is_cost_blocked(link.model):
+                self._log_skip(link_idx, link, "skipped_cost")
+                link_failures.append(f"{link.model}:skipped_cost")
+                continue
             try:
                 await self.pool.wait_for_pacing(link, est_tokens, check_breaker=False)
             except DeadlineExceeded as exc:
                 raise _record_terminal(exc) from exc
+            if self.pool.is_cost_blocked(link.model):
+                self._log_skip(link_idx, link, "skipped_cost")
+                link_failures.append(f"{link.model}:skipped_cost")
+                continue
 
             q_left = time_left()
             if q_left <= 0.0:
@@ -968,7 +1085,7 @@ class ResilientLlm(RecordingLlm):
                 zip(self.links, self._chain_links, strict=True)
             )
         ]
-        google_indexed = [item for item in all_indexed if item[1].model.startswith("gemini/")]
+        round_indexed = [item for item in all_indexed if item[1].retry_in_rounds]
 
         response, link_failures, observed_kinds = await self._walk_links(
             all_indexed, prompt=prompt, est_tokens=est_tokens
@@ -976,26 +1093,26 @@ class ResilientLlm(RecordingLlm):
         if response is not None:
             return response
 
-        # Additional rounds on Google links only to ride out transient outages without spending OpenRouter quota.
+        # Additional rounds on links marked retry_in_rounds to ride out transient outages.
         for round_wait in _round_waits():
-            if not google_indexed:
+            if not round_indexed:
                 break
             if not (observed_kinds & _BREAKER_KINDS):
                 break
-            if successful_members() >= MIN_MEMBERS_TO_STOP_ROUNDS:
+            if _enough_members_succeeded():
                 break
             if time_left() < round_wait + ROUND_MIN_TIME_AFTER_WAIT_S:
                 break
 
             await self._sleep_for_round(round_wait)
 
-            if successful_members() >= MIN_MEMBERS_TO_STOP_ROUNDS:
+            if _enough_members_succeeded():
                 break
             if time_left() <= 0.0:
                 raise _record_terminal(DeadlineExceeded("Question deadline exhausted"))
 
             response, round_failures, observed_kinds = await self._walk_links(
-                google_indexed, prompt=prompt, est_tokens=est_tokens
+                round_indexed, prompt=prompt, est_tokens=est_tokens
             )
             link_failures.extend(round_failures)
             if response is not None:

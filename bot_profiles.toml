@@ -1,0 +1,161 @@
+# Model registry and forecasting profiles.
+# One profile = one strategy = one variant name in the forecast log.
+# To try something new, copy a profile under a new name and change one thing.
+# To change a model's output limit or temperature support, add a new model key,
+# because editing an existing model key changes every profile that uses it.
+# Never store API keys or secrets in this file.
+
+schema_version = 1
+default_profile = "baseline-noresearch"
+
+[spending]                  # USD; paid models never run while either is 0
+max_usd_per_run = 0.0
+max_usd_per_day = 0.0
+
+[models.gemma-31b]
+model = "gemini/gemma-4-31b-it"
+access = "free"             # free: the name proves it. free_tier: free only while billing is off. paid.
+approved = true             # only the owner changes this
+limit_group = "gemini/gemma-4-31b-it"
+timeout_s = 120
+attempts = 3
+min_interval_s = 2.2
+tokens_per_minute = 14400   # leave out when there is no such limit
+retry_in_rounds = true
+
+[models.gemma-26b]
+model = "gemini/gemma-4-26b-a4b-it"
+access = "free"
+approved = true
+limit_group = "gemini/gemma-4-26b-a4b-it"
+timeout_s = 120
+attempts = 3
+min_interval_s = 2.2
+tokens_per_minute = 14400
+retry_in_rounds = true
+
+[models.gemma-31b-or]
+model = "openrouter/google/gemma-4-31b-it:free"
+access = "free"
+approved = true
+limit_group = "openrouter:free"
+timeout_s = 120
+attempts = 2
+min_interval_s = 3.5
+retry_in_rounds = false     # 50 requests a day, shared by all :free models
+
+[models.gemma-26b-or]
+model = "openrouter/google/gemma-4-26b-a4b-it:free"
+access = "free"
+approved = true
+limit_group = "openrouter:free"
+timeout_s = 120
+attempts = 2
+min_interval_s = 3.5
+retry_in_rounds = false
+
+[models.nemotron-ultra-or]
+model = "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free"
+access = "free"
+approved = true
+limit_group = "openrouter:free"
+timeout_s = 120
+attempts = 2
+min_interval_s = 3.5
+retry_in_rounds = false
+
+[models.gemini-36-flash]
+model = "gemini/gemini-3.6-flash"
+access = "free_tier"
+approved = false
+limit_group = "gemini/gemini-3.6-flash"
+timeout_s = 120
+attempts = 2
+min_interval_s = 6.5        # placeholder until the owner reads the limits in AI Studio
+retry_in_rounds = false
+
+[models.glm-53-flash]
+model = "openrouter/z-ai/glm-5.3-flash"
+access = "paid"
+funding = "personal"        # personal | metaculus_credits (credits: tournament use only)
+approved = false
+limit_group = "openrouter:personal"
+timeout_s = 120
+attempts = 3
+min_interval_s = 0.5
+retry_in_rounds = true
+max_output_tokens = 16000   # only tokens really written are billed; the reservation uses this number
+max_input_usd_per_m = 0.15
+max_output_usd_per_m = 0.75
+
+[profiles.baseline-noresearch]
+description = "Free Gemma chain, no research. The reference."
+forecast = ["gemma-31b", "gemma-26b", "gemma-31b-or"]
+parser = ["gemma-26b", "gemma-31b", "gemma-26b-or"]
+researcher = "no_research"
+members = 5
+forecast_temperature = 0.3
+parser_temperature = 0.0
+
+[profiles.gemma-31b-only]
+description = "One forecast model (Gemma 31b); parsing still uses the Gemma chain."
+forecast = ["gemma-31b"]
+parser = ["gemma-26b", "gemma-31b", "gemma-26b-or"]
+researcher = "no_research"
+members = 5
+forecast_temperature = 0.3
+parser_temperature = 0.0
+
+[profiles.gemma-26b-only]
+description = "One forecast model (Gemma 26b); parsing still uses the Gemma chain."
+forecast = ["gemma-26b"]
+parser = ["gemma-26b", "gemma-31b", "gemma-26b-or"]
+researcher = "no_research"
+members = 5
+forecast_temperature = 0.3
+parser_temperature = 0.0
+
+[profiles.nemotron-only]
+description = "One forecast model (Nemotron Ultra); parsing still uses the Gemma chain; at most about 10 questions a day."
+forecast = ["nemotron-ultra-or"]
+parser = ["gemma-26b", "gemma-31b", "gemma-26b-or"]
+researcher = "no_research"
+members = 5
+forecast_temperature = 0.3
+parser_temperature = 0.0
+
+[profiles.free-wide]
+description = "Another last resort in both roles; in a full Gemma outage about 3 questions a day."
+forecast = ["gemma-31b", "gemma-26b", "nemotron-ultra-or"]
+parser = ["gemma-26b", "gemma-31b", "nemotron-ultra-or"]
+researcher = "no_research"
+members = 5
+forecast_temperature = 0.3
+parser_temperature = 0.0
+
+[profiles.gemini-36-flash-only]
+description = "One forecast model (Gemini 3.6 Flash, free tier); parsing still uses the Gemma chain."
+forecast = ["gemini-36-flash"]
+parser = ["gemma-26b", "gemma-31b", "gemma-26b-or"]
+researcher = "no_research"
+members = 5
+forecast_temperature = 0.3
+parser_temperature = 0.0
+
+[profiles.glm-53-flash-only]
+description = "One forecast model (GLM 5.3 Flash, paid); parsing still uses the Gemma chain."
+forecast = ["glm-53-flash"]
+parser = ["gemma-26b", "gemma-31b", "gemma-26b-or"]
+researcher = "no_research"
+members = 5
+forecast_temperature = 0.3
+parser_temperature = 0.0
+
+[profiles.free-then-paid]
+description = "Pays only when the free models fail, in both roles."
+forecast = ["gemma-31b", "gemma-26b", "nemotron-ultra-or", "glm-53-flash"]
+parser = ["gemma-26b", "gemma-31b", "nemotron-ultra-or", "glm-53-flash"]
+researcher = "no_research"
+members = 5
+forecast_temperature = 0.3
+parser_temperature = 0.0

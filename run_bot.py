@@ -1,9 +1,10 @@
 """Command-line entry point for running `RoboBot` safely in testing modes.
 
 Run directly with `uv run python run_bot.py --mode ...`. Enforces an explicit
-mode (no default tournament run), validates free models and API keys before
-starting, takes a non-blocking lock file to prevent overlapping runs, redacts
-secrets from logs and output, and prints a per-question summary.
+mode (no default tournament run), loads and validates profiles from
+`bot_profiles.toml`, checks API keys before starting, takes a non-blocking lock
+file to prevent overlapping runs, redacts secrets from logs and output, and
+prints a per-question summary.
 """
 
 from __future__ import annotations
@@ -22,15 +23,18 @@ from typing import Any
 
 import dotenv
 
-from bot_runtime.settings import (
-    ALLOWED_TOURNAMENT_SLUG,
-    DEFAULT_VARIANT,
-    check_models,
-    default_model_map,
+from bot_runtime.profiles import (
+    ProfileBook,
+    ProfileError,
+    check_runnable,
+    load_profiles,
+    run_metadata,
 )
+from bot_runtime.settings import ALLOWED_TOURNAMENT_SLUG
 
 DEFAULT_LOG_DIR = Path("benchmarks/forecast_log")
 DEFAULT_LOCK_PATH = Path("benchmarks/run_bot.lock")
+DEFAULT_PROFILES_PATH = Path(__file__).resolve().parent / "bot_profiles.toml"
 
 
 class _RedactingFormatter(logging.Formatter):
@@ -69,8 +73,14 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mode",
         required=True,
-        choices=["test_questions", "question"],
-        help="Execution mode (no default; only testing modes are supported).",
+        choices=["test_questions", "question", "profiles"],
+        help="Execution mode (no default; only testing modes and profile listing are supported).",
+    )
+    parser.add_argument(
+        "--profile",
+        type=str,
+        default=None,
+        help="Profile name from bot_profiles.toml (defaults to default_profile).",
     )
     parser.add_argument(
         "--limit",
@@ -81,7 +91,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--publish",
         action="store_true",
-        help="Publish forecasts in test_questions mode (off by default).",
+        help="Publish forecasts in test_questions mode (default profile only; off by default).",
     )
     parser.add_argument(
         "--reforecast",
@@ -101,7 +111,12 @@ def _validate_args(args: argparse.Namespace) -> str | None:
     """Check CLI flag combinations and return an error message, or None if valid."""
     if args.limit < 1:
         return "--limit must be >= 1"
-    if args.mode == "question":
+    if args.mode == "profiles":
+        if args.publish:
+            return "--publish cannot be used with --mode profiles"
+        if args.url is not None:
+            return "--url cannot be used with --mode profiles"
+    elif args.mode == "question":
         if args.publish:
             return "--publish cannot be used with --mode question"
         if not args.url:
@@ -111,12 +126,32 @@ def _validate_args(args: argparse.Namespace) -> str | None:
     return None
 
 
+def _print_profiles(book: ProfileBook, environ: Mapping[str, str]) -> None:
+    """Print every configured profile, its chains, and whether it can run now."""
+    for name, profile in book.profiles.items():
+        mark = " [default]" if name == book.default_profile else ""
+        forecast_chain = " -> ".join(link.key or link.model for link in profile.forecast)
+        parser_chain = " -> ".join(link.key or link.model for link in profile.parser)
+        rounds_note = (
+            "" if any(link.retry_in_rounds for link in profile.forecast) else " | no outage rounds"
+        )
+        reasons = check_runnable(book, name, environ)
+        status = "ready" if not reasons else "not runnable: " + "; ".join(reasons)
+        print(f"{name}{mark}: {profile.description}")
+        print(
+            f"  forecast: {forecast_chain} | parser: {parser_chain} | "
+            f"members: {profile.members}{rounds_note}"
+        )
+        print(f"  status: {status}")
+
+
 def _print_summary(
     *,
     store: Any,
     run_id: str | None,
     reports: Sequence[Any],
     redact_fn: Any,
+    profile_name: str,
 ) -> None:
     """Print redacted per-question status lines and an overall failure-rate summary."""
     from forecast_log import degraded_reasons
@@ -128,6 +163,7 @@ def _print_summary(
     started = next((e for e in events if e.event == "run_started"), None)
     skipped_ids = started.data.get("skipped_question_ids", []) if started else []
     deferred_ids = started.data.get("deferred_question_ids", []) if started else []
+    money_alarms = sum(1 for e in events if e.event == "money_alarm")
 
     degraded_count = 0
     failed_count = 0
@@ -167,11 +203,15 @@ def _print_summary(
     else:
         rate_str = "n/a"
 
+    costs = [rec.cost_usd for rec in records if rec.cost_usd is not None]
+    cost_str = f"{sum(costs):.6f}" if costs else "n/a"
+
     print(
         redact_fn(
-            f"Summary: attempted={attempted} failed={failed_count} "
+            f"Summary: profile={profile_name} attempted={attempted} failed={failed_count} "
             f"degraded={degraded_count} skipped={len(skipped_ids)} "
-            f"deferred={len(deferred_ids)} attempt_failure_rate={rate_str}"
+            f"deferred={len(deferred_ids)} attempt_failure_rate={rate_str} "
+            f"cost_usd={cost_str} money_alarms={money_alarms}"
         )
     )
     print(f"Forecast log: {store.forecasts_path}")
@@ -183,21 +223,23 @@ def main(
     *,
     log_dir: Path = DEFAULT_LOG_DIR,
     lock_path: Path = DEFAULT_LOCK_PATH,
-    model_map: Mapping[str, Sequence[str]] | None = None,
+    profiles_path: Path = DEFAULT_PROFILES_PATH,
     load_dotenv_file: bool = True,
 ) -> int:
-    """Parse CLI arguments, verify configuration, lock, run the bot, and return an exit code.
+    """Parse CLI arguments, verify profiles and keys, lock, run the bot, and return an exit code.
 
     Bridges the synchronous CLI into the bot's `async` forecasting methods via
     `asyncio.run(...)` and uses `fcntl.flock` to ensure only one process runs
     at a time.
 
     Exit codes:
-        0: All attempted questions succeeded with zero logging failures.
-        1: One or more questions failed, a logging failure occurred, or an
-           unexpected runtime exception was caught.
-        2: Invalid CLI flags, configuration/API-key problem, unsupported group
-           URL, or question outside `ALLOWED_TOURNAMENT_SLUG`.
+        0: All attempted questions succeeded with zero logging failures and no
+           money alarms (or `--mode profiles` succeeded).
+        1: One or more questions failed, a logging failure or money alarm
+           occurred, or an unexpected runtime exception was caught.
+        2: Invalid CLI flags, invalid profile file, unrunnable profile,
+           non-default `--publish`, missing `METACULUS_TOKEN`, unsupported
+           group URL, or question outside `ALLOWED_TOURNAMENT_SLUG`.
         3: Another process currently holds `lock_path`.
     """
     parser = _build_parser()
@@ -215,14 +257,32 @@ def main(
     if load_dotenv_file:
         dotenv.load_dotenv()
 
-    models_to_check = model_map if model_map is not None else default_model_map()
-    problems = check_models(models_to_check, os.environ)
+    try:
+        book = load_profiles(profiles_path)
+    except ProfileError as exc:
+        for problem in exc.problems:
+            print(f"Profile error: {problem}", file=sys.stderr)
+        return 2
+
+    if args.mode == "profiles":
+        _print_profiles(book, os.environ)
+        return 0
+
+    profile_name = args.profile if args.profile is not None else book.default_profile
+    if args.publish and profile_name != book.default_profile:
+        print("Error: only the default profile may publish", file=sys.stderr)
+        return 2
+
+    problems = check_runnable(book, profile_name, os.environ)
     if not os.environ.get("METACULUS_TOKEN", "").strip():
         problems.append("missing provider key METACULUS_TOKEN")
     if problems:
         for problem in problems:
             print(f"Configuration error: {problem}", file=sys.stderr)
         return 2
+
+    profile = book.profiles[profile_name]
+    meta = run_metadata(book, profile)
 
     lock_path = Path(lock_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -246,11 +306,12 @@ def main(
 
             store = ForecastLogStore(log_dir)
             bot = build_bot(
+                profile=profile,
+                run_metadata=meta,
                 publish=bool(args.publish),
                 reforecast=True if args.mode == "question" else bool(args.reforecast),
                 max_questions=None if args.mode == "question" else int(args.limit),
                 store=store,
-                variant=DEFAULT_VARIANT,
                 run_label=args.mode,
             )
 
@@ -283,10 +344,16 @@ def main(
                 run_id=bot.last_run_id,
                 reports=reports,
                 redact_fn=redact,
+                profile_name=profile_name,
             )
 
             has_failure = any(isinstance(r, BaseException) for r in reports)
-            if has_failure or bot.log_failures > 0:
+            has_alarm = bool(getattr(bot, "money_alarms", ())) or any(
+                e.event == "money_alarm"
+                for e in store.read_events().records
+                if bot.last_run_id is not None and e.run_id == bot.last_run_id
+            )
+            if has_failure or bot.log_failures > 0 or has_alarm:
                 return 1
             return 0
         except Exception as exc:

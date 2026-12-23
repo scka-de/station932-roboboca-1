@@ -1,9 +1,9 @@
-"""Command-line interface for fetching resolutions and scoring logged forecasts.
+"""Command-line interface for fetching resolutions, scoring forecasts, and profile reports.
 
-Run with `uv run python -m evaluation fetch ...` or
-`uv run python -m evaluation score ...`. Reads logs via `ForecastLogStore`,
-fetches due resolutions from Metaculus, prints score reports, and appends an
-audit line to `looks.jsonl` on each `score` run.
+Run with `uv run python -m evaluation fetch ...`, `score ...`, or
+`profiles ...`. Reads logs via `ForecastLogStore`, fetches due resolutions
+from Metaculus, prints score or operational reports, and appends an audit line
+to `looks.jsonl` on each `score` run.
 """
 
 from __future__ import annotations
@@ -18,7 +18,8 @@ from pathlib import Path
 import dotenv
 from forecasting_tools.helpers.metaculus_client import MetaculusClient
 
-from evaluation.records import ResolutionRecord
+from evaluation.operations import pair_report, profile_report
+from evaluation.records import ResolutionRecord, parse_utc_datetime
 from evaluation.report import score_report
 from evaluation.resolutions import fetch_resolutions, load_latest
 from forecast_log.store import ForecastLogStore, ReadResult, append_jsonl, read_jsonl
@@ -58,6 +59,12 @@ def _build_parser() -> argparse.ArgumentParser:
     score_p.add_argument("--worst", type=int, default=10)
     score_p.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR)
     score_p.add_argument("--looks-path", type=Path, default=DEFAULT_LOOKS_PATH)
+
+    profiles_p = subparsers.add_parser("profiles", help="Show operational metrics per profile")
+    profiles_p.add_argument("--variant", type=str, default=None)
+    profiles_p.add_argument("--pair", nargs=2, metavar=("NAME_A", "NAME_B"), default=None)
+    profiles_p.add_argument("--since", type=str, default=None)
+    profiles_p.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR)
 
     return parser
 
@@ -162,8 +169,60 @@ def _run_score(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_profiles(args: argparse.Namespace) -> int:
+    """Execute the `profiles` subcommand and return an exit code (0 ok, 1 I/O, 2 bad args)."""
+    if args.pair is not None and args.variant is not None:
+        print("Error: --pair cannot be used with --variant", file=sys.stderr)
+        return 2
+
+    since_dt: datetime | None = None
+    if args.since is not None:
+        try:
+            since_dt = parse_utc_datetime(args.since)
+        except ValueError as exc:
+            print(f"Error: invalid --since value {args.since!r}: {exc}", file=sys.stderr)
+            return 2
+        if since_dt is None:
+            print("Error: --since cannot be empty", file=sys.stderr)
+            return 2
+
+    store = ForecastLogStore(args.log_dir)
+    try:
+        forecasts_res = store.read_forecasts()
+        events_res = store.read_events()
+    except OSError as exc:
+        print(f"Error reading log files: {exc}", file=sys.stderr)
+        return 1
+
+    _warn_read_issues(store.forecasts_path, forecasts_res)
+    _warn_read_issues(store.events_path, events_res)
+
+    if args.pair is not None:
+        try:
+            text = pair_report(
+                forecasts_res.records,
+                events_res.records,
+                args.pair[0],
+                args.pair[1],
+                since=since_dt,
+            )
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+    else:
+        text = profile_report(
+            forecasts_res.records,
+            events_res.records,
+            variant=args.variant,
+            since=since_dt,
+        )
+
+    print(text)
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Parse CLI arguments (`fetch` or `score`), run the subcommand, and return an exit code.
+    """Parse CLI arguments (`fetch`, `score`, or `profiles`), run the subcommand, and return an exit code.
 
     Returns 0 on success, 1 on missing token, I/O error, or per-post fetch
     errors, and 2 on invalid CLI flags or arguments.
@@ -179,6 +238,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_fetch(args)
     if args.command == "score":
         return _run_score(args)
+    if args.command == "profiles":
+        return _run_profiles(args)
     return 2
 
 

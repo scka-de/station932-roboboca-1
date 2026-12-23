@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +29,7 @@ from forecasting_tools.data_models.questions import (
     MetaculusQuestion,
 )
 
+from bot_runtime.profiles import Profile, required_members
 from bot_runtime.resilient_llm import (
     ModelPool,
     ResilientLlm,
@@ -40,21 +41,12 @@ from bot_runtime.resilient_llm import (
 )
 from bot_runtime.settings import (
     ALLOWED_TOURNAMENT_SLUG,
-    FORECAST_CHAIN,
-    FORECAST_TEMPERATURE,
-    MAX_CALLS_PER_QUESTION,
     MEMBER_TRIES,
     MIN_WORKING_TIME_S,
-    PARSER_CHAIN,
-    PARSER_TEMPERATURE,
-    PREDICTIONS_PER_QUESTION,
     PUBLISH_MARGIN_S,
     QUESTION_BUDGET_S,
     REQUIRED_SUCCESSFUL_PREDICTIONS,
     RESEARCH_BUDGET_S,
-    RESEARCHER,
-    SUMMARIZER_CHAIN,
-    SUMMARIZER_TEMPERATURE,
 )
 from forecast_log import (
     ForecastLogMixin,
@@ -246,7 +238,8 @@ class MemberGuardMixin:
     """
 
     _model_pool: ModelPool | None = None
-    _max_calls_per_question: int = MAX_CALLS_PER_QUESTION
+    _max_calls_per_question: int = 150
+    _members_to_stop_rounds: int = 3
     _research_budget_s: float = RESEARCH_BUDGET_S
     _question_budget_s: float = QUESTION_BUDGET_S
     _clock_fn: Callable[[], float] | None = None
@@ -304,6 +297,7 @@ class MemberGuardMixin:
         with question_scope(
             deadline,
             self._max_calls_per_question,
+            members_to_stop_rounds=self._members_to_stop_rounds,
             clock=self._get_clock(),
         ):
             return await super()._run_individual_question(question)  # type: ignore[misc]
@@ -397,7 +391,8 @@ class RoboBot(QuestionGuardMixin, ForecastLogMixin, MemberGuardMixin, FallTempla
         *,
         pool: ModelPool,
         max_questions: int | None = None,
-        max_calls_per_question: int = MAX_CALLS_PER_QUESTION,
+        max_calls_per_question: int = 150,
+        members_to_stop_rounds: int = 3,
         research_budget_s: float = RESEARCH_BUDGET_S,
         question_budget_s: float = QUESTION_BUDGET_S,
         utc_now: Callable[[], datetime] | None = None,
@@ -408,8 +403,16 @@ class RoboBot(QuestionGuardMixin, ForecastLogMixin, MemberGuardMixin, FallTempla
         self._utc_now_fn = utc_now
         self.max_questions = max_questions
         self._max_calls_per_question = max_calls_per_question
+        self._members_to_stop_rounds = members_to_stop_rounds
         self._research_budget_s = research_budget_s
         self._question_budget_s = question_budget_s
+
+    @property
+    def money_alarms(self) -> list[dict[str, Any]]:
+        """Return any money alarms recorded on the bot's shared `ModelPool`."""
+        if self._model_pool is None:
+            return []
+        return list(self._model_pool.money_alarms)
 
 
 def _bot_runtime_sources() -> list[Path]:
@@ -419,33 +422,38 @@ def _bot_runtime_sources() -> list[Path]:
 
 def build_bot(
     *,
+    profile: Profile,
+    run_metadata: Mapping[str, Any],
     publish: bool,
     reforecast: bool,
     max_questions: int | None,
     store: ForecastLogStore,
-    variant: str,
     run_label: str,
 ) -> RoboBot:
-    """Build a configured `RoboBot` with free-model chains, guards, and logging enabled.
+    """Build a configured `RoboBot` from a resolved `Profile` with guards and logging enabled.
 
     Called by `run_bot.main()`. Wires a single shared `ModelPool`, a
     `GuardedMetaculusClient`, `ResilientLlm` instances for `default`, `parser`,
-    and `summarizer`, and enables forecast logging into `store`. Returns the
-    ready-to-run `RoboBot`.
+    and `summarizer` (using `profile.parser`), sets `variant = profile.name`,
+    and attaches `run_metadata` for `run_started`. Returns the ready `RoboBot`.
     """
     pool = ModelPool()
     client = GuardedMetaculusClient()
     llms: dict[str, Any] = {
-        "default": ResilientLlm("default", FORECAST_CHAIN, pool, temperature=FORECAST_TEMPERATURE),
-        "parser": ResilientLlm("parser", PARSER_CHAIN, pool, temperature=PARSER_TEMPERATURE),
-        "summarizer": ResilientLlm(
-            "summarizer", SUMMARIZER_CHAIN, pool, temperature=SUMMARIZER_TEMPERATURE
+        "default": ResilientLlm(
+            "default", profile.forecast, pool, temperature=profile.forecast_temperature
         ),
-        "researcher": RESEARCHER,
+        "parser": ResilientLlm(
+            "parser", profile.parser, pool, temperature=profile.parser_temperature
+        ),
+        "summarizer": ResilientLlm(
+            "summarizer", profile.parser, pool, temperature=profile.parser_temperature
+        ),
+        "researcher": profile.researcher,
     }
     bot = RoboBot(
         research_reports_per_question=1,
-        predictions_per_research_report=PREDICTIONS_PER_QUESTION,
+        predictions_per_research_report=profile.members,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish,
         folder_to_save_reports_to=None,
@@ -456,10 +464,16 @@ def build_bot(
         llms=llms,
         metaculus_client=client,
     )
-    bot.configure_runtime(pool=pool, max_questions=max_questions)
+    bot.configure_runtime(
+        pool=pool,
+        max_questions=max_questions,
+        max_calls_per_question=30 * profile.members,
+        members_to_stop_rounds=required_members(profile.members),
+    )
+    bot.run_metadata = dict(run_metadata)
     bot.enable_forecast_log(
         store,
-        variant=variant,
+        variant=profile.name,
         run_label=run_label,
         extra_sources=_bot_runtime_sources(),
     )

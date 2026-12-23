@@ -458,6 +458,39 @@ class TestRecordSerialization(unittest.TestCase):
         parsed2 = ForecastRecord.from_json_dict(raw_with_calls)
         self.assertEqual(parsed2.llm_calls, [call])
 
+        # Old LlmCall lines without cost_usd, cost_source, reasoning_tokens still parse
+        old_call_dict = call.to_json_dict()
+        for key in ("cost_usd", "cost_source", "reasoning_tokens"):
+            old_call_dict.pop(key, None)
+        parsed_old_call = LlmCall.from_json_dict(old_call_dict)
+        self.assertIsNone(parsed_old_call.cost_usd)
+        self.assertIsNone(parsed_old_call.cost_source)
+        self.assertIsNone(parsed_old_call.reasoning_tokens)
+
+        rich_call = LlmCall(
+            role="default",
+            member=0,
+            member_try=1,
+            model="openrouter/google/gemma-4-31b-it:free",
+            response_model="google/gemma-4-31b-it",
+            provider="google",
+            link=2,
+            attempt=1,
+            started_at="2026-12-22T00:00:02+00:00",
+            seconds=2.0,
+            outcome="ok",
+            finish_reason="stop",
+            http_status=200,
+            prompt_tokens=120,
+            completion_tokens=80,
+            reply_sha256="cafebabe",
+            error=None,
+            cost_usd=0.002,
+            cost_source="reported",
+            reasoning_tokens=30,
+        )
+        self.assertEqual(LlmCall.from_json_dict(rich_call.to_json_dict()), rich_call)
+
     def test_degraded_reasons_ordering(self) -> None:
         healthy = self._sample_record()
         self.assertEqual(degraded_reasons(healthy), [])

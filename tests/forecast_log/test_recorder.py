@@ -1118,6 +1118,99 @@ class TestLoggingFaultTolerance(_IsolatedTestCase):
         self.assertEqual(len(reports2), 1)
         self.assertGreaterEqual(bot2.log_failures, 1)
 
+    def test_run_metadata_question_cost_and_record_event(self) -> None:
+        from forecast_log import LlmCall, record_event, record_llm_call
+
+        class CostBot(LoggedTemplateBot):
+            async def _run_forecast_on_binary(
+                self, question: BinaryQuestion, research: str
+            ) -> ReasonedPrediction[float]:
+                record_llm_call(
+                    LlmCall(
+                        role="default",
+                        member=None,
+                        member_try=None,
+                        model="gemini/gemma-4-31b-it",
+                        response_model=None,
+                        provider=None,
+                        link=0,
+                        attempt=1,
+                        started_at="2026-12-22T00:00:00+00:00",
+                        seconds=1.0,
+                        outcome="ok",
+                        finish_reason="stop",
+                        http_status=200,
+                        prompt_tokens=10,
+                        completion_tokens=5,
+                        reply_sha256=None,
+                        error=None,
+                        cost_usd=None,
+                        cost_source="assumed_free",
+                    )
+                )
+                record_llm_call(
+                    LlmCall(
+                        role="parser",
+                        member=None,
+                        member_try=None,
+                        model="openrouter/google/gemma-4-26b-a4b-it:free",
+                        response_model=None,
+                        provider=None,
+                        link=2,
+                        attempt=1,
+                        started_at="2026-12-22T00:00:01+00:00",
+                        seconds=0.5,
+                        outcome="ok",
+                        finish_reason="stop",
+                        http_status=200,
+                        prompt_tokens=10,
+                        completion_tokens=5,
+                        reply_sha256=None,
+                        error=None,
+                        cost_usd=0.0015,
+                        cost_source="reported",
+                        reasoning_tokens=12,
+                    )
+                )
+                record_event(
+                    "money_alarm",
+                    {"model": "openrouter/google/gemma-4-26b-a4b-it:free", "usd": 0.0015},
+                )
+                return ReasonedPrediction(prediction_value=0.55, reasoning="ok")
+
+        bot = CostBot(
+            research_reports_per_question=1,
+            predictions_per_research_report=1,
+            publish_reports_to_metaculus=False,
+            enable_summarize_research=False,
+            llms=self._make_llms(),
+            metaculus_client=self._make_client(),
+        )
+        bot.run_metadata = {
+            "name": "baseline-noresearch",
+            "file_sha256": "abc123",
+            "identity": {"members": 5},
+            "operation": {"max_usd_per_run": 0.0},
+            "operation_hash": "0a1b2c3d4e5f",
+        }
+        bot.enable_forecast_log(self.store, variant="baseline-noresearch", run_label="test")
+        asyncio.run(bot.forecast_questions([_make_binary_question(620, 720)]))
+
+        events = self.store.read_events().records
+        started = next(e for e in events if e.event == "run_started")
+        self.assertEqual(started.data["profile"]["name"], "baseline-noresearch")
+        self.assertEqual(started.data["profile"]["operation_hash"], "0a1b2c3d4e5f")
+        alarms = [e for e in events if e.event == "money_alarm"]
+        self.assertEqual(len(alarms), 1)
+        self.assertEqual(alarms[0].question_id, 620)
+        self.assertAlmostEqual(alarms[0].data["usd"], 0.0015, places=9)
+
+        rec = self.store.read_forecasts().records[0]
+        self.assertIsNotNone(rec.cost_usd)
+        self.assertAlmostEqual(rec.cost_usd or 0.0, 0.0015, places=9)
+        assert rec.llm_calls is not None
+        self.assertEqual(rec.llm_calls[1].reasoning_tokens, 12)
+
 
 if __name__ == "__main__":
     unittest.main()

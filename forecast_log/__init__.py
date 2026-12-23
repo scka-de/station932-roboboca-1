@@ -12,6 +12,7 @@ from forecast_log.recorder import (
     current_question,
     note_member_retry,
     read_already_forecasted,
+    record_event,
     record_llm_call,
 )
 from forecast_log.records import (
@@ -62,6 +63,7 @@ __all__ = [
     "question_snapshot",
     "read_already_forecasted",
     "read_jsonl",
+    "record_event",
     "record_llm_call",
     "redact",
     "redact_json",

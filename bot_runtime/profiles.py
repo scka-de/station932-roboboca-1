@@ -1,0 +1,674 @@
+"""Load, validate, and resolve model profiles from `bot_profiles.toml`.
+
+Called by `run_bot.py` before importing `forecasting_tools` so bad profile
+files or missing API keys fail fast with exit code 2. Depends only on the
+Python standard library and `bot_runtime.settings`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import tomllib
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from bot_runtime.settings import LINK_BUDGET_S, RESEARCHER, ModelLink, is_free_model
+
+_SLUG_RE = re.compile(r"[a-z0-9-]+")
+_ALLOWED_ACCESS = frozenset({"free", "free_tier", "paid"})
+_ALLOWED_FUNDING = frozenset({"personal", "metaculus_credits"})
+_MAX_PRIOR_LINK_BUDGET_S = 600.0
+_MAX_MEMBERS = 10
+_MAX_TEMPERATURE = 2.0
+
+_TOP_KEYS = frozenset({"schema_version", "default_profile", "spending", "models", "profiles"})
+_SPENDING_KEYS = frozenset({"max_usd_per_run", "max_usd_per_day"})
+_MODEL_KEYS = frozenset(
+    {
+        "model",
+        "access",
+        "funding",
+        "approved",
+        "limit_group",
+        "timeout_s",
+        "attempts",
+        "min_interval_s",
+        "tokens_per_minute",
+        "retry_in_rounds",
+        "send_temperature",
+        "max_output_tokens",
+        "max_input_usd_per_m",
+        "max_output_usd_per_m",
+    }
+)
+_PROFILE_KEYS = frozenset(
+    {
+        "description",
+        "forecast",
+        "parser",
+        "researcher",
+        "members",
+        "forecast_temperature",
+        "parser_temperature",
+    }
+)
+
+
+class ProfileError(ValueError):
+    """Raised when `bot_profiles.toml` is missing, unreadable, or fails validation.
+
+    Stores every validation problem found in `self.problems` so the caller can
+    display all issues at once instead of stopping on the first error.
+    """
+
+    def __init__(self, problems: list[str]) -> None:
+        self.problems = list(problems)
+        super().__init__("; ".join(self.problems))
+
+
+@dataclass(frozen=True)
+class Profile:
+    """One resolved forecasting strategy from `bot_profiles.toml`.
+
+    The profile's `name` becomes the forecast log's `variant`. Its `parser`
+    chain is also wired into the `summarizer` role (which stays disabled).
+    """
+
+    name: str
+    description: str
+    forecast: tuple[ModelLink, ...]
+    parser: tuple[ModelLink, ...]
+    researcher: str
+    members: int
+    forecast_temperature: float
+    parser_temperature: float
+
+
+@dataclass(frozen=True)
+class ProfileBook:
+    """Validated collection of all profiles, spending caps, and file hash."""
+
+    default_profile: str
+    profiles: dict[str, Profile]
+    unapproved: dict[str, list[str]]
+    max_usd_per_run: float
+    max_usd_per_day: float
+    sha256: str
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value: Any) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def _check_unknown_keys(
+    table: Mapping[str, Any],
+    allowed: frozenset[str],
+    context: str,
+    problems: list[str],
+) -> None:
+    for key in sorted(table.keys()):
+        if key not in allowed:
+            problems.append(f"{context}: unknown key {key!r}")
+
+
+def _validate_model_entry(
+    key: str,
+    raw: Any,
+    problems: list[str],
+) -> tuple[ModelLink | None, bool]:
+    """Validate one `[models.<key>]` table and append any errors to `problems`.
+
+    Checks provider prefixes, access-specific rules (free, free_tier, paid),
+    required fields, and numeric bounds. Returns `(ModelLink, approved)` when
+    valid, or `(None, approved)` if any field failed validation.
+    """
+    ctx = f"models.{key}"
+    if not isinstance(raw, dict):
+        problems.append(f"{ctx}: must be a table")
+        return None, False
+
+    _check_unknown_keys(raw, _MODEL_KEYS, ctx, problems)
+    before = len(problems)
+
+    model = raw.get("model")
+    if not isinstance(model, str) or not model.strip():
+        problems.append(f"{ctx}.model: must be a non-empty string")
+        model = ""
+    elif not model.startswith(("gemini/", "openrouter/")):
+        problems.append(f"{ctx}.model: must start with 'gemini/' or 'openrouter/', got {model!r}")
+
+    access = raw.get("access")
+    if not isinstance(access, str) or access not in _ALLOWED_ACCESS:
+        problems.append(f"{ctx}.access: must be one of {sorted(_ALLOWED_ACCESS)}, got {access!r}")
+        access = ""
+
+    approved = raw.get("approved")
+    if not isinstance(approved, bool):
+        problems.append(f"{ctx}.approved: must be a boolean")
+        approved = False
+
+    limit_group = raw.get("limit_group")
+    if not isinstance(limit_group, str) or not limit_group.strip():
+        problems.append(f"{ctx}.limit_group: must be a non-empty string")
+        limit_group = ""
+
+    timeout_s = raw.get("timeout_s")
+    if not _is_finite_number(timeout_s) or float(timeout_s) <= 0.0:
+        problems.append(f"{ctx}.timeout_s: must be a finite number > 0")
+
+    attempts = raw.get("attempts")
+    if not _is_strict_int(attempts) or attempts < 1:
+        problems.append(f"{ctx}.attempts: must be an integer >= 1")
+
+    min_interval_s = raw.get("min_interval_s")
+    if not _is_finite_number(min_interval_s) or float(min_interval_s) < 0.0:
+        problems.append(f"{ctx}.min_interval_s: must be a finite number >= 0")
+
+    tokens_per_minute: int | None = None
+    if "tokens_per_minute" in raw:
+        tpm = raw["tokens_per_minute"]
+        if not _is_strict_int(tpm) or tpm < 1:
+            problems.append(f"{ctx}.tokens_per_minute: must be an integer >= 1")
+        else:
+            tokens_per_minute = tpm
+
+    retry_in_rounds = raw.get("retry_in_rounds")
+    if not isinstance(retry_in_rounds, bool):
+        problems.append(f"{ctx}.retry_in_rounds: must be a boolean")
+
+    send_temperature = raw.get("send_temperature", True)
+    if not isinstance(send_temperature, bool):
+        problems.append(f"{ctx}.send_temperature: must be a boolean")
+
+    max_output_tokens: int | None = None
+    if "max_output_tokens" in raw:
+        mot = raw["max_output_tokens"]
+        if not _is_strict_int(mot) or mot < 1:
+            problems.append(f"{ctx}.max_output_tokens: must be an integer >= 1")
+        else:
+            max_output_tokens = mot
+
+    funding: str | None = None
+    max_in = 0.0
+    max_out = 0.0
+
+    if access == "free":
+        if model and not is_free_model(model):
+            problems.append(f"{ctx}: access='free' requires a free model name, got {model!r}")
+        for forbidden in ("funding", "max_input_usd_per_m", "max_output_usd_per_m"):
+            if forbidden in raw:
+                problems.append(f"{ctx}.{forbidden}: not allowed when access is 'free'")
+    elif access == "free_tier":
+        if model and not model.startswith("gemini/"):
+            problems.append(f"{ctx}: access='free_tier' requires a 'gemini/' model, got {model!r}")
+        for forbidden in ("funding", "max_input_usd_per_m", "max_output_usd_per_m"):
+            if forbidden in raw:
+                problems.append(f"{ctx}.{forbidden}: not allowed when access is 'free_tier'")
+    elif access == "paid":
+        if model and (not model.startswith("openrouter/") or model.endswith(":free")):
+            problems.append(
+                f"{ctx}: access='paid' requires a non-':free' 'openrouter/' model, got {model!r}"
+            )
+        raw_funding = raw.get("funding")
+        if not isinstance(raw_funding, str) or raw_funding not in _ALLOWED_FUNDING:
+            problems.append(
+                f"{ctx}.funding: must be one of {sorted(_ALLOWED_FUNDING)}, got {raw_funding!r}"
+            )
+        else:
+            funding = raw_funding
+        if max_output_tokens is None and "max_output_tokens" not in raw:
+            problems.append(f"{ctx}.max_output_tokens: required for paid models (integer >= 1)")
+        raw_in = raw.get("max_input_usd_per_m")
+        if not _is_finite_number(raw_in) or float(raw_in) <= 0.0:
+            problems.append(f"{ctx}.max_input_usd_per_m: must be a finite number > 0")
+        else:
+            max_in = float(raw_in)
+        raw_out = raw.get("max_output_usd_per_m")
+        if not _is_finite_number(raw_out) or float(raw_out) <= 0.0:
+            problems.append(f"{ctx}.max_output_usd_per_m: must be a finite number > 0")
+        else:
+            max_out = float(raw_out)
+
+    if len(problems) > before:
+        return None, approved
+
+    link = ModelLink(
+        model=model,
+        limit_group=limit_group,
+        timeout_s=float(timeout_s),
+        attempts=int(attempts),
+        min_interval_s=float(min_interval_s),
+        tokens_per_minute=tokens_per_minute,
+        key=key,
+        access=access,
+        funding=funding,
+        retry_in_rounds=bool(retry_in_rounds),
+        send_temperature=bool(send_temperature),
+        max_output_tokens=max_output_tokens,
+        max_input_usd_per_m=max_in,
+        max_output_usd_per_m=max_out,
+    )
+    return link, approved
+
+
+def _validate_cross_model_rules(
+    links: Mapping[str, ModelLink],
+    problems: list[str],
+) -> None:
+    """Verify consistency rules that span multiple model entries.
+
+    Appends to `problems` if the same model string declares conflicting
+    `access` values, or if two entries share a `limit_group` with different
+    `access`, `funding`, `min_interval_s`, or `tokens_per_minute`.
+    """
+    by_model: dict[str, tuple[str, str]] = {}
+    by_group: dict[str, tuple[str, ModelLink]] = {}
+
+    for key, link in links.items():
+        prev_model = by_model.get(link.model)
+        if prev_model is None:
+            by_model[link.model] = (key, link.access)
+        elif prev_model[1] != link.access:
+            problems.append(
+                f"models.{key}: model {link.model!r} has access {link.access!r}, "
+                f"conflicting with models.{prev_model[0]} ({prev_model[1]!r})"
+            )
+
+        prev_group = by_group.get(link.limit_group)
+        if prev_group is None:
+            by_group[link.limit_group] = (key, link)
+        else:
+            other_key, other = prev_group
+            mismatches: list[str] = []
+            if link.access != other.access:
+                mismatches.append(f"access ({link.access!r} vs {other.access!r})")
+            if link.funding != other.funding:
+                mismatches.append(f"funding ({link.funding!r} vs {other.funding!r})")
+            if link.min_interval_s != other.min_interval_s:
+                mismatches.append(
+                    f"min_interval_s ({link.min_interval_s} vs {other.min_interval_s})"
+                )
+            if link.tokens_per_minute != other.tokens_per_minute:
+                mismatches.append(
+                    f"tokens_per_minute ({link.tokens_per_minute!r} vs {other.tokens_per_minute!r})"
+                )
+            if mismatches:
+                problems.append(
+                    f"models.{key} and models.{other_key} share limit_group "
+                    f"{link.limit_group!r} with conflicting {', '.join(mismatches)}"
+                )
+
+
+def _validate_chain(
+    raw_chain: Any,
+    *,
+    context: str,
+    models: Mapping[str, ModelLink],
+    all_model_keys: frozenset[str],
+    problems: list[str],
+) -> tuple[ModelLink, ...] | None:
+    """Resolve and validate one profile chain (`forecast` or `parser`).
+
+    Checks that every key exists, no model string appears twice in the same
+    chain, and prior links leave enough time budget to reach the last link.
+    Returns a tuple of `ModelLink`s when valid, or `None` after recording errors.
+    """
+    if not isinstance(raw_chain, list) or not raw_chain:
+        problems.append(f"{context}: must be a non-empty list of model keys")
+        return None
+
+    resolved: list[ModelLink] = []
+    seen_models: set[str] = set()
+    chain_ok = True
+
+    for item in raw_chain:
+        if not isinstance(item, str) or not item:
+            problems.append(f"{context}: model key must be a non-empty string, got {item!r}")
+            chain_ok = False
+            continue
+        if item not in all_model_keys:
+            problems.append(f"{context}: unknown model key {item!r}")
+            chain_ok = False
+            continue
+        link = models.get(item)
+        if link is None:
+            # The model entry itself already reported its own validation problems.
+            chain_ok = False
+            continue
+        if link.model in seen_models:
+            problems.append(
+                f"{context}: model {link.model!r} appears more than once in the same chain"
+            )
+            chain_ok = False
+            continue
+        seen_models.add(link.model)
+        resolved.append(link)
+
+    if not chain_ok:
+        return None
+
+    prior_budget = sum(min(LINK_BUDGET_S, lnk.attempts * lnk.timeout_s) for lnk in resolved[:-1])
+    if prior_budget > _MAX_PRIOR_LINK_BUDGET_S:
+        problems.append(
+            f"{context}: last link may be unreachable "
+            f"(prior links budget sum is {prior_budget:.1f}s > {_MAX_PRIOR_LINK_BUDGET_S:.0f}s)"
+        )
+        return None
+
+    return tuple(resolved)
+
+
+def load_profiles(path: Path) -> ProfileBook:
+    """Read and validate the entire profiles TOML file, returning a `ProfileBook`.
+
+    Collects every validation problem across top-level fields, spending caps,
+    model definitions, cross-model group rules, and profile chains before
+    raising `ProfileError`. Missing, unreadable, or malformed TOML files also
+    raise `ProfileError`.
+    """
+    path = Path(path)
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        raise ProfileError([f"cannot read profiles file {path}: {exc}"]) from exc
+
+    file_sha = hashlib.sha256(raw_bytes).hexdigest()
+    try:
+        data = tomllib.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ProfileError([f"invalid TOML in {path}: {exc}"]) from exc
+
+    problems: list[str] = []
+    _check_unknown_keys(data, _TOP_KEYS, "root", problems)
+
+    schema_version = data.get("schema_version")
+    if not _is_strict_int(schema_version) or schema_version != 1:
+        problems.append(f"schema_version: must be 1, got {schema_version!r}")
+
+    default_profile = data.get("default_profile")
+    if not isinstance(default_profile, str) or not default_profile.strip():
+        problems.append("default_profile: must be a non-empty string")
+        default_profile = ""
+
+    max_usd_per_run = 0.0
+    max_usd_per_day = 0.0
+    spending = data.get("spending")
+    if not isinstance(spending, dict):
+        problems.append("spending: must be a table")
+    else:
+        _check_unknown_keys(spending, _SPENDING_KEYS, "spending", problems)
+        raw_run = spending.get("max_usd_per_run")
+        if not _is_finite_number(raw_run) or float(raw_run) < 0.0:
+            problems.append("spending.max_usd_per_run: must be a finite number >= 0")
+        else:
+            max_usd_per_run = float(raw_run)
+        raw_day = spending.get("max_usd_per_day")
+        if not _is_finite_number(raw_day) or float(raw_day) < 0.0:
+            problems.append("spending.max_usd_per_day: must be a finite number >= 0")
+        else:
+            max_usd_per_day = float(raw_day)
+
+    models_raw = data.get("models")
+    links: dict[str, ModelLink] = {}
+    approved_map: dict[str, bool] = {}
+    all_model_keys: frozenset[str] = frozenset()
+    if not isinstance(models_raw, dict) or not models_raw:
+        problems.append("models: must be a non-empty table")
+    else:
+        all_model_keys = frozenset(models_raw.keys())
+        for key, raw_model in models_raw.items():
+            link, is_approved = _validate_model_entry(key, raw_model, problems)
+            approved_map[key] = is_approved
+            if link is not None:
+                links[key] = link
+        _validate_cross_model_rules(links, problems)
+
+    profiles_raw = data.get("profiles")
+    profiles: dict[str, Profile] = {}
+    unapproved: dict[str, list[str]] = {}
+    if not isinstance(profiles_raw, dict) or not profiles_raw:
+        problems.append("profiles: must be a non-empty table")
+    else:
+        for name, raw_prof in profiles_raw.items():
+            ctx = f"profiles.{name}"
+            if not _SLUG_RE.fullmatch(name):
+                problems.append(f"{ctx}: profile name must match [a-z0-9-]+")
+            if not isinstance(raw_prof, dict):
+                problems.append(f"{ctx}: must be a table")
+                continue
+
+            _check_unknown_keys(raw_prof, _PROFILE_KEYS, ctx, problems)
+            before = len(problems)
+
+            description = raw_prof.get("description")
+            if not isinstance(description, str):
+                problems.append(f"{ctx}.description: must be a string")
+                description = ""
+
+            researcher = raw_prof.get("researcher")
+            if researcher != RESEARCHER:
+                problems.append(f"{ctx}.researcher: must be {RESEARCHER!r}, got {researcher!r}")
+
+            members = raw_prof.get("members")
+            if not _is_strict_int(members) or not (1 <= members <= _MAX_MEMBERS):
+                problems.append(f"{ctx}.members: must be an integer from 1 to {_MAX_MEMBERS}")
+
+            f_temp = raw_prof.get("forecast_temperature")
+            if not _is_finite_number(f_temp) or not (0.0 <= float(f_temp) <= _MAX_TEMPERATURE):
+                problems.append(f"{ctx}.forecast_temperature: must be a finite number from 0 to 2")
+
+            p_temp = raw_prof.get("parser_temperature")
+            if not _is_finite_number(p_temp) or not (0.0 <= float(p_temp) <= _MAX_TEMPERATURE):
+                problems.append(f"{ctx}.parser_temperature: must be a finite number from 0 to 2")
+
+            forecast_chain = _validate_chain(
+                raw_prof.get("forecast"),
+                context=f"{ctx}.forecast",
+                models=links,
+                all_model_keys=all_model_keys,
+                problems=problems,
+            )
+            parser_chain = _validate_chain(
+                raw_prof.get("parser"),
+                context=f"{ctx}.parser",
+                models=links,
+                all_model_keys=all_model_keys,
+                problems=problems,
+            )
+
+            if len(problems) == before and forecast_chain is not None and parser_chain is not None:
+                profile = Profile(
+                    name=name,
+                    description=description,
+                    forecast=forecast_chain,
+                    parser=parser_chain,
+                    researcher=str(researcher),
+                    members=int(members),
+                    forecast_temperature=float(f_temp),
+                    parser_temperature=float(p_temp),
+                )
+                profiles[name] = profile
+                missing_approval: list[str] = []
+                for lnk in (*forecast_chain, *parser_chain):
+                    if not approved_map.get(lnk.key, False) and lnk.key not in missing_approval:
+                        missing_approval.append(lnk.key)
+                unapproved[name] = missing_approval
+
+        if default_profile and default_profile not in profiles_raw:
+            problems.append(f"default_profile: {default_profile!r} does not exist in [profiles]")
+
+    if problems:
+        raise ProfileError(problems)
+
+    return ProfileBook(
+        default_profile=default_profile,
+        profiles=profiles,
+        unapproved=unapproved,
+        max_usd_per_run=max_usd_per_run,
+        max_usd_per_day=max_usd_per_day,
+        sha256=file_sha,
+    )
+
+
+def check_runnable(
+    book: ProfileBook,
+    name: str,
+    environ: Mapping[str, str],
+) -> list[str]:
+    """Return human-readable reasons why profile `name` cannot run right now.
+
+    Checks that the profile exists, all of its models are approved, no paid
+    models are used (until spending limits are enabled), and required provider
+    API keys are set in `environ`. Never includes secret values in the output.
+    Returns an empty list when the profile is ready to run.
+    """
+    profile = book.profiles.get(name)
+    if profile is None:
+        return [f"unknown profile {name!r}"]
+
+    reasons: list[str] = []
+    for key in book.unapproved.get(name, []):
+        reasons.append(f"model {key!r} is not approved")
+
+    all_links = (*profile.forecast, *profile.parser)
+    if any(link.access == "paid" for link in all_links):
+        reasons.append("paid models are not supported yet")
+
+    missing_keys: set[str] = set()
+    for link in all_links:
+        if link.access == "paid":
+            continue
+        if link.model.startswith("gemini/"):
+            if (
+                not environ.get("GEMINI_API_KEY", "").strip()
+                and "GEMINI_API_KEY" not in missing_keys
+            ):
+                missing_keys.add("GEMINI_API_KEY")
+                reasons.append("missing provider key GEMINI_API_KEY")
+        elif (
+            link.model.startswith("openrouter/")
+            and not environ.get("OPENROUTER_API_KEY", "").strip()
+            and "OPENROUTER_API_KEY" not in missing_keys
+        ):
+            missing_keys.add("OPENROUTER_API_KEY")
+            reasons.append("missing provider key OPENROUTER_API_KEY")
+
+    return reasons
+
+
+def strategy_identity(profile: Profile) -> dict[str, Any]:
+    """Return the strategy-only fields of `profile` that define forecast identity.
+
+    Includes forecast and parser model names, effective temperatures (`None`
+    when `send_temperature` is False), `max_output_tokens`, `researcher`, and
+    `members`. Excludes operational parameters such as timeouts and pacing so
+    tuning operations does not split a strategy's history.
+    """
+    return {
+        "forecast": [
+            {
+                "model": link.model,
+                "temperature": profile.forecast_temperature if link.send_temperature else None,
+                "max_output_tokens": link.max_output_tokens,
+            }
+            for link in profile.forecast
+        ],
+        "parser": [
+            {
+                "model": link.model,
+                "temperature": profile.parser_temperature if link.send_temperature else None,
+                "max_output_tokens": link.max_output_tokens,
+            }
+            for link in profile.parser
+        ],
+        "researcher": profile.researcher,
+        "members": profile.members,
+    }
+
+
+def operation_settings(book: ProfileBook, profile: Profile) -> dict[str, Any]:
+    """Return the operational settings of `profile` (everything outside strategy identity).
+
+    Captures per-model timeouts, retries, pacing, limit groups, round flags,
+    access/funding, price ceilings, and run/day spending caps so reports can
+    detect when operational settings changed within one strategy group.
+    """
+    used_links: dict[str, ModelLink] = {}
+    for link in (*profile.forecast, *profile.parser):
+        used_links.setdefault(link.key or link.model, link)
+
+    return {
+        "max_usd_per_run": book.max_usd_per_run,
+        "max_usd_per_day": book.max_usd_per_day,
+        "models": {
+            key: {
+                "access": link.access,
+                "funding": link.funding,
+                "limit_group": link.limit_group,
+                "timeout_s": link.timeout_s,
+                "attempts": link.attempts,
+                "min_interval_s": link.min_interval_s,
+                "tokens_per_minute": link.tokens_per_minute,
+                "retry_in_rounds": link.retry_in_rounds,
+                "max_input_usd_per_m": link.max_input_usd_per_m,
+                "max_output_usd_per_m": link.max_output_usd_per_m,
+            }
+            for key, link in sorted(used_links.items())
+        },
+    }
+
+
+def short_hash(data: Mapping[str, Any]) -> str:
+    """Return the first 12 hex digits of SHA-256 over canonical sorted JSON."""
+    serialized = json.dumps(data, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:12]
+
+
+def differences(a: Mapping[str, Any], b: Mapping[str, Any]) -> list[tuple[str, Any, Any]]:
+    """Return `(field, val_a, val_b)` for each differing top-level field, sorted by name.
+
+    Missing keys are treated as `None`.
+    """
+    out: list[tuple[str, Any, Any]] = []
+    for field in sorted(set(a.keys()) | set(b.keys())):
+        val_a = a.get(field)
+        val_b = b.get(field)
+        if val_a != val_b:
+            out.append((field, val_a, val_b))
+    return out
+
+
+def required_members(members: int) -> int:
+    """Return the minimum successful ensemble members (`ceil(0.5 * members)`).
+
+    Matches the forecasting framework's 0.5 success threshold and determines
+    when stalled members stop waiting for extra outage rounds.
+    """
+    return math.ceil(0.5 * members)
+
+
+def run_metadata(book: ProfileBook, profile: Profile) -> dict[str, Any]:
+    """Build the profile metadata dictionary stored in `run_started.data['profile']`."""
+    identity = strategy_identity(profile)
+    operation = operation_settings(book, profile)
+    return {
+        "name": profile.name,
+        "file_sha256": book.sha256,
+        "identity": identity,
+        "operation": operation,
+        "operation_hash": short_hash(operation),
+    }

@@ -34,16 +34,16 @@ from bot_runtime.bot import (
     RoboBot,
     build_bot,
 )
+from bot_runtime.profiles import Profile, load_profiles, required_members, run_metadata
 from bot_runtime.resilient_llm import ModelPool, ResilientLlm
-from bot_runtime.settings import (
-    FORECAST_CHAIN,
-    PARSER_CHAIN,
-    PREDICTIONS_PER_QUESTION,
-    REQUIRED_SUCCESSFUL_PREDICTIONS,
-    SUMMARIZER_CHAIN,
-)
-from forecast_log import ForecastLogStore, degraded_reasons
+from bot_runtime.settings import REQUIRED_SUCCESSFUL_PREDICTIONS
+from forecast_log import ForecastLogStore, config_hash, degraded_reasons
 from tests.bot_runtime.test_resilient_llm import FakeClock, _make_response
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REAL_PROFILES_PATH = REPO_ROOT / "bot_profiles.toml"
+_DEFAULT_BOOK = load_profiles(REAL_PROFILES_PATH)
+_DEFAULT_PROFILE: Profile = _DEFAULT_BOOK.profiles[_DEFAULT_BOOK.default_profile]
 
 
 def _block_network(*args: Any, **kwargs: Any) -> Any:
@@ -135,8 +135,9 @@ class _IsolatedBotTest(unittest.TestCase):
         clock: FakeClock | None = None,
         now_fn: Any = _base_now,
         bot_cls: type[RoboBot] = RoboBot,
-        predictions_per_question: int = PREDICTIONS_PER_QUESTION,
+        predictions_per_question: int = 5,
         research_budget_s: float = 180.0,
+        profile: Profile = _DEFAULT_PROFILE,
     ) -> tuple[RoboBot, FakeClock]:
         fc = clock or FakeClock()
         pool = ModelPool(clock=fc.now, sleep=fc.sleep, random=lambda: 0.0)
@@ -146,10 +147,16 @@ class _IsolatedBotTest(unittest.TestCase):
             sleep_jitter_seconds=0,
         )
         llms: dict[str, Any] = {
-            "default": ResilientLlm("default", FORECAST_CHAIN, pool, temperature=0.3),
-            "parser": ResilientLlm("parser", PARSER_CHAIN, pool, temperature=0.0),
-            "summarizer": ResilientLlm("summarizer", SUMMARIZER_CHAIN, pool, temperature=0.0),
-            "researcher": "no_research",
+            "default": ResilientLlm(
+                "default", profile.forecast, pool, temperature=profile.forecast_temperature
+            ),
+            "parser": ResilientLlm(
+                "parser", profile.parser, pool, temperature=profile.parser_temperature
+            ),
+            "summarizer": ResilientLlm(
+                "summarizer", profile.parser, pool, temperature=profile.parser_temperature
+            ),
+            "researcher": profile.researcher,
         }
         bot = bot_cls(
             research_reports_per_question=1,
@@ -166,21 +173,25 @@ class _IsolatedBotTest(unittest.TestCase):
         bot.configure_runtime(
             pool=pool,
             max_questions=max_questions,
+            max_calls_per_question=30 * predictions_per_question,
+            members_to_stop_rounds=required_members(predictions_per_question),
             research_budget_s=research_budget_s,
             utc_now=now_fn,
         )
-        bot.enable_forecast_log(self.store, variant="variant-a", run_label="test")
+        bot.enable_forecast_log(self.store, variant=profile.name, run_label="test")
         return bot, fc
 
 
 class TestRoboBotRobustness(_IsolatedBotTest):
     def test_build_bot_configures_all_roles_and_disables_summarizing(self) -> None:
+        meta = run_metadata(_DEFAULT_BOOK, _DEFAULT_PROFILE)
         bot = build_bot(
+            profile=_DEFAULT_PROFILE,
+            run_metadata=meta,
             publish=False,
             reforecast=False,
             max_questions=2,
             store=self.store,
-            variant="variant-a",
             run_label="test",
         )
         self.assertFalse(bot.enable_summarize_research)
@@ -189,6 +200,7 @@ class TestRoboBotRobustness(_IsolatedBotTest):
         self.assertIsInstance(bot.get_llm("parser"), ResilientLlm)
         self.assertIsInstance(bot.get_llm("summarizer"), ResilientLlm)
         self.assertEqual(bot.get_llm("researcher"), "no_research")
+        self.assertEqual(bot.run_metadata["name"], "baseline-noresearch")
 
     def test_google_hangs_openrouter_answers_in_60s_posts_before_1200s(self) -> None:
         bot, fc = self._make_bot(publish=True)
@@ -254,9 +266,13 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             extra_metadata_in_explanation=False,
             required_successful_predictions=0.5,
             llms={
-                "default": ResilientLlm("default", FORECAST_CHAIN, pool, temperature=0.3),
-                "parser": ResilientLlm("parser", PARSER_CHAIN, pool, temperature=0.0),
-                "summarizer": ResilientLlm("summarizer", SUMMARIZER_CHAIN, pool, temperature=0.0),
+                "default": ResilientLlm(
+                    "default", _DEFAULT_PROFILE.forecast, pool, temperature=0.3
+                ),
+                "parser": ResilientLlm("parser", _DEFAULT_PROFILE.parser, pool, temperature=0.0),
+                "summarizer": ResilientLlm(
+                    "summarizer", _DEFAULT_PROFILE.parser, pool, temperature=0.0
+                ),
                 "researcher": "no_research",
             },
             metaculus_client=GuardedMetaculusClient(
@@ -936,6 +952,140 @@ class TestRoboBotRobustness(_IsolatedBotTest):
             if c.model == "gemini/gemma-4-31b-it" and c.outcome == "timeout"
         ]
         self.assertEqual(timeouts_31b, [])
+
+    def test_free_wide_all_gemma_down_both_roles_gets_five_members(self) -> None:
+        import litellm
+
+        free_wide = _DEFAULT_BOOK.profiles["free-wide"]
+        bot, _ = self._make_bot(publish=False, predictions_per_question=5, profile=free_wide)
+
+        async def gemma_503_nemotron_ok(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            if model.startswith("gemini/"):
+                err = litellm.ServiceUnavailableError(
+                    message="high demand", model=model, llm_provider="gemini"
+                )
+                err.status_code = 503
+                raise err
+            if "data analyst" in messages[0]["content"]:
+                return _make_response('{"prediction_in_decimal": 0.37}', model=model, cost=0.0)
+            return _make_response("Probability: 37%", model=model, cost=0.0)
+
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion",
+            side_effect=gemma_503_nemotron_ok,
+        ):
+            reports = asyncio.run(bot.forecast_questions([_make_binary(960, 1960)]))
+
+        self.assertEqual(len(reports), 1)
+        rec = self.store.read_forecasts().records[0]
+        self.assertEqual(rec.status, "ok")
+        self.assertEqual(rec.members_used, 5)
+        self.assertEqual(rec.cost_usd, 0.0)
+
+    def test_config_hash_matches_strategy_identity_in_build_bot(self) -> None:
+        from dataclasses import replace
+
+        meta0 = run_metadata(_DEFAULT_BOOK, _DEFAULT_PROFILE)
+        bot0 = build_bot(
+            profile=_DEFAULT_PROFILE,
+            run_metadata=meta0,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+        )
+        h0 = config_hash(bot0._build_log_config())
+
+        # Operational change (timeout_s) keeps config_hash equal
+        op_changed = replace(
+            _DEFAULT_PROFILE,
+            forecast=tuple(replace(lnk, timeout_s=60.0) for lnk in _DEFAULT_PROFILE.forecast),
+        )
+        bot_op = build_bot(
+            profile=op_changed,
+            run_metadata=meta0,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+        )
+        self.assertEqual(config_hash(bot_op._build_log_config()), h0)
+
+        # Strategy change (max_output_tokens) changes config_hash
+        strat_changed = replace(
+            _DEFAULT_PROFILE,
+            forecast=(
+                replace(_DEFAULT_PROFILE.forecast[0], max_output_tokens=4000),
+                *_DEFAULT_PROFILE.forecast[1:],
+            ),
+        )
+        bot_strat = build_bot(
+            profile=strat_changed,
+            run_metadata=meta0,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+        )
+        self.assertNotEqual(config_hash(bot_strat._build_log_config()), h0)
+
+    def test_free_link_nonzero_cost_logs_money_alarm_event(self) -> None:
+        bot, _ = self._make_bot(publish=False, predictions_per_question=1)
+
+        async def charged_free_reply(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            if "data analyst" in messages[0]["content"]:
+                return _make_response('{"prediction_in_decimal": 0.55}', model=model, cost=0.0)
+            return _make_response("Probability: 55%", model=model, cost=0.002)
+
+        with (
+            patch(
+                "forecasting_tools.ai_models.general_llm.acompletion",
+                side_effect=charged_free_reply,
+            ),
+            self.assertLogs("bot_runtime.resilient_llm", level="ERROR"),
+        ):
+            reports = asyncio.run(bot.forecast_questions([_make_binary(970, 1970)]))
+
+        self.assertEqual(len(reports), 1)
+        alarms = [e for e in self.store.read_events().records if e.event == "money_alarm"]
+        self.assertEqual(len(alarms), 1)
+        self.assertEqual(alarms[0].question_id, 970)
+        self.assertAlmostEqual(alarms[0].data["usd"], 0.002, places=9)
+        self.assertEqual(alarms[0].data["model"], "gemini/gemma-4-31b-it")
+
+    def test_build_bot_call_budget_scales_with_members(self) -> None:
+        from dataclasses import replace
+
+        meta = run_metadata(_DEFAULT_BOOK, _DEFAULT_PROFILE)
+        bot_5 = build_bot(
+            profile=_DEFAULT_PROFILE,
+            run_metadata=meta,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+        )
+        self.assertEqual(bot_5._max_calls_per_question, 150)
+
+        prof_3 = replace(_DEFAULT_PROFILE, members=3)
+        bot_3 = build_bot(
+            profile=prof_3,
+            run_metadata=meta,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+        )
+        self.assertEqual(bot_3._max_calls_per_question, 90)
 
 
 if __name__ == "__main__":

@@ -145,6 +145,9 @@ class LlmCall:
     completion_tokens: int | None
     reply_sha256: str | None
     error: str | None
+    cost_usd: float | None = None
+    cost_source: str | None = None
+    reasoning_tokens: int | None = None
 
     def to_json_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
@@ -161,6 +164,14 @@ class LlmCall:
             raise ValueError("LlmCall.seconds must be a finite number")
         if not isinstance(kwargs["outcome"], str):
             raise ValueError("LlmCall.outcome must be a string")
+        if kwargs["cost_usd"] is not None and not _is_finite_number(kwargs["cost_usd"]):
+            raise ValueError("LlmCall.cost_usd must be a finite number or None")
+        if kwargs["cost_source"] is not None and not isinstance(kwargs["cost_source"], str):
+            raise ValueError("LlmCall.cost_source must be a string or None")
+        if kwargs["reasoning_tokens"] is not None and not _is_strict_int(
+            kwargs["reasoning_tokens"]
+        ):
+            raise ValueError("LlmCall.reasoning_tokens must be an int or None")
         return cls(**kwargs)
 
 

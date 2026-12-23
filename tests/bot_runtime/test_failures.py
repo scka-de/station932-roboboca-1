@@ -13,7 +13,6 @@ from bot_runtime.failures import (
     server_retry_hint,
     wait_seconds,
 )
-from bot_runtime.settings import check_models, default_model_map
 
 
 def _fake_response(
@@ -177,27 +176,6 @@ class TestClassifyAndCheckReply(unittest.TestCase):
         with self.assertRaises(BadReply) as ctx:
             check_reply(_fake_response(content="   \n  "))
         self.assertEqual(ctx.exception.kind, FailureKind.EMPTY)
-
-
-class TestCheckModels(unittest.TestCase):
-    def test_default_map_passes_with_keys(self) -> None:
-        env = {"GEMINI_API_KEY": "secret-g-1234", "OPENROUTER_API_KEY": "secret-o-5678"}
-        self.assertEqual(check_models(default_model_map(), env), [])
-
-    def test_rejects_paid_model_researcher_missing_role_and_keys(self) -> None:
-        env = {"GEMINI_API_KEY": "my-secret-value-1234"}
-        bad = {
-            "default": ("openrouter/openai/gpt-4o",),
-            "parser": ("gemini/gemma-4-26b-a4b-it",),
-            "researcher": ("asknews/news-summaries",),
-        }
-        problems = check_models(bad, env)
-        joined = "\n".join(problems)
-        self.assertIn("openrouter/openai/gpt-4o", joined)
-        self.assertIn("asknews/news-summaries", joined)
-        self.assertIn("summarizer", joined)
-        self.assertIn("OPENROUTER_API_KEY", joined)
-        self.assertNotIn("my-secret-value-1234", joined)
 
 
 if __name__ == "__main__":

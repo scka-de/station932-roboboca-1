@@ -34,11 +34,12 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal, overload
 
 from forecasting_tools.ai_models.general_llm import GeneralLlm
@@ -187,6 +188,8 @@ class _RunContext:
     config_hash: str
     source_hash: str | None
     log_failures_start: int
+    emit_event: Callable[[LogEvent], None] | None = None
+    record_failure: Callable[..., None] | None = None
     ok: int = 0
     failed: int = 0
     cancelled: int = 0
@@ -296,6 +299,60 @@ def record_llm_call(call: LlmCall, reply_text: str | None = None) -> None:
             payload=None,
             error=exc,
         )
+
+
+def record_event(event: str, data: Mapping[str, Any]) -> None:
+    """Append a `LogEvent` to `events.jsonl` using the active question or run ContextVar.
+
+    Called by runtime guards (for example on a money alarm) to record events
+    without threading the log store through LLM layers. Does nothing when no
+    forecast log scope is active and swallows internal logging errors.
+    """
+    q_capture = _current_question_capture.get()
+    if q_capture is not None:
+        try:
+            q_capture.emit_event(
+                LogEvent(
+                    schema_version=SCHEMA_VERSION,
+                    event=event,
+                    run_id=q_capture.run_id,
+                    at=_utc_now_iso(),
+                    question_id=q_capture.question.id_of_question,
+                    data=dict(data),
+                )
+            )
+        except Exception as exc:
+            q_capture.record_failure(
+                run_id=q_capture.run_id,
+                question_id=q_capture.question.id_of_question,
+                submit_status=None,
+                payload=None,
+                error=exc,
+            )
+        return
+
+    run_ctx = _current_run.get()
+    if run_ctx is not None and run_ctx.emit_event is not None:
+        try:
+            run_ctx.emit_event(
+                LogEvent(
+                    schema_version=SCHEMA_VERSION,
+                    event=event,
+                    run_id=run_ctx.run_id,
+                    at=_utc_now_iso(),
+                    question_id=None,
+                    data=dict(data),
+                )
+            )
+        except Exception as exc:
+            if run_ctx.record_failure is not None:
+                run_ctx.record_failure(
+                    run_id=run_ctx.run_id,
+                    question_id=None,
+                    submit_status=None,
+                    payload=None,
+                    error=exc,
+                )
 
 
 def note_member_retry(error: BaseException) -> None:
@@ -497,6 +554,7 @@ class ForecastLogMixin:
     log_failures: int = 0
     last_run_id: str | None = None
     deferred_question_ids: Sequence[int] = ()
+    run_metadata: Mapping[str, Any] = MappingProxyType({})
     _forecast_log_enabled: bool = False
     _forecast_log_store: ForecastLogStore | None = None
     _forecast_log_variant: str | None = None
@@ -848,6 +906,7 @@ class ForecastLogMixin:
         question_ids = [q.id_of_question for q in attempted_questions]
         skipped_question_ids = [q.id_of_question for q in skipped_questions]
         deferred_ids = list(getattr(self, "deferred_question_ids", ()))
+        profile_meta = dict(getattr(self, "run_metadata", None) or {})
 
         self._safe_append_event(
             LogEvent(
@@ -872,6 +931,7 @@ class ForecastLogMixin:
                     "question_ids": question_ids,
                     "skipped_question_ids": skipped_question_ids,
                     "deferred_question_ids": deferred_ids,
+                    "profile": profile_meta,
                 },
             )
         )
@@ -881,6 +941,8 @@ class ForecastLogMixin:
             config_hash=cfg_hash,
             source_hash=src_hash,
             log_failures_start=log_failures_start,
+            emit_event=self._safe_append_event,
+            record_failure=self._record_log_failure,
         )
         token = _current_run.set(run_ctx)
         try:
@@ -1002,7 +1064,11 @@ class ForecastLogMixin:
                 _current_question_capture.reset(token)
 
         finished_at = _utc_now_iso()
-        cost_usd = float(cost_manager.current_usage) if cost_manager.current_usage > 0 else None
+        call_costs = [c.cost_usd for c in q_capture.llm_calls if c.cost_usd is not None]
+        if call_costs:
+            cost_usd: float | None = float(sum(call_costs))
+        else:
+            cost_usd = float(cost_manager.current_usage) if cost_manager.current_usage > 0 else None
 
         publish = bool(self.publish_reports_to_metaculus)  # type: ignore[attr-defined]
         is_conditional = isinstance(question, ConditionalQuestion)
