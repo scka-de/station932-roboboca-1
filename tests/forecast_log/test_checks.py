@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+import unittest
+from typing import Any
+
+from forecast_log import (
+    SCHEMA_VERSION,
+    ForecastRecord,
+    LlmCall,
+    MemberEntry,
+    ResearchEntry,
+    RunCounts,
+    RunTotals,
+    describe_checks,
+    describe_run,
+)
+from forecast_log.checks import _format_cost
+
+
+def _make_record(**overrides: Any) -> ForecastRecord:
+    base: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "record_id": "rec-1",
+        "run_id": "run-1",
+        "variant": "agent-free",
+        "account": "main",
+        "config_hash": "0123456789ab",
+        "source_hash": "fedcba987654",
+        "question_id": 1001,
+        "post_id": 2001,
+        "question_type": "binary",
+        "question": {"title": "Will X happen?"},
+        "already_forecasted": False,
+        "started_at": "2027-01-01T00:00:00+00:00",
+        "predicted_at": "2027-01-01T00:00:50+00:00",
+        "finished_at": "2027-01-01T00:00:52+00:00",
+        "status": "ok",
+        "error": None,
+        "research": [],
+        "members": [
+            MemberEntry(
+                status="ok",
+                value={"probability_yes": 0.4},
+                research_sha256=None,
+                reasoning_sha256="sha1",
+                seconds=50.0,
+                error_stage=None,
+                error=None,
+                member=0,
+                model="openrouter/vendor/model:free",
+            )
+        ],
+        "members_configured": 1,
+        "members_used": 1,
+        "aggregation": "single",
+        "payload": {"probability_yes": 0.4},
+        "payload_problems": [],
+        "publish": False,
+        "submit_status": "dry_run",
+        "submitted_at": None,
+        "submit_error": None,
+        "comment_status": "dry_run",
+        "cost_usd": 0.0,
+        "llm_calls": None,
+    }
+    base.update(overrides)
+    return ForecastRecord(**base)
+
+
+def _make_call(**overrides: Any) -> LlmCall:
+    base: dict[str, Any] = {
+        "role": "default",
+        "member": 0,
+        "member_try": 1,
+        "model": "openrouter/vendor/model:free",
+        "response_model": "openrouter/vendor/model:free",
+        "provider": "openrouter",
+        "link": 0,
+        "attempt": 1,
+        "started_at": "2027-01-01T00:00:01+00:00",
+        "seconds": 2.0,
+        "outcome": "ok",
+        "finish_reason": "stop",
+        "http_status": 200,
+        "prompt_tokens": 100,
+        "completion_tokens": 50,
+        "reply_sha256": None,
+        "error": None,
+        "cost_usd": 0.0,
+        "cost_source": "free",
+        "reasoning_tokens": None,
+    }
+    base.update(overrides)
+    return LlmCall(**base)
+
+
+class TestChecks(unittest.TestCase):
+    def test_sources_rows_all_cases_and_legacy_event(self) -> None:
+        rec = _make_record()
+        cases: list[tuple[dict[str, Any], str]] = [
+            (
+                {
+                    "evidence_by": "model",
+                    "outcomes": {
+                        "web_search": {"ok": 3},
+                        "open_page": {"ok": 1},
+                        "fred_series": {"ok": 2},
+                    },
+                },
+                "3 searches made, 1 page opened, 2 data series read",
+            ),
+            ({"evidence_by": "model", "outcomes": {}}, "yes"),
+            (
+                {"evidence_by": "auto"},
+                "only a search made by the code; the model checked nothing",
+            ),
+            (
+                {"evidence_by": "none", "no_evidence_reason": "forced"},
+                "NONE: the agent had to stop early",
+            ),
+            (
+                {"evidence_by": "none", "no_evidence_reason": "no_tool"},
+                "NONE: this profile has no source to read",
+            ),
+            (
+                {"evidence_by": "none", "no_evidence_reason": "no_time"},
+                "NONE: no time left",
+            ),
+            (
+                {"evidence_by": "none", "no_evidence_reason": "ignored"},
+                "NONE: the model did not check",
+            ),
+            (
+                {"evidence_by": "none", "no_evidence_reason": "search_failed"},
+                "NONE: the search failed or found nothing",
+            ),
+            ({"evidence_by": "none", "ok": True}, "NONE: answered from memory"),
+            ({"evidence_by": "none", "ok": False}, "NONE"),
+            ({"evidence": True, "outcomes": {"web_search": {"ok": 1}}}, "1 search made"),
+            ({"evidence": False, "ok": True}, "NONE: answered from memory"),
+        ]
+        for ev, expected in cases:
+            with self.subTest(ev=ev):
+                lines = describe_checks(rec, [ev])
+                self.assertIn(f"  Sources read   {expected}", lines)
+
+        # Record without agent events shows Research row
+        rec_res = _make_record(
+            research=[
+                ResearchEntry(
+                    researcher="no_research",
+                    status="ok",
+                    text_sha256=None,
+                    chars=0,
+                    seconds=0.0,
+                    error=None,
+                )
+            ]
+        )
+        self.assertIn("  Research       ok", describe_checks(rec_res, []))
+        self.assertIn("  Research       none", describe_checks(_make_record(), []))
+
+    def test_cost_all_table_rows_and_mixed_total(self) -> None:
+        self.assertEqual(
+            _format_cost(RunTotals(1, 0, 0, 0.0, None)),
+            "$0.00",
+        )
+        self.assertEqual(
+            _format_cost(RunTotals(1, 0, 0, 0.002, None)),
+            "$0.002000, reported by the provider",
+        )
+        self.assertEqual(
+            _format_cost(RunTotals(7, 0, 6, 0.0, None)),
+            "$0.00 reported; 6 calls without a cost report, free only while billing is off",
+        )
+        self.assertEqual(
+            _format_cost(RunTotals(8, 0, 7, None, 0.087582)),
+            "no charge reported; about $0.09 at public prices, free only while billing is off",
+        )
+        self.assertEqual(
+            _format_cost(RunTotals(2, 0, 1, None, 0.001)),
+            "no charge reported; less than $0.01 at public prices, free only while billing is off",
+        )
+        self.assertEqual(
+            _format_cost(RunTotals(5, 0, 3, 0.0, 0.087582)),
+            "$0.00 reported; about $0.09 more at public prices, free only while billing is off",
+        )
+        self.assertEqual(
+            _format_cost(RunTotals(1, 0, 0, None, None)),
+            "not reported",
+        )
+        self.assertEqual(
+            _format_cost(RunTotals(6, 0, 6, None, None)),
+            "no charge reported; 6 calls without a cost report, free only while billing is off",
+        )
+
+        # Two records: one reported 0 and one with an estimate -> Total cost shows both
+        rec_rep = _make_record(
+            question_id=1,
+            cost_usd=0.0,
+            llm_calls=[_make_call(cost_usd=0.0, cost_source="free")],
+        )
+        rec_est = _make_record(
+            question_id=2,
+            cost_usd=0.087582,
+            llm_calls=[_make_call(cost_usd=None, cost_source="assumed_free")],
+        )
+        counts = RunCounts(
+            attempted=3,
+            failed=1,
+            skipped=0,
+            deferred=0,
+            missing_ids=(3,),
+            log_failures=0,
+            money_alarms=(),
+            unreadable_lines=0,
+        )
+        run_lines = describe_run("run-mix", counts, [rec_rep, rec_est], "benchmarks/forecast_log")
+        self.assertIn(
+            "Total cost: $0.00 reported; about $0.09 more at public prices, "
+            "free only while billing is off",
+            run_lines,
+        )
+        self.assertIn("WARNING: 1 question left no record: 3.", run_lines)
+
+    def test_time_calls_and_problems(self) -> None:
+        # 52 s
+        lines_52 = describe_checks(_make_record(), [])
+        self.assertIn("  Time           52 s", lines_52)
+
+        # 153 s -> 2 min 33 s
+        rec_153 = _make_record(
+            started_at="2027-01-01T00:00:00+00:00",
+            finished_at="2027-01-01T00:02:33+00:00",
+        )
+        self.assertIn("  Time           2 min 33 s", describe_checks(rec_153, []))
+
+        # Bad date -> no Time row
+        rec_bad_dt = _make_record(started_at="not-a-date", finished_at="2027-01-01T00:01:00+00:00")
+        self.assertFalse(any("Time" in ln for ln in describe_checks(rec_bad_dt, [])))
+
+        # Negative duration -> no Time row
+        rec_neg_dt = _make_record(
+            started_at="2027-01-01T00:02:00+00:00",
+            finished_at="2027-01-01T00:01:00+00:00",
+        )
+        self.assertFalse(any("Time" in ln for ln in describe_checks(rec_neg_dt, [])))
+
+        # Calls breakdown: ok, server, server, empty, skipped (attempt=0) -> 4 (3 failed: server 2, empty 1)
+        calls = [
+            _make_call(attempt=1, outcome="ok"),
+            _make_call(attempt=1, outcome="server"),
+            _make_call(attempt=1, outcome="server"),
+            _make_call(attempt=1, outcome="empty"),
+            _make_call(attempt=0, outcome="skipped_breaker"),
+        ]
+        lines_calls = describe_checks(_make_record(llm_calls=calls), [])
+        self.assertIn("  Calls          4 (3 failed: server 2, empty 1)", lines_calls)
+
+        # Problems: 5 members with 2 missing, reserve model, 2 failed lookups, 1 refused answer
+        rec_prob = _make_record(
+            members_configured=5,
+            members_used=3,
+            members=[
+                MemberEntry(
+                    status="ok",
+                    value={"probability_yes": 0.4},
+                    research_sha256=None,
+                    reasoning_sha256=None,
+                    seconds=5.0,
+                    error_stage=None,
+                    error=None,
+                    member=0,
+                    model="reserve-model",
+                    link=1,
+                ),
+                MemberEntry(
+                    status="ok",
+                    value={"probability_yes": 0.5},
+                    research_sha256=None,
+                    reasoning_sha256=None,
+                    seconds=5.0,
+                    error_stage=None,
+                    error=None,
+                    member=1,
+                    model="primary-model",
+                    link=0,
+                ),
+                MemberEntry(
+                    status="ok",
+                    value={"probability_yes": 0.6},
+                    research_sha256=None,
+                    reasoning_sha256=None,
+                    seconds=5.0,
+                    error_stage=None,
+                    error=None,
+                    member=2,
+                    model="primary-model",
+                    link=0,
+                ),
+            ],
+        )
+        ev_prob = {
+            "evidence_by": "model",
+            "forced_by": "steps",
+            "outcomes": {
+                "web_search": {"ok": 1, "error": 1},
+                "open_page": {"refused": 1},
+            },
+            "bad_replies": 0,
+            "bad_answers": 1,
+            "kept_answer": True,
+            "error": "AllModelsFailed: 503",
+        }
+        prob_lines = describe_checks(rec_prob, [ev_prob])
+        self.assertIn("  Problem        a reserve model answered", prob_lines)
+        self.assertIn("  Problem        2 of 5 forecasts are missing", prob_lines)
+        self.assertIn("  Problem        the agent had to stop early (steps)", prob_lines)
+        self.assertIn("  Problem        2 lookups failed", prob_lines)
+        self.assertIn("  Problem        1 reply could not be used", prob_lines)
+        self.assertIn(
+            "  Problem        the run failed later; the last valid answer was used: AllModelsFailed: 503",
+            prob_lines,
+        )
+
+    def test_unchecked_problem_and_unreadable_lines_warning(self) -> None:
+        rec = _make_record()
+        expected_row = "  Problem        the model first answered without checking anything"
+
+        self.assertIn(
+            expected_row,
+            describe_checks(rec, [{"evidence_by": "model", "unchecked": 1}]),
+        )
+        self.assertNotIn(
+            expected_row,
+            describe_checks(rec, [{"evidence_by": "model", "unchecked": 0}]),
+        )
+        self.assertNotIn(
+            expected_row,
+            describe_checks(rec, [{"evidence_by": "model"}]),
+        )
+
+        # Unreadable lines warning in describe_run (plural, singular, and zero)
+        for count, expected_warn in (
+            (3, "WARNING: 3 lines of the log could not be read."),
+            (1, "WARNING: 1 line of the log could not be read."),
+            (0, None),
+        ):
+            with self.subTest(unreadable_lines=count):
+                counts = RunCounts(
+                    attempted=1,
+                    failed=0,
+                    skipped=0,
+                    deferred=0,
+                    missing_ids=(),
+                    log_failures=0,
+                    money_alarms=(),
+                    unreadable_lines=count,
+                )
+                lines = describe_run("run-u", counts, [rec], "benchmarks/forecast_log")
+                if expected_warn is not None:
+                    self.assertIn(expected_warn, lines)
+                else:
+                    self.assertFalse(any("could not be read" in ln for ln in lines))
+
+
+if __name__ == "__main__":
+    unittest.main()

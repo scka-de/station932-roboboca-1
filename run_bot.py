@@ -1,10 +1,11 @@
-"""Command-line entry point for running `RoboBot` safely in testing modes.
+"""Command-line entry point for running `RoboBot` and `AgentBot` safely in testing modes.
 
 Run directly with `uv run python run_bot.py --mode ...`. Enforces an explicit
 mode (no default tournament run), loads and validates profiles from
 `bot_profiles.toml`, checks API keys before starting, takes a non-blocking lock
 file to prevent overlapping runs, redacts secrets from logs and output, and
-prints a per-question summary.
+prints a readable per-question report (plus technical details on `--verbose` or
+non-zero exit).
 """
 
 from __future__ import annotations
@@ -13,8 +14,11 @@ import argparse
 import asyncio
 import fcntl
 import logging
+import math
 import os
+import shutil
 import sys
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
@@ -30,7 +34,7 @@ from bot_runtime.profiles import (
     load_profiles,
     run_metadata,
 )
-from bot_runtime.settings import ALLOWED_TOURNAMENT_SLUG
+from bot_runtime.settings import ALLOWED_TOURNAMENT_SLUG, QUESTION_BUDGET_S
 
 DEFAULT_LOG_DIR = Path("benchmarks/forecast_log")
 DEFAULT_LOCK_PATH = Path("benchmarks/run_bot.lock")
@@ -39,6 +43,8 @@ FRED_API_NOTICE = (
     "This product uses the FRED® API but is not endorsed or certified "
     "by the Federal Reserve Bank of St. Louis."
 )
+_MIN_WIDTH = 60
+_MAX_WIDTH = 100
 
 
 class _RedactingFormatter(logging.Formatter):
@@ -54,7 +60,8 @@ class _RedactingFormatter(logging.Formatter):
         return self._redact(super().format(record))
 
 
-def _configure_logging(redact_fn: Any) -> None:
+def _configure_logging(redact_fn: Any, *, verbose: bool = False) -> None:
+    """Attach the redacting stderr handler at `INFO` (`verbose=True`) or `WARNING`."""
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(
         _RedactingFormatter(
@@ -66,7 +73,38 @@ def _configure_logging(redact_fn: Any) -> None:
     root = logging.getLogger()
     root.handlers.clear()
     root.addHandler(handler)
-    root.setLevel(logging.INFO)
+    root.setLevel(logging.INFO if verbose else logging.WARNING)
+
+
+def _terminal_width(width: int | None = None) -> int:
+    """Return the active terminal column width clamped to `[60, 100]`."""
+    cols = width if width is not None else shutil.get_terminal_size((80, 24)).columns
+    return max(_MIN_WIDTH, min(_MAX_WIDTH, cols))
+
+
+def _start_heartbeat(
+    *,
+    interval_s: float = 60.0,
+    limit_min: int | None = None,
+) -> tuple[threading.Event, threading.Thread]:
+    """Start a daemon thread that writes a periodic sign-of-life line to stderr."""
+    budget_min = limit_min if limit_min is not None else max(1, round(QUESTION_BUDGET_S / 60.0))
+    stop_event = threading.Event()
+    started = time.monotonic()
+
+    def _loop() -> None:
+        while not stop_event.wait(interval_s):
+            elapsed_min = max(1, round((time.monotonic() - started) / 60.0))
+            with suppress(Exception):
+                print(
+                    f"Still running: {elapsed_min} min (limit {budget_min} min per question)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    thread = threading.Thread(target=_loop, name="run-bot-heartbeat", daemon=True)
+    thread.start()
+    return stop_event, thread
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -107,6 +145,11 @@ def _build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Metaculus question URL (required with --mode question).",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Show INFO logs and technical summary lines after the report.",
     )
     return parser
 
@@ -156,8 +199,19 @@ def _print_profiles(book: ProfileBook, environ: Mapping[str, str]) -> None:
         print(f"  status: {status}")
 
 
+def _format_alarm(alarm: Mapping[str, Any]) -> str:
+    """Format one money alarm dict as `<model>: $0.002000`."""
+    model = str(alarm.get("model") or "unknown")
+    usd = alarm.get("usd")
+    if isinstance(usd, (int, float)) and not isinstance(usd, bool) and math.isfinite(usd):
+        return f"{model}: ${float(usd):.6f}"
+    return model
+
+
 def _format_agent_finished_line(data: Mapping[str, Any]) -> str:
-    """Format one `agent_finished` event payload as a compact summary line."""
+    """Format one `agent_finished` event payload as a compact technical line."""
+    from forecast_log.checks import evidence_status
+
     outcomes = data.get("outcomes")
     failed_tools = 0
     if isinstance(outcomes, Mapping):
@@ -167,15 +221,13 @@ def _format_agent_finished_line(data: Mapping[str, Any]) -> str:
                     if status != "ok" and isinstance(count, int):
                         failed_tools += count
     forced = data.get("forced_by") or "none"
-    evidence_by = data.get("evidence_by")
-    if evidence_by == "model":
+    ev_by, reason = evidence_status(data)
+    if ev_by == "model":
         evidence = "yes"
-    elif evidence_by == "auto":
+    elif ev_by == "auto":
         evidence = "auto"
-    elif evidence_by == "none":
-        evidence = "NO"
     else:
-        evidence = "yes" if data.get("evidence") else "NO"
+        evidence = "NO"
 
     line = (
         f"agent: steps={data.get('steps', 0)} searches={data.get('searches', 0)} "
@@ -184,7 +236,6 @@ def _format_agent_finished_line(data: Mapping[str, Any]) -> str:
         f"evidence={evidence} bad_answers={data.get('bad_answers', 0)} "
         f"unchecked={data.get('unchecked', 0)}"
     )
-    reason = data.get("no_evidence_reason")
     if reason:
         line += f" reason={reason}"
     if data.get("kept_answer"):
@@ -192,34 +243,28 @@ def _format_agent_finished_line(data: Mapping[str, Any]) -> str:
     return line
 
 
-def _print_summary(
+def _print_technical_details(
     *,
+    records: Sequence[Any],
+    agent_finished_events: Sequence[Any],
+    started: Any,
+    reports: Sequence[Any],
+    skipped_ids: Sequence[Any],
+    deferred_ids: Sequence[Any],
+    money_alarm_count: int,
     store: Any,
     run_id: str | None,
-    reports: Sequence[Any],
     redact_fn: Any,
     profile_name: str,
 ) -> None:
-    """Print redacted per-question status lines, forecast/reasoning blocks, and run totals."""
-    from forecast_log import (
-        degraded_reasons,
-        describe_forecast,
-        describe_reasoning,
-        run_totals,
-    )
+    """Print the unchanged technical summary lines below `TECHNICAL DETAILS`."""
+    from forecast_log import degraded_reasons, run_totals
 
     log = logging.getLogger("run_bot")
-    records = [
-        r for r in store.read_forecasts().records if run_id is not None and r.run_id == run_id
-    ]
-    events = [e for e in store.read_events().records if run_id is not None and e.run_id == run_id]
-    started = next((e for e in events if e.event == "run_started"), None)
-    skipped_ids = started.data.get("skipped_question_ids", []) if started else []
-    deferred_ids = started.data.get("deferred_question_ids", []) if started else []
-    money_alarms = sum(1 for e in events if e.event == "money_alarm")
-    agent_finished_events = [e for e in events if e.event == "agent_finished"]
-    printed_agent_events: set[int] = set()
+    print()
+    print("TECHNICAL DETAILS")
 
+    printed_agent_events: set[int] = set()
     degraded_count = 0
     failed_count = 0
 
@@ -248,31 +293,6 @@ def _print_summary(
             if ev.question_id == rec.question_id and idx not in printed_agent_events:
                 printed_agent_events.add(idx)
                 print(redact_fn(_format_agent_finished_line(ev.data)))
-
-        print()
-        try:
-            forecast_lines = describe_forecast(rec)
-        except Exception as exc:  # noqa: BLE001 - display failures must never break a run summary
-            log.warning(
-                "Could not render forecast for question %s (%s)",
-                rec.question_id,
-                type(exc).__name__,
-            )
-            forecast_lines = ["FORECAST: could not be shown"]
-        for line in forecast_lines:
-            print(redact_fn(line))
-
-        try:
-            reasoning_lines = describe_reasoning(rec, store.load_text)
-        except Exception as exc:  # noqa: BLE001 - display failures must never break a run summary
-            log.warning(
-                "Could not render reasoning for question %s (%s)",
-                rec.question_id,
-                type(exc).__name__,
-            )
-            reasoning_lines = ["REASONING: not available"]
-        for line in reasoning_lines:
-            print(redact_fn(line))
 
     for idx, ev in enumerate(agent_finished_events):
         if idx not in printed_agent_events:
@@ -305,7 +325,7 @@ def _print_summary(
                 f"Summary: profile={profile_name} attempted={attempted} failed={failed_count} "
                 f"degraded={degraded_count} skipped={len(skipped_ids)} "
                 f"deferred={len(deferred_ids)} attempt_failure_rate={rate_str} "
-                f"cost_usd={cost_str} money_alarms={money_alarms} "
+                f"cost_usd={cost_str} money_alarms={money_alarm_count} "
                 f"calls={totals.calls} calls_not_ok={totals.calls_not_ok} "
                 f"assumed_free_calls={totals.assumed_free_calls} list_price_usd={list_str}"
             )
@@ -321,7 +341,7 @@ def _print_summary(
                 f"Summary: profile={profile_name} attempted={attempted} failed={failed_count} "
                 f"degraded={degraded_count} skipped={len(skipped_ids)} "
                 f"deferred={len(deferred_ids)} attempt_failure_rate={rate_str} "
-                f"cost_usd=n/a money_alarms={money_alarms} totals=unavailable"
+                f"cost_usd=n/a money_alarms={money_alarm_count} totals=unavailable"
             )
         )
     if agent_finished_events:
@@ -340,6 +360,142 @@ def _print_summary(
     print(f"Run ID: {run_id}")
 
 
+def _print_summary(
+    *,
+    store: Any,
+    run_id: str | None,
+    reports: Sequence[Any],
+    redact_fn: Any,
+    profile_name: str,
+    verbose: bool = False,
+    width: int | None = None,
+    log_failures: int = 0,
+    money_alarms: Sequence[Mapping[str, Any]] = (),
+) -> None:
+    """Print the readable run report (with per-block error guards) and optional technical details."""
+    from forecast_log import (
+        RunCounts,
+        describe_checks,
+        describe_forecast,
+        describe_reasoning,
+        describe_run,
+        fit_lines,
+    )
+
+    log = logging.getLogger("run_bot")
+    cols = _terminal_width(width)
+    rule = "─" * cols
+
+    fc_res = store.read_forecasts()
+    ev_res = store.read_events()
+    unreadable_lines = (
+        len(fc_res.corrupt_lines)
+        + len(fc_res.unsupported_lines)
+        + len(ev_res.corrupt_lines)
+        + len(ev_res.unsupported_lines)
+    )
+
+    records = [r for r in fc_res.records if run_id is not None and r.run_id == run_id]
+    events = [e for e in ev_res.records if run_id is not None and e.run_id == run_id]
+    started = next((e for e in events if e.event == "run_started"), None)
+    question_ids = list(started.data.get("question_ids", [])) if started else []
+    skipped_ids = list(started.data.get("skipped_question_ids", [])) if started else []
+    deferred_ids = list(started.data.get("deferred_question_ids", [])) if started else []
+    agent_finished_events = [e for e in events if e.event == "agent_finished"]
+
+    event_alarm_strs = [_format_alarm(e.data) for e in events if e.event == "money_alarm"]
+    bot_alarm_strs = [_format_alarm(a) for a in money_alarms]
+    chosen_alarms = tuple(
+        bot_alarm_strs if len(bot_alarm_strs) >= len(event_alarm_strs) else event_alarm_strs
+    )
+
+    record_qids = {rec.question_id for rec in records}
+    missing_ids = tuple(
+        qid for qid in question_ids if isinstance(qid, int) and qid not in record_qids
+    )
+    attempted = len(question_ids) if started is not None else max(len(records), len(reports))
+    failed_count = sum(1 for rec in records if rec.status != "ok") + max(
+        0, attempted - len(records)
+    )
+
+    for rec in records:
+        print(rule)
+        try:
+            forecast_lines = describe_forecast(rec)
+        except Exception as exc:  # noqa: BLE001 - display failures must never break a run report
+            log.warning(
+                "Could not render forecast for question %s (%s)",
+                rec.question_id,
+                type(exc).__name__,
+            )
+            forecast_lines = ["FORECAST: could not be shown"]
+        for line in fit_lines(forecast_lines, width=cols, redact=redact_fn):
+            print(line)
+
+        print()
+        try:
+            reasoning_lines = describe_reasoning(rec, store.load_text)
+        except Exception as exc:  # noqa: BLE001 - display failures must never break a run report
+            log.warning(
+                "Could not render reasoning for question %s (%s)",
+                rec.question_id,
+                type(exc).__name__,
+            )
+            reasoning_lines = ["REASONING: not available"]
+        for line in fit_lines(reasoning_lines, width=cols, redact=redact_fn):
+            print(line)
+
+        print()
+        q_agent_events = [
+            ev.data for ev in agent_finished_events if ev.question_id == rec.question_id
+        ]
+        try:
+            checks_lines = describe_checks(rec, q_agent_events)
+        except Exception as exc:  # noqa: BLE001 - display failures must never break a run report
+            log.warning(
+                "Could not render checks for question %s (%s)",
+                rec.question_id,
+                type(exc).__name__,
+            )
+            checks_lines = ["CHECKS: not available"]
+        for line in fit_lines(checks_lines, width=cols, redact=redact_fn):
+            print(line)
+
+    print(rule)
+    counts = RunCounts(
+        attempted=attempted,
+        failed=failed_count,
+        skipped=len(skipped_ids),
+        deferred=len(deferred_ids),
+        missing_ids=missing_ids,
+        log_failures=log_failures,
+        money_alarms=chosen_alarms,
+        unreadable_lines=unreadable_lines,
+    )
+    try:
+        run_lines = describe_run(run_id, counts, records, str(store.root), verbose_hint=not verbose)
+    except Exception as exc:  # noqa: BLE001 - display failures must never break a run report
+        log.warning("Could not render run footer (%s)", type(exc).__name__)
+        run_lines = [f"Run {run_id}" if run_id else "Run without an ID"]
+    for line in fit_lines(run_lines, width=cols, redact=redact_fn):
+        print(line)
+
+    if verbose:
+        _print_technical_details(
+            records=records,
+            agent_finished_events=agent_finished_events,
+            started=started,
+            reports=reports,
+            skipped_ids=skipped_ids,
+            deferred_ids=deferred_ids,
+            money_alarm_count=len(chosen_alarms),
+            store=store,
+            run_id=run_id,
+            redact_fn=redact_fn,
+            profile_name=profile_name,
+        )
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -347,12 +503,14 @@ def main(
     lock_path: Path = DEFAULT_LOCK_PATH,
     profiles_path: Path = DEFAULT_PROFILES_PATH,
     load_dotenv_file: bool = True,
+    heartbeat_interval_s: float = 60.0,
 ) -> int:
     """Parse CLI arguments, verify profiles and keys, lock, run the bot, and return an exit code.
 
     Bridges the synchronous CLI into the bot's `async` forecasting methods via
     `asyncio.run(...)` and uses `fcntl.flock` to ensure only one process runs
-    at a time.
+    at a time. Computes the exit code before rendering the summary so display
+    problems never mask run outcomes.
 
     Exit codes:
         0: All attempted questions succeeded with zero logging failures and no
@@ -364,6 +522,12 @@ def main(
            group URL, or question outside `ALLOWED_TOURNAMENT_SLUG`.
         3: Another process currently holds `lock_path`.
     """
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            with suppress(Exception):
+                reconfigure(errors="replace")
+
     parser = _build_parser()
     try:
         args = parser.parse_args(argv)
@@ -418,10 +582,14 @@ def main(
             )
             return 3
 
+        if not args.verbose:
+            logging.getLogger("forecasting_tools.ai_models.model_tracker").setLevel(logging.ERROR)
+
         from forecast_log.store import redact
 
-        _configure_logging(redact)
+        _configure_logging(redact, verbose=bool(args.verbose))
 
+        bot: Any = None
         try:
             from bot_runtime.bot import build_bot
             from forecast_log import ForecastLogStore
@@ -437,53 +605,89 @@ def main(
                 run_label=args.mode,
             )
 
+            print(f"Forecasting with {profile_name}. This can take several minutes.")
             if "fred" in profile.tools:
                 print(FRED_API_NOTICE)
 
-            if args.mode == "test_questions":
-                reports = asyncio.run(
-                    bot.forecast_on_tournament(ALLOWED_TOURNAMENT_SLUG, return_exceptions=True)
-                )
-            else:
-                question = bot.metaculus_client.get_question_by_url(args.url)
-                if isinstance(question, list):
-                    print(
-                        "Error: group question URLs are not supported in --mode question",
-                        file=sys.stderr,
+            stop_hb, hb_thread = _start_heartbeat(interval_s=heartbeat_interval_s)
+            try:
+                if args.mode == "test_questions":
+                    reports = asyncio.run(
+                        bot.forecast_on_tournament(ALLOWED_TOURNAMENT_SLUG, return_exceptions=True)
                     )
-                    return 2
-                slugs = question.tournament_slugs or []
-                if ALLOWED_TOURNAMENT_SLUG not in slugs:
-                    print(
-                        redact(
-                            f"Refusing to forecast question {question.id_of_question}: "
-                            f"not in {ALLOWED_TOURNAMENT_SLUG!r} (slugs={slugs!r})"
-                        ),
-                        file=sys.stderr,
+                else:
+                    question = bot.metaculus_client.get_question_by_url(args.url)
+                    if isinstance(question, list):
+                        print(
+                            "Error: group question URLs are not supported in --mode question",
+                            file=sys.stderr,
+                        )
+                        return 2
+                    slugs = question.tournament_slugs or []
+                    if ALLOWED_TOURNAMENT_SLUG not in slugs:
+                        print(
+                            redact(
+                                f"Refusing to forecast question {question.id_of_question}: "
+                                f"not in {ALLOWED_TOURNAMENT_SLUG!r} (slugs={slugs!r})"
+                            ),
+                            file=sys.stderr,
+                        )
+                        return 2
+                    reports = asyncio.run(
+                        bot.forecast_questions([question], return_exceptions=True)
                     )
-                    return 2
-                reports = asyncio.run(bot.forecast_questions([question], return_exceptions=True))
-
-            _print_summary(
-                store=store,
-                run_id=bot.last_run_id,
-                reports=reports,
-                redact_fn=redact,
-                profile_name=profile_name,
-            )
+            finally:
+                stop_hb.set()
+                hb_thread.join(timeout=1.0)
 
             has_failure = any(isinstance(r, BaseException) for r in reports)
-            has_alarm = bool(getattr(bot, "money_alarms", ())) or any(
-                e.event == "money_alarm"
-                for e in store.read_events().records
-                if bot.last_run_id is not None and e.run_id == bot.last_run_id
-            )
-            if has_failure or bot.log_failures > 0 or has_alarm:
-                return 1
-            return 0
+            bot_alarms = tuple(getattr(bot, "money_alarms", ()))
+            event_alarms: list[Mapping[str, Any]] = []
+            with suppress(Exception):
+                event_alarms = [
+                    e.data
+                    for e in store.read_events().records
+                    if bot.last_run_id is not None
+                    and e.run_id == bot.last_run_id
+                    and e.event == "money_alarm"
+                ]
+            has_alarm = bool(bot_alarms) or bool(event_alarms)
+            exit_code = 1 if (has_failure or bot.log_failures > 0 or has_alarm) else 0
+
+            try:
+                _print_summary(
+                    store=store,
+                    run_id=bot.last_run_id,
+                    reports=reports,
+                    redact_fn=redact,
+                    profile_name=profile_name,
+                    verbose=bool(args.verbose) or exit_code != 0,
+                    log_failures=bot.log_failures,
+                    money_alarms=bot_alarms,
+                )
+            except Exception as exc:  # noqa: BLE001 - display errors must never alter exit_code
+                logging.getLogger("run_bot").warning(
+                    "Could not print run summary (%s)", type(exc).__name__
+                )
+                print(f"Run ID: {bot.last_run_id}")
+                fallback_alarms = (
+                    bot_alarms if len(bot_alarms) >= len(event_alarms) else event_alarms
+                )
+                for alarm in fallback_alarms:
+                    print(
+                        redact(
+                            f"MONEY ALARM: {_format_alarm(alarm)}. "
+                            "This model should be free. Stop and check."
+                        )
+                    )
+
+            return exit_code
         except Exception as exc:
             logging.getLogger("run_bot").exception("Run failed")
             print(redact(f"Run failed: {type(exc).__name__}: {exc}"), file=sys.stderr)
+            run_id = getattr(bot, "last_run_id", None)
+            if run_id is not None:
+                print(f"Run ID: {run_id}", file=sys.stderr)
             return 1
         finally:
             with suppress(OSError):

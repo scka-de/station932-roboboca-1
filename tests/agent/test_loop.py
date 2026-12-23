@@ -1212,6 +1212,141 @@ class TestLoop(unittest.TestCase):
         self.assertFalse(fin_cancel[0]["kept_answer"])
         self.assertIsNone(fin_cancel[0]["no_evidence_reason"])
 
+    def test_unchecked_additional_edge_cases(self) -> None:
+        from agent.search import SearchError
+        from agent.web import PageRefused
+
+        # 1. open_page refused, valid finish (auto-search succeeds), then ask raises -> kept_answer returned
+        ev_kept: list[tuple[str, dict[str, Any]]] = []
+        turn1 = {"n": 0}
+        tb1 = build_toolbox(
+            ("web_search", "open_page"),
+            self._limits(),
+            read_page=lambda u: (_ for _ in ()).throw(PageRefused("robots", reason="robots")),
+            search=lambda q, recent_days=None: [
+                SearchHit("T", "https://e.org/1", "2027-01-01", "Confirmed")
+            ],
+            fred=None,
+        )
+
+        async def _ask_refused_then_dead(msgs: list[dict[str, str]], timeout_s: float) -> str:
+            turn1["n"] += 1
+            if turn1["n"] == 1:
+                return json.dumps({"tool": "open_page", "args": {"url": "https://e.org/blocked"}})
+            if turn1["n"] == 2:
+                return _finish_reply(0.22)
+            raise AllModelsFailed("outage after auto search")
+
+        run1 = asyncio.run(
+            run_agent(
+                _binary_q(),
+                ask=_ask_refused_then_dead,
+                toolbox=tb1,
+                limits=self._limits(),
+                texts=_small_texts(),
+                now=datetime(2027, 1, 5, 12, 0, tzinfo=UTC),
+                clock=lambda: 0.0,
+                time_left=lambda: 1200.0,
+                record=lambda ev, data: ev_kept.append((ev, data)),
+                clean=lambda s: s,
+                archive=lambda s: "sha-auto",
+            )
+        )
+        self.assertAlmostEqual(float(run1.answer.prediction), 0.22, places=6)
+        fin1 = next(d for e, d in ev_kept if e == "agent_finished")
+        self.assertTrue(fin1["ok"])
+        self.assertTrue(fin1["kept_answer"])
+
+        # 2. Two invalid finish in a row -> "Not accepted yet" sent only once
+        seen2: list[list[dict[str, str]]] = []
+        replies2 = iter(
+            [
+                json.dumps({"tool": "finish", "args": {"probability": 0.4}}),
+                json.dumps({"tool": "finish", "args": {"probability": 0.5}}),
+                _finish_reply(0.45),
+                _finish_reply(0.45),
+            ]
+        )
+        tb2 = build_toolbox(
+            ("web_search",),
+            self._limits(),
+            read_page=lambda u: Page(u, "ok", False, 1),
+            search=lambda q, recent_days=None: [
+                SearchHit("T", "https://e.org/1", "2027-01-01", "Fact")
+            ],
+            fred=None,
+        )
+
+        async def _ask_two_invalid(msgs: list[dict[str, str]], timeout_s: float) -> str:
+            seen2.append([dict(m) for m in msgs])
+            return next(replies2)
+
+        ev2: list[tuple[str, dict[str, Any]]] = []
+        asyncio.run(
+            run_agent(
+                _binary_q(),
+                ask=_ask_two_invalid,
+                toolbox=tb2,
+                limits=self._limits(),
+                texts=_small_texts(),
+                now=datetime(2027, 1, 5, 12, 0, tzinfo=UTC),
+                clock=lambda: 0.0,
+                time_left=lambda: 1200.0,
+                record=lambda ev, data: ev2.append((ev, data)),
+                clean=lambda s: s,
+                archive=lambda s: "sha-2",
+            )
+        )
+        ask_notices = [
+            m["content"]
+            for m in seen2[-1]
+            if m["role"] == "user" and "Not accepted yet" in m["content"]
+        ]
+        self.assertEqual(len(ask_notices), 1)
+        # 3. After a search made by the code, the message contains "this search was made for you"
+        self.assertIn("this search was made for you", seen2[-1][-1]["content"])
+        # 4. The auto-search step log contains "query"
+        auto_step = next(d for e, d in ev2 if e == "agent_step" and d.get("status") == "unchecked")
+        self.assertEqual(auto_step["log"]["query"], "Will event happen?")
+
+        # 5. When the auto-search raises SearchError, its step log contains both "query" and "error"
+        ev3: list[tuple[str, dict[str, Any]]] = []
+        replies3 = iter([_finish_reply(0.3), _finish_reply(0.3)])
+        tb3 = build_toolbox(
+            ("web_search",),
+            self._limits(),
+            read_page=lambda u: Page(u, "ok", False, 1),
+            search=lambda q, recent_days=None: (_ for _ in ()).throw(
+                SearchError("search backend down")
+            ),
+            fred=None,
+        )
+
+        async def _ask_err_search(msgs: list[dict[str, str]], timeout_s: float) -> str:
+            return next(replies3)
+
+        asyncio.run(
+            run_agent(
+                _binary_q(),
+                ask=_ask_err_search,
+                toolbox=tb3,
+                limits=self._limits(),
+                texts=_small_texts(),
+                now=datetime(2027, 1, 5, 12, 0, tzinfo=UTC),
+                clock=lambda: 0.0,
+                time_left=lambda: 1200.0,
+                record=lambda ev, data: ev3.append((ev, data)),
+                clean=lambda s: s,
+                archive=lambda s: None,
+            )
+        )
+        search_step = next(
+            d for e, d in ev3 if e == "agent_step" and "auto_search" in d.get("log", {})
+        )
+        self.assertEqual(search_step["log"]["query"], "Will event happen?")
+        self.assertIn("error", search_step["log"])
+        self.assertIn("search backend down", search_step["log"]["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

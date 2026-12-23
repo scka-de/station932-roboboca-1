@@ -409,6 +409,7 @@ class TestRunBotCli(unittest.TestCase):
                 reports=[RuntimeError("boom"), RuntimeError("no record")],
                 redact_fn=redact,
                 profile_name="baseline-noresearch",
+                verbose=True,
             )
 
         summary_text = out.getvalue()
@@ -559,6 +560,7 @@ class TestRunBotCli(unittest.TestCase):
                 reports=["ok1", "ok2"],
                 redact_fn=redact,
                 profile_name="agent-free",
+                verbose=True,
             )
 
         text = out.getvalue()
@@ -759,12 +761,14 @@ class TestRunBotCli(unittest.TestCase):
                 reports=["ok"],
                 redact_fn=redact,
                 profile_name="agent-free",
+                verbose=True,
             )
         text = out.getvalue()
         self.assertIn("bad_replies=1 forced_by=none evidence=yes bad_answers=2", text)
         self.assertIn("Will the bridge open?", text)
         self.assertIn("https://www.metaculus.com/questions/601", text)
-        self.assertIn("FORECAST (dry_run): 12.0%", text)
+        self.assertIn("FORECAST (dry run, not sent)", text)
+        self.assertIn("12.0%", text)
         self.assertIn("  | The builder confirmed the date.", text)
         self.assertIn("  | FORECAST (submitted): 99%", text)
         self.assertNotIn(secret, text)
@@ -788,6 +792,7 @@ class TestRunBotCli(unittest.TestCase):
                 reports=["ok"],
                 redact_fn=redact,
                 profile_name="agent-free",
+                verbose=True,
             )
         self.assertIn("REASONING: not available", out_load.getvalue())
         self.assertIn("Summary: profile=agent-free", out_load.getvalue())
@@ -804,6 +809,7 @@ class TestRunBotCli(unittest.TestCase):
                 reports=["ok"],
                 redact_fn=redact,
                 profile_name="agent-free",
+                verbose=True,
             )
         self.assertIn("FORECAST: could not be shown", out_fc.getvalue())
         self.assertIn("Summary: profile=agent-free", out_fc.getvalue())
@@ -820,6 +826,7 @@ class TestRunBotCli(unittest.TestCase):
                 reports=["ok"],
                 redact_fn=redact,
                 profile_name="agent-free",
+                verbose=True,
             )
         self.assertIn("totals=unavailable", out_tot.getvalue())
         self.assertIn("Summary: profile=agent-free", out_tot.getvalue())
@@ -942,6 +949,7 @@ class TestRunBotCli(unittest.TestCase):
                 reports=["ok"] * 4,
                 redact_fn=redact,
                 profile_name="agent-free",
+                verbose=True,
             )
         text = out.getvalue()
         self.assertIn(
@@ -968,6 +976,388 @@ class TestRunBotCli(unittest.TestCase):
             "Agent summary: runs=4 no_evidence=2 forced=0 auto_evidence=1 kept_answers=1",
             text,
         )
+
+    def test_key_at_wrap_edge_width_clamping_and_several_questions(self) -> None:
+        from forecast_log import ForecastLogStore, ForecastRecord, LogEvent, MemberEntry
+        from forecast_log.records import SCHEMA_VERSION
+        from forecast_log.store import redact
+
+        # Width clamping: 40 -> 60, 80 -> 80, 200 -> 100
+        self.assertEqual(run_bot._terminal_width(40), 60)
+        self.assertEqual(run_bot._terminal_width(80), 80)
+        self.assertEqual(run_bot._terminal_width(200), 100)
+
+        # Key at wrap edge in title, reasoning, and agent event error (+ split by U+200B)
+        store = ForecastLogStore(self.log_dir)
+        run_id = "run-edge-key"
+        secret = "SUPERSECRETTOKEN987654321"
+        split_secret = secret[:12] + "\u200b" + secret[12:]
+        sha = store.save_text(f"Intro words to push near column sixty: {secret} and {split_secret}")
+
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="run_started",
+                run_id=run_id,
+                at="2027-01-01T00:00:00+00:00",
+                question_id=None,
+                data={"question_ids": [11, 12, 13], "skipped_question_ids": []},
+            )
+        )
+        for qid, title in (
+            (11, f"Long question title pushing near column sixty {secret} end"),
+            (12, "Second question title"),
+        ):
+            store.append_forecast(
+                ForecastRecord(
+                    schema_version=SCHEMA_VERSION,
+                    record_id=f"rec-{qid}",
+                    run_id=run_id,
+                    variant="agent-free",
+                    account="main",
+                    config_hash="0123456789ab",
+                    source_hash="fedcba987654",
+                    question_id=qid,
+                    post_id=qid + 100,
+                    question_type="binary",
+                    question={"title": title},
+                    already_forecasted=False,
+                    started_at="2027-01-01T00:00:00+00:00",
+                    predicted_at="2027-01-01T00:00:30+00:00",
+                    finished_at="2027-01-01T00:00:35+00:00",
+                    status="ok",
+                    error=None,
+                    research=[],
+                    members=[
+                        MemberEntry(
+                            status="ok",
+                            value={"probability_yes": 0.4},
+                            research_sha256=None,
+                            reasoning_sha256=sha,
+                            seconds=30.0,
+                            error_stage=None,
+                            error=None,
+                            member=0,
+                            model="gemini/gemma-4-31b-it",
+                        )
+                    ],
+                    members_configured=1,
+                    members_used=1,
+                    aggregation="single",
+                    payload={"probability_yes": 0.4},
+                    payload_problems=[],
+                    publish=False,
+                    submit_status="dry_run",
+                    submitted_at=None,
+                    submit_error=None,
+                    comment_status="dry_run",
+                    cost_usd=0.05,
+                    llm_calls=None,
+                )
+            )
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="agent_finished",
+                run_id=run_id,
+                at="2027-01-01T00:00:30+00:00",
+                question_id=11,
+                data={
+                    "evidence_by": "none",
+                    "no_evidence_reason": "ignored",
+                    "kept_answer": True,
+                    "error": f"Failure with key near edge: {split_secret}",
+                    "outcomes": {},
+                    "bad_replies": 0,
+                    "bad_answers": 0,
+                    "evidence": False,
+                },
+            )
+        )
+
+        out = io.StringIO()
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": secret}, clear=True),
+            redirect_stdout(out),
+        ):
+            run_bot._print_summary(
+                store=store,
+                run_id=run_id,
+                reports=["ok", "ok", RuntimeError("missing")],
+                redact_fn=redact,
+                profile_name="agent-free",
+                width=40,
+            )
+        text = out.getvalue()
+        self.assertNotIn(secret, text)
+        self.assertNotIn(secret[:12], text)
+        self.assertNotIn(secret[12:], text)
+        self.assertIn("[REDACTED:GEMINI_API_KEY]", text)
+        # Rule width clamped to 60; two records + footer = 3 rules
+        self.assertEqual(text.count("─" * 60), 3)
+        self.assertIn("Total cost:", text)
+        self.assertIn("WARNING: 1 question left no record: 13.", text)
+
+    def test_quiet_verbose_heartbeat_every_exit_1_and_display_guards(self) -> None:
+        import asyncio
+        import logging
+        import threading
+
+        from forecast_log import ForecastLogStore, LogEvent
+        from forecast_log.records import SCHEMA_VERSION
+
+        # 1. Quiet vs Verbose logging and technical details
+        for flag_verbose in (False, True):
+            with self.subTest(verbose=flag_verbose):
+                sub_log_dir = self.tmp_path / f"log_v_{flag_verbose}"
+                sub_store = ForecastLogStore(sub_log_dir)
+
+                class _LoggingBot:
+                    log_failures = 0
+                    last_run_id = "run-qv"
+                    money_alarms: tuple[Any, ...] = ()
+                    _store = sub_store
+
+                    async def forecast_on_tournament(self, *args: Any, **kwargs: Any) -> list[Any]:
+                        logging.getLogger("test.quiet_verbose").info("INFO_LINE_MARKER")
+                        logging.getLogger("test.quiet_verbose").warning("WARN_LINE_MARKER")
+                        self._store.append_event(
+                            LogEvent(
+                                schema_version=SCHEMA_VERSION,
+                                event="run_started",
+                                run_id="run-qv",
+                                at="2027-01-01T00:00:00+00:00",
+                                question_id=None,
+                                data={"question_ids": [], "skipped_question_ids": []},
+                            )
+                        )
+                        return []
+
+                argv = ["--mode", "test_questions"]
+                if flag_verbose:
+                    argv.append("--verbose")
+                out, err = io.StringIO(), io.StringIO()
+                with (
+                    patch.dict(os.environ, self.valid_env, clear=True),
+                    patch("bot_runtime.bot.build_bot", return_value=_LoggingBot()),
+                    redirect_stdout(out),
+                    redirect_stderr(err),
+                ):
+                    code = run_bot.main(
+                        argv,
+                        log_dir=sub_log_dir,
+                        lock_path=self.lock_path,
+                        load_dotenv_file=False,
+                    )
+                self.assertEqual(code, 0)
+                self.assertIn("WARN_LINE_MARKER", err.getvalue())
+                if flag_verbose:
+                    self.assertIn("INFO_LINE_MARKER", err.getvalue())
+                    self.assertIn("TECHNICAL DETAILS", out.getvalue())
+                    self.assertIn("Summary:", out.getvalue())
+                else:
+                    self.assertNotIn("INFO_LINE_MARKER", err.getvalue())
+                    self.assertNotIn("Summary:", out.getvalue())
+                    self.assertIn(
+                        "Add --verbose for the technical lines.",
+                        " ".join(out.getvalue().split()),
+                    )
+
+        # 2. Sign of life heartbeat (normal slow run + raising run -> no lingering thread)
+        for should_raise in (False, True):
+            with self.subTest(hb_raise=should_raise):
+                hb_dir = self.tmp_path / f"log_hb_{should_raise}"
+
+                class _SlowBot:
+                    log_failures = 0
+                    last_run_id = "run-hb"
+                    money_alarms: tuple[Any, ...] = ()
+                    _should_raise = should_raise
+
+                    async def forecast_on_tournament(self, *args: Any, **kwargs: Any) -> list[Any]:
+                        await asyncio.sleep(0.05)
+                        if self._should_raise:
+                            raise RuntimeError("bot crashed")
+                        return []
+
+                out_hb, err_hb = io.StringIO(), io.StringIO()
+                with (
+                    patch.dict(os.environ, self.valid_env, clear=True),
+                    patch("bot_runtime.bot.build_bot", return_value=_SlowBot()),
+                    redirect_stdout(out_hb),
+                    redirect_stderr(err_hb),
+                ):
+                    code_hb = run_bot.main(
+                        ["--mode", "test_questions"],
+                        log_dir=hb_dir,
+                        lock_path=self.lock_path,
+                        load_dotenv_file=False,
+                        heartbeat_interval_s=0.01,
+                    )
+                self.assertEqual(code_hb, 1 if should_raise else 0)
+                self.assertIn("Still running:", err_hb.getvalue())
+                if should_raise:
+                    self.assertIn("Run ID: run-hb", err_hb.getvalue())
+                alive_hb = [t for t in threading.enumerate() if t.name == "run-bot-heartbeat"]
+                self.assertEqual(alive_hb, [])
+
+        # 3. Every cause of exit 1 has a line in the report AND prints technical details
+        for cause in ("failed_q", "log_fail", "bot_alarm", "event_alarm"):
+            with self.subTest(exit1_cause=cause):
+                c_dir = self.tmp_path / f"log_c_{cause}"
+                c_store = ForecastLogStore(c_dir)
+
+                class _CauseBot:
+                    log_failures = 2 if cause == "log_fail" else 0
+                    last_run_id = f"run-{cause}"
+                    money_alarms = (
+                        ({"model": "free-m", "usd": 0.002},) if cause == "bot_alarm" else ()
+                    )
+                    _store = c_store
+                    _cause = cause
+
+                    async def forecast_on_tournament(self, *args: Any, **kwargs: Any) -> list[Any]:
+                        self._store.append_event(
+                            LogEvent(
+                                schema_version=SCHEMA_VERSION,
+                                event="run_started",
+                                run_id=f"run-{self._cause}",
+                                at="2027-01-01T00:00:00+00:00",
+                                question_id=None,
+                                data={"question_ids": [99], "skipped_question_ids": []},
+                            )
+                        )
+                        if self._cause == "event_alarm":
+                            self._store.append_event(
+                                LogEvent(
+                                    schema_version=SCHEMA_VERSION,
+                                    event="money_alarm",
+                                    run_id=f"run-{self._cause}",
+                                    at="2027-01-01T00:00:01+00:00",
+                                    question_id=99,
+                                    data={"model": "ev-m", "usd": 0.005},
+                                )
+                            )
+                        return [RuntimeError("q fail")] if self._cause == "failed_q" else ["ok"]
+
+                out_c, err_c = io.StringIO(), io.StringIO()
+                with (
+                    patch.dict(os.environ, self.valid_env, clear=True),
+                    patch("bot_runtime.bot.build_bot", return_value=_CauseBot()),
+                    redirect_stdout(out_c),
+                    redirect_stderr(err_c),
+                ):
+                    code_c = run_bot.main(
+                        ["--mode", "test_questions"],
+                        log_dir=c_dir,
+                        lock_path=self.lock_path,
+                        load_dotenv_file=False,
+                    )
+                self.assertEqual(code_c, 1)
+                text_c = out_c.getvalue()
+                self.assertIn("TECHNICAL DETAILS", text_c)
+                if cause == "failed_q":
+                    self.assertIn("1 failed", text_c)
+                elif cause == "log_fail":
+                    self.assertIn("WARNING: 2 log writes failed", text_c)
+                elif cause == "bot_alarm":
+                    self.assertIn("MONEY ALARM: free-m: $0.002000.", text_c)
+                elif cause == "event_alarm":
+                    self.assertIn("MONEY ALARM: ev-m: $0.005000.", text_c)
+
+        # 4. Display failure in store.read_forecasts keeps exit code, prints Run ID and money alarm
+        df_dir = self.tmp_path / "log_disp_fail"
+
+        class _AlarmOnlyBot:
+            log_failures = 0
+            last_run_id = "run-df"
+            money_alarms = ({"model": "paid-leak", "usd": 0.003},)
+
+            async def forecast_on_tournament(self, *args: Any, **kwargs: Any) -> list[Any]:
+                return []
+
+        out_df, err_df = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, self.valid_env, clear=True),
+            patch("bot_runtime.bot.build_bot", return_value=_AlarmOnlyBot()),
+            patch(
+                "forecast_log.ForecastLogStore.read_forecasts",
+                side_effect=RuntimeError("corrupt store"),
+            ),
+            redirect_stdout(out_df),
+            redirect_stderr(err_df),
+        ):
+            code_df = run_bot.main(
+                ["--mode", "test_questions"],
+                log_dir=df_dir,
+                lock_path=self.lock_path,
+                load_dotenv_file=False,
+            )
+        self.assertEqual(code_df, 1)
+        self.assertIn("Run ID: run-df", out_df.getvalue())
+        self.assertIn("MONEY ALARM: paid-leak: $0.003000.", out_df.getvalue())
+
+        # 5. Each inner display block patched to raise degrades cleanly without exception
+        from forecast_log import ForecastRecord
+
+        b_store = ForecastLogStore(self.tmp_path / "log_blocks")
+        b_store.append_forecast(
+            ForecastRecord(
+                schema_version=SCHEMA_VERSION,
+                record_id="rec-b",
+                run_id="run-b",
+                variant="agent-free",
+                account="main",
+                config_hash="0123456789ab",
+                source_hash="fedcba987654",
+                question_id=1,
+                post_id=2,
+                question_type="binary",
+                question={"title": "Q1"},
+                already_forecasted=False,
+                started_at="2027-01-01T00:00:00+00:00",
+                predicted_at="2027-01-01T00:00:10+00:00",
+                finished_at="2027-01-01T00:00:12+00:00",
+                status="ok",
+                error=None,
+                research=[],
+                members=[],
+                members_configured=1,
+                members_used=1,
+                aggregation="single",
+                payload={"probability_yes": 0.5},
+                payload_problems=[],
+                publish=False,
+                submit_status="dry_run",
+                submitted_at=None,
+                submit_error=None,
+                comment_status="dry_run",
+                cost_usd=0.0,
+                llm_calls=None,
+            )
+        )
+        from forecast_log.store import redact
+
+        for target_fn, fallback_text in (
+            ("forecast_log.describe_forecast", "FORECAST: could not be shown"),
+            ("forecast_log.describe_reasoning", "REASONING: not available"),
+            ("forecast_log.describe_checks", "CHECKS: not available"),
+            ("forecast_log.describe_run", "Run run-b"),
+        ):
+            with self.subTest(broken=target_fn):
+                buf = io.StringIO()
+                with (
+                    patch(target_fn, side_effect=RuntimeError("display boom")),
+                    redirect_stdout(buf),
+                ):
+                    run_bot._print_summary(
+                        store=b_store,
+                        run_id="run-b",
+                        reports=["ok"],
+                        redact_fn=redact,
+                        profile_name="agent-free",
+                    )
+                self.assertIn(fallback_text, buf.getvalue())
 
 
 if __name__ == "__main__":

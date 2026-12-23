@@ -5,12 +5,20 @@ dataclasses and payload validators (`records.py`), redacted JSONL and text
 storage (`store.py`), and bot/client/LLM recording hooks (`recorder.py`).
 """
 
+from forecast_log.checks import (
+    RunCounts,
+    describe_checks,
+    describe_run,
+    evidence_status,
+)
 from forecast_log.display import (
     RunTotals,
     clean_for_terminal,
     describe_forecast,
     describe_reasoning,
+    fit_lines,
     run_totals,
+    wrap_line,
 )
 from forecast_log.recorder import (
     ForecastLogMixin,
@@ -58,6 +66,7 @@ __all__ = [
     "RecordingLlm",
     "RecordingMetaculusClient",
     "ResearchEntry",
+    "RunCounts",
     "RunTotals",
     "UnsupportedSchemaError",
     "append_jsonl",
@@ -65,8 +74,12 @@ __all__ = [
     "config_hash",
     "current_question",
     "degraded_reasons",
+    "describe_checks",
     "describe_forecast",
     "describe_reasoning",
+    "describe_run",
+    "evidence_status",
+    "fit_lines",
     "member_value",
     "note_member_retry",
     "payload_problems",
@@ -79,4 +92,5 @@ __all__ = [
     "redact",
     "redact_json",
     "run_totals",
+    "wrap_line",
 ]
