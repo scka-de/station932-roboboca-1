@@ -825,6 +825,150 @@ class TestRunBotCli(unittest.TestCase):
         self.assertIn("Summary: profile=agent-free", out_tot.getvalue())
         self.assertIn(f"Run ID: {run_id}", out_tot.getvalue())
 
+    def test_terminal_agent_line_formats_auto_reason_kept_and_legacy_events(self) -> None:
+        from forecast_log import ForecastLogStore, LogEvent
+        from forecast_log.records import SCHEMA_VERSION
+        from forecast_log.store import redact
+
+        store = ForecastLogStore(self.log_dir)
+        run_id = "run-terminal-ev"
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="run_started",
+                run_id=run_id,
+                at="2027-01-01T00:00:00+00:00",
+                question_id=None,
+                data={"question_ids": [1, 2, 3, 4], "skipped_question_ids": []},
+            )
+        )
+        # 1. evidence_by="auto", unchecked=2
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="agent_finished",
+                run_id=run_id,
+                at="2027-01-01T00:01:00+00:00",
+                question_id=1,
+                data={
+                    "steps": 3,
+                    "searches": 1,
+                    "pages": 0,
+                    "outcomes": {"web_search": {"ok": 1}},
+                    "bad_replies": 0,
+                    "bad_answers": 0,
+                    "unchecked": 2,
+                    "evidence_by": "auto",
+                    "no_evidence_reason": None,
+                    "kept_answer": False,
+                    "forced_by": None,
+                    "evidence": True,
+                },
+            )
+        )
+        # 2. evidence_by="none" with reason="search_failed"
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="agent_finished",
+                run_id=run_id,
+                at="2027-01-01T00:02:00+00:00",
+                question_id=2,
+                data={
+                    "steps": 2,
+                    "searches": 1,
+                    "pages": 0,
+                    "outcomes": {"web_search": {"error": 1}},
+                    "bad_replies": 0,
+                    "bad_answers": 0,
+                    "unchecked": 1,
+                    "evidence_by": "none",
+                    "no_evidence_reason": "search_failed",
+                    "kept_answer": False,
+                    "forced_by": None,
+                    "evidence": False,
+                },
+            )
+        )
+        # 3. kept_answer=True with reason="ignored"
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="agent_finished",
+                run_id=run_id,
+                at="2027-01-01T00:03:00+00:00",
+                question_id=3,
+                data={
+                    "steps": 1,
+                    "searches": 0,
+                    "pages": 0,
+                    "outcomes": {},
+                    "bad_replies": 0,
+                    "bad_answers": 0,
+                    "unchecked": 1,
+                    "evidence_by": "none",
+                    "no_evidence_reason": "ignored",
+                    "kept_answer": True,
+                    "forced_by": None,
+                    "evidence": False,
+                },
+            )
+        )
+        # 4. Legacy event without new keys
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="agent_finished",
+                run_id=run_id,
+                at="2027-01-01T00:04:00+00:00",
+                question_id=4,
+                data={
+                    "steps": 4,
+                    "searches": 1,
+                    "pages": 1,
+                    "outcomes": {"open_page": {"ok": 1}},
+                    "bad_replies": 0,
+                    "forced_by": None,
+                    "evidence": True,
+                },
+            )
+        )
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_bot._print_summary(
+                store=store,
+                run_id=run_id,
+                reports=["ok"] * 4,
+                redact_fn=redact,
+                profile_name="agent-free",
+            )
+        text = out.getvalue()
+        self.assertIn(
+            "agent: steps=3 searches=1 pages=0 failed_tools=0 bad_replies=0 forced_by=none "
+            "evidence=auto bad_answers=0 unchecked=2",
+            text,
+        )
+        self.assertIn(
+            "agent: steps=2 searches=1 pages=0 failed_tools=1 bad_replies=0 forced_by=none "
+            "evidence=NO bad_answers=0 unchecked=1 reason=search_failed",
+            text,
+        )
+        self.assertIn(
+            "agent: steps=1 searches=0 pages=0 failed_tools=0 bad_replies=0 forced_by=none "
+            "evidence=NO bad_answers=0 unchecked=1 reason=ignored kept_answer=yes",
+            text,
+        )
+        self.assertIn(
+            "agent: steps=4 searches=1 pages=1 failed_tools=0 bad_replies=0 forced_by=none "
+            "evidence=yes bad_answers=0 unchecked=0",
+            text,
+        )
+        self.assertIn(
+            "Agent summary: runs=4 no_evidence=2 forced=0 auto_evidence=1 kept_answers=1",
+            text,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -240,6 +240,12 @@ class TestAgentBot(unittest.TestCase):
         async def scripted_model(
             *, model: str, messages: list[dict[str, str]], **kwargs: Any
         ) -> ModelResponse:
+            if len(messages) == 2:
+                return _make_response(
+                    json.dumps({"tool": "web_search", "args": {"query": "check facts"}}),
+                    model=model,
+                    cost=0.0,
+                )
             user_prompt = messages[1]["content"]
             if "Type: binary" in user_prompt:
                 reply = json.dumps(
@@ -392,8 +398,10 @@ class TestAgentBot(unittest.TestCase):
             reports = asyncio.run(bot.forecast_questions([_make_binary(2001, 3001)]))
 
         self.assertEqual(len(reports), 1)
-        self.assertEqual(len(seen_calls), 1)
-        self.assertEqual(seen_calls[0][0]["role"], "system")
+        # Turn 1 finishes without a lookup -> guard asks -> turn 2 finishes -> auto-search fails -> accepted
+        self.assertEqual(len(seen_calls), 2)
+        for call_msgs in seen_calls:
+            self.assertEqual(call_msgs[0]["role"], "system")
 
     def test_config_hash_changes_with_tools_and_limits_and_robobot_unchanged(self) -> None:
         meta_a = run_metadata(_BOOK, _AGENT_FREE)
@@ -533,12 +541,13 @@ class TestAgentBot(unittest.TestCase):
             run_label="test",
             make_toolbox=_make_fake_toolbox_factory(_AGENT_FREE_FAST),
         )
-        # First try: 3 bad replies -> AgentFailed; second try: valid finish -> ok
+        # First try: 3 bad replies -> AgentFailed; second try: lookup then valid finish -> ok
         replies = iter(
             [
                 "not json 1",
                 "not json 2",
                 "not json 3",
+                json.dumps({"tool": "web_search", "args": {"query": "verify"}}),
                 json.dumps(
                     {
                         "tool": "finish",
@@ -661,6 +670,70 @@ class TestAgentBot(unittest.TestCase):
         for budget in ask_budgets:
             self.assertLessEqual(budget, 700.0)
             self.assertGreater(budget, 650.0)
+
+    def test_kept_answer_saved_after_all_models_failed_without_retry(self) -> None:
+        import litellm
+
+        meta = run_metadata(_BOOK, _AGENT_FREE)
+        bot = build_agent_bot(
+            profile=_AGENT_FREE_FAST,
+            run_metadata=meta,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(_AGENT_FREE_FAST),
+        )
+        # Avoid outage-round delays by using a single non-round link
+        single_link = replace(_AGENT_FREE_FAST.forecast[0], attempts=1, retry_in_rounds=False)
+        prof_once = replace(_AGENT_FREE_FAST, forecast=(single_link,))
+        bot = build_agent_bot(
+            profile=prof_once,
+            run_metadata=meta,
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(prof_once),
+        )
+
+        reasoning = "Initial estimate from base rates before checking recent publications."
+        turn = {"n": 0}
+
+        async def finish_then_outage(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            turn["n"] += 1
+            if turn["n"] == 1:
+                return _make_response(
+                    json.dumps(
+                        {"tool": "finish", "args": {"reasoning": reasoning, "probability": 0.04}}
+                    ),
+                    model=model,
+                    cost=0.0,
+                )
+            err = litellm.ServiceUnavailableError(
+                message="high demand", model=model, llm_provider="gemini"
+            )
+            err.status_code = 503
+            raise err
+
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=finish_then_outage
+        ):
+            reports = asyncio.run(bot.forecast_questions([_make_binary(2040, 3040)]))
+
+        self.assertEqual(len(reports), 1)
+        records = self.store.read_forecasts().records
+        self.assertEqual(len(records), 1)
+        rec = records[0]
+        self.assertEqual(rec.status, "ok")
+        self.assertEqual(rec.payload, {"probability_yes": 0.04})
+        finished = [e for e in self.store.read_events().records if e.event == "agent_finished"]
+        self.assertEqual(len(finished), 1)
+        self.assertTrue(finished[0].data["kept_answer"])
 
 
 if __name__ == "__main__":

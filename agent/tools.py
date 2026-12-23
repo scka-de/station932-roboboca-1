@@ -51,7 +51,7 @@ class Tool:
 
 @dataclass(frozen=True)
 class ToolUsage:
-    """Snapshot of search/page counters, remaining quotas, outcome counts, and evidence flag."""
+    """Snapshot of search/page counters, remaining quotas, outcome counts, and lookup stats."""
 
     searches: int
     pages: int
@@ -59,6 +59,8 @@ class ToolUsage:
     pages_left: int
     outcomes: dict[str, dict[str, int]]
     evidence: bool
+    lookups_tried: int = 0
+    lookups_useful: int = 0
 
 
 def _truncate_result(text: str, max_chars: int) -> str:
@@ -142,7 +144,12 @@ class Toolbox:
         self._limits = limits
         self._counters = counters if counters is not None else {"searches": 0, "pages": 0}
         self._outcomes: dict[str, dict[str, int]] = {}
-        self._evidence = False
+        self._lookups_tried = 0
+        self._lookups_useful = 0
+
+    def has(self, name: str) -> bool:
+        """Return True when a tool with `name` is available in this run."""
+        return name in self._tools
 
     def describe(self) -> str:
         """Return compact tool documentation for the system prompt (at most 4,000 characters)."""
@@ -166,19 +173,23 @@ class Toolbox:
             searches_left=max(0, self._limits.max_searches - searches),
             pages_left=max(0, self._limits.max_pages - pages),
             outcomes={k: dict(v) for k, v in self._outcomes.items()},
-            evidence=self._evidence,
+            evidence=self._lookups_useful > 0,
+            lookups_tried=self._lookups_tried,
+            lookups_useful=self._lookups_useful,
         )
 
     def _record(self, name: str, status: str, log: Mapping[str, Any] | None = None) -> None:
         bucket = self._outcomes.setdefault(name, {})
         bucket[status] = bucket.get(status, 0) + 1
-        if status == "ok" and name in _EVIDENCE_TOOLS:
-            if name == "web_search":
-                hits = log.get("hits") if isinstance(log, Mapping) else None
-                if isinstance(hits, list) and len(hits) > 0:
-                    self._evidence = True
-            else:
-                self._evidence = True
+        if name in self._tools and name in _EVIDENCE_TOOLS:
+            self._lookups_tried += 1
+            if status == "ok":
+                if name == "web_search":
+                    hits = log.get("hits") if isinstance(log, Mapping) else None
+                    if isinstance(hits, list) and len(hits) > 0:
+                        self._lookups_useful += 1
+                else:
+                    self._lookups_useful += 1
 
     async def call(
         self,

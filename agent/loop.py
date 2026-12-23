@@ -28,8 +28,9 @@ from forecasting_tools.data_models.questions import (
 from agent.answer import Answer, AnswerError, answer_format, read_answer
 from agent.limits import FINISH_RESERVE_S, AgentLimits
 from agent.protocol import BadAction, parse_action
-from agent.tools import Toolbox, ToolUsage
+from agent.tools import Toolbox, ToolResult, ToolUsage
 from agent.web import AccessRules
+from forecast_log.records import member_value
 
 _MAX_CRITERIA_CHARS = 5000
 _MAX_FINE_PRINT_CHARS = 2500
@@ -40,8 +41,21 @@ _MAX_CONSECUTIVE_BAD_REPLIES = 3
 _MAX_TOOL_TIMEOUT_S = 45.0
 _MAX_LOG_ARG_CHARS = 300
 _MAX_LOG_ERROR_CHARS = 300
+_CHECK_TIME_MARGIN_S = 120.0
+_MAX_AUTO_QUERY_CHARS = 300
+_LOOKUP_TOOLS: tuple[str, ...] = ("web_search", "open_page", "fred_series")
 _CLOSING_TAG_RE = re.compile(r"</tool_result", flags=re.IGNORECASE)
 _LAST_REPLY_TEXT = "This is your last reply. Use finish now with your best forecast."
+_ASK_CHECK_TEXT = (
+    "Not accepted yet: you have not looked anything up, and your memory may be out of date. "
+    "Pick the fact your forecast depends on most that could have changed, and check it now "
+    "with one search, page or data tool. Then finish again, with the same forecast if the "
+    "fact holds or a corrected one if it does not."
+)
+_AUTO_SEARCH_NOTE = (
+    "You had not checked anything, so this search was made for you. It may be irrelevant. "
+    "Compare it with what you remembered, look further if you need to, then finish."
+)
 
 
 class AgentFailed(RuntimeError):
@@ -357,7 +371,14 @@ async def run_agent(
     step = 0
     bad_replies = 0
     bad_answers = 0
+    unchecked = 0
     consecutive_bad = 0
+    asked_to_check = False
+    auto_searched = False
+    auto_search_useful = 0
+    kept_answer: Answer | None = None
+    kept_answer_used = False
+    no_evidence_reason: str | None = None
     forced_by: str | None = None
     forced_extra_used = False
     finished_ok = False
@@ -390,6 +411,42 @@ async def run_agent(
                 "log": log,
             },
         )
+
+    def _process_tool_result(
+        tool_name: str,
+        res: ToolResult,
+        *,
+        extra_note: str | None = None,
+        append_message: bool = True,
+    ) -> tuple[str, str | None]:
+        """Clean, archive, track hosts, and optionally append one wrapped `<tool_result>` message."""
+        scrubbed_text = _break_closing_tags(clean(res.text))
+        text_sha: str | None = None
+        if res.keep_text and res.status == "ok" and scrubbed_text:
+            text_sha = archive(scrubbed_text)
+
+        if tool_name == "open_page" and res.status == "ok":
+            final_url = res.log.get("final_url")
+            if isinstance(final_url, str):
+                host = (urllib.parse.urlsplit(final_url).hostname or "").lower().rstrip(".")
+                if host and host not in ok_hosts:
+                    ok_hosts.append(host)
+
+        if append_message:
+            usage_now = toolbox.usage()
+            replies_left = max(0, limits.max_steps - step)
+            result_content = (
+                f'<tool_result tool="{tool_name}" status="{res.status}">\n'
+                f"{scrubbed_text}\n"
+                f"</tool_result>\n"
+                f"Left: {replies_left} replies, {usage_now.searches_left} searches, {usage_now.pages_left} pages."
+            )
+            if extra_note:
+                result_content = f"{result_content}\n{extra_note}"
+            messages.append({"role": "user", "content": result_content})
+            result_msg_indices.append(len(messages) - 1)
+
+        return scrubbed_text, text_sha
 
     try:
         while True:
@@ -510,13 +567,118 @@ async def run_agent(
                             }
                         )
                     else:
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": f"Invalid answer: {err_msg}. Fix the answer and call finish again.",
-                            }
-                        )
+                        usage_now = toolbox.usage()
+                        has_lookup = any(toolbox.has(t) for t in _LOOKUP_TOOLS)
+                        if (
+                            not usage_now.evidence
+                            and usage_now.lookups_tried == 0
+                            and has_lookup
+                            and not asked_to_check
+                        ):
+                            asked_to_check = True
+                            reply_msg = (
+                                f"Invalid answer: {err_msg}. Fix the answer and call finish again."
+                                f"\n{_ASK_CHECK_TEXT}"
+                            )
+                        else:
+                            reply_msg = (
+                                f"Invalid answer: {err_msg}. Fix the answer and call finish again."
+                            )
+                        messages.append({"role": "user", "content": reply_msg})
                     continue
+
+                usage_now = toolbox.usage()
+                has_lookup = any(toolbox.has(t) for t in _LOOKUP_TOOLS)
+                if usage_now.evidence:
+                    no_evidence_reason = None
+                elif forced_by is not None:
+                    no_evidence_reason = "forced"
+                elif not has_lookup:
+                    no_evidence_reason = "no_tool"
+                elif time_left() <= FINISH_RESERVE_S + _CHECK_TIME_MARGIN_S:
+                    no_evidence_reason = "no_time"
+                elif (
+                    not asked_to_check
+                    and usage_now.lookups_tried == 0
+                    and step <= limits.max_steps - 2
+                ):
+                    asked_to_check = True
+                    kept_answer = answer
+                    unchecked += 1
+                    _emit_step(
+                        tool="finish",
+                        args={},
+                        status="unchecked",
+                        seconds=0.0,
+                        ask_seconds=ask_seconds,
+                        chars=len(answer.reasoning),
+                        text_sha256=None,
+                        log={"value": member_value(answer.prediction)},
+                    )
+                    messages.append({"role": "user", "content": _ASK_CHECK_TEXT})
+                    continue
+                elif toolbox.has("web_search") and not auto_searched:
+                    auto_searched = True
+                    kept_answer = answer
+                    query = question.question_text[:_MAX_AUTO_QUERY_CHARS]
+                    useful_before = usage_now.lookups_useful
+                    tool_t0 = clock()
+                    tool_timeout = min(_MAX_TOOL_TIMEOUT_S, max(0.001, time_left()))
+                    res = await toolbox.call("web_search", {"query": query}, timeout_s=tool_timeout)
+                    tool_seconds = max(0.0, clock() - tool_t0)
+                    useful_after = toolbox.usage().lookups_useful
+                    brought_evidence = useful_after > useful_before
+
+                    step_log: dict[str, Any] = {
+                        "value": member_value(answer.prediction),
+                        "auto_search": res.status,
+                        "query": clean(query),
+                        "hits": res.log.get("hits", []),
+                    }
+                    if "error" in res.log:
+                        step_log["error"] = res.log["error"]
+
+                    if brought_evidence:
+                        auto_search_useful = useful_after - useful_before
+                        unchecked += 1
+                        scrubbed_text, text_sha = _process_tool_result(
+                            "web_search",
+                            res,
+                            extra_note=_AUTO_SEARCH_NOTE,
+                            append_message=True,
+                        )
+                        _emit_step(
+                            tool="finish",
+                            args={},
+                            status="unchecked",
+                            seconds=tool_seconds,
+                            ask_seconds=ask_seconds,
+                            chars=len(scrubbed_text),
+                            text_sha256=text_sha,
+                            log=step_log,
+                        )
+                        continue
+
+                    scrubbed_text, text_sha = _process_tool_result(
+                        "web_search",
+                        res,
+                        append_message=False,
+                    )
+                    no_evidence_reason = "search_failed"
+                    _emit_step(
+                        tool="finish",
+                        args={},
+                        status="ok",
+                        seconds=tool_seconds,
+                        ask_seconds=ask_seconds,
+                        chars=len(scrubbed_text),
+                        text_sha256=text_sha,
+                        log=step_log,
+                    )
+                    finished_ok = True
+                    return AgentRun(answer=answer, usage=toolbox.usage(), hosts=tuple(ok_hosts))
+                else:
+                    no_evidence_reason = "ignored"
 
                 _emit_step(
                     tool="finish",
@@ -559,28 +721,7 @@ async def run_agent(
             res = await toolbox.call(action.tool, action.args, timeout_s=tool_timeout)
             tool_seconds = max(0.0, clock() - tool_t0)
 
-            scrubbed_text = _break_closing_tags(clean(res.text))
-            text_sha: str | None = None
-            if res.keep_text and res.status == "ok" and scrubbed_text:
-                text_sha = archive(scrubbed_text)
-
-            if action.tool == "open_page" and res.status == "ok":
-                final_url = res.log.get("final_url")
-                if isinstance(final_url, str):
-                    host = (urllib.parse.urlsplit(final_url).hostname or "").lower().rstrip(".")
-                    if host and host not in ok_hosts:
-                        ok_hosts.append(host)
-
-            usage_now = toolbox.usage()
-            replies_left = max(0, limits.max_steps - step)
-            result_content = (
-                f'<tool_result tool="{action.tool}" status="{res.status}">\n'
-                f"{scrubbed_text}\n"
-                f"</tool_result>\n"
-                f"Left: {replies_left} replies, {usage_now.searches_left} searches, {usage_now.pages_left} pages."
-            )
-            messages.append({"role": "user", "content": result_content})
-            result_msg_indices.append(len(messages) - 1)
+            scrubbed_text, text_sha = _process_tool_result(action.tool, res)
 
             _emit_step(
                 tool=action.tool,
@@ -592,12 +733,32 @@ async def run_agent(
                 text_sha256=text_sha,
                 log=res.log,
             )
+    except Exception as exc:
+        err_text = clean(f"{type(exc).__name__}: {exc}")
+        finished_error = err_text[:_MAX_LOG_ERROR_CHARS]
+        if kept_answer is not None:
+            kept_answer_used = True
+            finished_ok = True
+            usage_now = toolbox.usage()
+            if usage_now.lookups_useful == 0:
+                no_evidence_reason = "search_failed" if usage_now.lookups_tried > 0 else "ignored"
+            else:
+                no_evidence_reason = None
+            return AgentRun(answer=kept_answer, usage=usage_now, hosts=tuple(ok_hosts))
+        raise
     except BaseException as exc:
         err_text = clean(f"{type(exc).__name__}: {exc}")
         finished_error = err_text[:_MAX_LOG_ERROR_CHARS]
         raise
     finally:
         usage_final = toolbox.usage()
+        if usage_final.lookups_useful == 0:
+            evidence_by = "none"
+        elif usage_final.lookups_useful == auto_search_useful:
+            evidence_by = "auto"
+        else:
+            evidence_by = "model"
+        final_reason = no_evidence_reason if (finished_ok and evidence_by == "none") else None
         record(
             "agent_finished",
             {
@@ -606,6 +767,10 @@ async def run_agent(
                 "steps": step,
                 "bad_replies": bad_replies,
                 "bad_answers": bad_answers,
+                "unchecked": unchecked,
+                "evidence_by": evidence_by,
+                "no_evidence_reason": final_reason,
+                "kept_answer": kept_answer_used,
                 "forced_by": forced_by,
                 "searches": usage_final.searches,
                 "pages": usage_final.pages,

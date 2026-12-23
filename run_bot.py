@@ -167,13 +167,29 @@ def _format_agent_finished_line(data: Mapping[str, Any]) -> str:
                     if status != "ok" and isinstance(count, int):
                         failed_tools += count
     forced = data.get("forced_by") or "none"
-    evidence = "yes" if data.get("evidence") else "NO"
-    return (
+    evidence_by = data.get("evidence_by")
+    if evidence_by == "model":
+        evidence = "yes"
+    elif evidence_by == "auto":
+        evidence = "auto"
+    elif evidence_by == "none":
+        evidence = "NO"
+    else:
+        evidence = "yes" if data.get("evidence") else "NO"
+
+    line = (
         f"agent: steps={data.get('steps', 0)} searches={data.get('searches', 0)} "
         f"pages={data.get('pages', 0)} failed_tools={failed_tools} "
         f"bad_replies={data.get('bad_replies', 0)} forced_by={forced} "
-        f"evidence={evidence} bad_answers={data.get('bad_answers', 0)}"
+        f"evidence={evidence} bad_answers={data.get('bad_answers', 0)} "
+        f"unchecked={data.get('unchecked', 0)}"
     )
+    reason = data.get("no_evidence_reason")
+    if reason:
+        line += f" reason={reason}"
+    if data.get("kept_answer"):
+        line += " kept_answer=yes"
+    return line
 
 
 def _print_summary(
@@ -311,10 +327,13 @@ def _print_summary(
     if agent_finished_events:
         no_evidence = sum(1 for e in agent_finished_events if not e.data.get("evidence"))
         forced_count = sum(1 for e in agent_finished_events if e.data.get("forced_by"))
+        auto_evidence = sum(1 for e in agent_finished_events if e.data.get("evidence_by") == "auto")
+        kept_answers = sum(1 for e in agent_finished_events if e.data.get("kept_answer"))
         print(
             redact_fn(
                 f"Agent summary: runs={len(agent_finished_events)} "
-                f"no_evidence={no_evidence} forced={forced_count}"
+                f"no_evidence={no_evidence} forced={forced_count} "
+                f"auto_evidence={auto_evidence} kept_answers={kept_answers}"
             )
         )
     print(f"Forecast log: {store.forecasts_path}")

@@ -411,6 +411,47 @@ class TestTools(unittest.TestCase):
         )
         self.assertNotIn("Few independent past windows", r_f10.text)
 
+    def test_has_and_lookup_counters(self) -> None:
+        tb = build_toolbox(
+            ("web_search", "open_page", "calc"),
+            self._limits(),
+            read_page=lambda u: (_ for _ in ()).throw(PageRefused("blocked", reason="robots")),
+            search=lambda q, recent_days=None: (
+                []
+                if q == "empty"
+                else [SearchHit(title="Hit", url="https://e.org/1", published=None, snippet="S")]
+            ),
+            fred=None,
+        )
+        self.assertTrue(tb.has("web_search"))
+        self.assertTrue(tb.has("open_page"))
+        self.assertTrue(tb.has("summarize_values"))
+        self.assertFalse(tb.has("fred_series"))
+        self.assertFalse(tb.has("missing_tool"))
+
+        # Calc tool does not count as a lookup
+        asyncio.run(tb.call("summarize_values", {"values": [1, 2, 3, 4, 5]}, timeout_s=5.0))
+        u0 = tb.usage()
+        self.assertEqual(u0.lookups_tried, 0)
+        self.assertEqual(u0.lookups_useful, 0)
+        self.assertFalse(u0.evidence)
+
+        # Empty search and refused page count as tried, not useful
+        asyncio.run(tb.call("web_search", {"query": "empty"}, timeout_s=5.0))
+        asyncio.run(tb.call("open_page", {"url": "https://e.org/a"}, timeout_s=5.0))
+        asyncio.run(tb.call("web_search", {}, timeout_s=5.0))
+        u1 = tb.usage()
+        self.assertEqual(u1.lookups_tried, 3)
+        self.assertEqual(u1.lookups_useful, 0)
+        self.assertFalse(u1.evidence)
+
+        # Search with results counts as tried and useful
+        asyncio.run(tb.call("web_search", {"query": "news"}, timeout_s=5.0))
+        u2 = tb.usage()
+        self.assertEqual(u2.lookups_tried, 4)
+        self.assertEqual(u2.lookups_useful, 1)
+        self.assertTrue(u2.evidence)
+
 
 if __name__ == "__main__":
     unittest.main()
