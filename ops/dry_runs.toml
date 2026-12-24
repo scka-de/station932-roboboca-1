@@ -1,0 +1,11 @@
+posts = [43324, 46224, 46223, 47238, 47237, 45517, 47236]  # date, numeric, multiple choice, discrete, numeric, discrete, yes/no
+
+[pairs.nemotron]
+without = "agent-nemotron-super"
+with = "agent-nemotron-early"
+openrouter = true
+
+[pairs.gemma]
+without = "agent-free"
+with = "agent-free-early"
+openrouter = false

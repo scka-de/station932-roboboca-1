@@ -18,6 +18,7 @@ from pathlib import Path
 import dotenv
 from forecasting_tools.helpers.metaculus_client import MetaculusClient
 
+from evaluation.agent_runs import agent_report, load_runs
 from evaluation.coverage import (
     CoverageError,
     check_coverage,
@@ -33,6 +34,7 @@ from forecast_log.store import ForecastLogStore, ReadResult, append_jsonl, read_
 
 DEFAULT_LOG_DIR = Path("benchmarks/forecast_log")
 DEFAULT_LOOKS_PATH = Path("benchmarks/comparisons/looks.jsonl")
+DEFAULT_DRY_RUNS_DIR = Path("benchmarks/dry_runs")
 
 
 def _warn_read_issues(path: Path, result: ReadResult) -> None:
@@ -79,6 +81,9 @@ def _build_parser() -> argparse.ArgumentParser:
     cov_p.add_argument("--since", type=str, required=True)
     cov_p.add_argument("--tournament", type=str, default="bot-testing-area")
     cov_p.add_argument("--known", type=Path, default=None)
+
+    agents_p = subparsers.add_parser("agents", help="Summarize paired agent dry runs")
+    agents_p.add_argument("--dir", type=Path, default=DEFAULT_DRY_RUNS_DIR)
 
     return parser
 
@@ -265,8 +270,15 @@ def _run_coverage(args: argparse.Namespace) -> int:
         return 2
 
 
+def _run_agents(args: argparse.Namespace) -> int:
+    """Execute the `agents` subcommand over paired dry-run folders and return exit code 0."""
+    runs = load_runs(args.dir)
+    print(agent_report(runs))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Parse CLI arguments (`fetch`, `score`, `profiles`, or `coverage`), run, and return an exit code.
+    """Parse CLI arguments (`fetch`, `score`, `profiles`, `coverage`, or `agents`), run, and return an exit code.
 
     Returns 0 on success, 1 on missing token, I/O error, per-post fetch errors,
     or coverage needing attention, and 2 on invalid CLI flags or coverage check
@@ -287,6 +299,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_profiles(args)
     if args.command == "coverage":
         return _run_coverage(args)
+    if args.command == "agents":
+        return _run_agents(args)
     return 2
 
 
