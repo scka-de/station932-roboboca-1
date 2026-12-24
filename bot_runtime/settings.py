@@ -18,7 +18,8 @@ class ModelLink:
     Groups a model identifier with its timeout, retry count, rate-limit
     settings, access tier, and request options so `ModelPool` and
     `ResilientLlm` can pace and invoke models without hard-coding provider
-    rules.
+    rules. `retry_in_rounds` marks links retried in outage rounds and also
+    decides which leading free links take turns when turn-taking is enabled.
     """
 
     model: str

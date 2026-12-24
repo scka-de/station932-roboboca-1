@@ -395,6 +395,27 @@ class TestChecks(unittest.TestCase):
                 "  Confidence     unknown: no price for this question (no class); second model did not answer",
             ),
             (
+                {"level": "unknown", "reason": "not_asked"},
+                "  Confidence     unknown: this profile does not ask for a price",
+            ),
+            (
+                {
+                    "level": "unknown",
+                    "reason": "not_asked",
+                    "agent_value": 0.45,
+                    "second": {"value": 0.38},
+                },
+                "  Confidence     unknown: this profile does not ask for a price; second model 38%, agent 45%",
+            ),
+            (
+                {
+                    "level": "unknown",
+                    "reason": "not_asked",
+                    "second": {"value": None, "error": "TimeoutError"},
+                },
+                "  Confidence     unknown: this profile does not ask for a price; second model did not answer",
+            ),
+            (
                 {"level": "unknown", "reason": "question_type"},
                 "  Confidence     unknown: not measured for this question type",
             ),

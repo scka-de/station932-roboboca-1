@@ -21,7 +21,7 @@ timeout_s = 120
 attempts = 3
 min_interval_s = 2.2
 tokens_per_minute = 14400   # leave out when there is no such limit
-retry_in_rounds = true
+retry_in_rounds = true      # retried in outage rounds; also marks leading free links that take turns
 
 [models.gemma-26b]
 model = "gemini/gemma-4-26b-a4b-it"
@@ -259,6 +259,36 @@ researcher = "no_research"
 members = 1
 forecast_temperature = 0.3
 tools = ["fred", "open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+second_opinion = "gemini-36-flash"
+
+[profiles.agent-nemotron-methods]
+description = "agent-nemotron-super with one method per kind of question. Shares the 50 free OpenRouter calls a day. Dry run only."
+engine = "agent"
+forecast = ["nemotron-super-or", "nemotron-lightning-or"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+method = "by_class"
+
+[profiles.agent-nemotron-second]
+description = "agent-nemotron-super plus one opinion of Gemini 3.6 Flash on yes/no questions, at most 20 a day. Shares the 50 free OpenRouter calls a day. Dry run only, not for the bench."
+engine = "agent"
+forecast = ["nemotron-super-or", "nemotron-lightning-or"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["open_page", "web_search", "calc"]
 max_steps = 12
 max_searches = 4
 max_pages = 6

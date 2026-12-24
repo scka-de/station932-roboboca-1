@@ -25,7 +25,7 @@ from agent.fred import FredSeries
 from agent.search import SearchHit
 from agent.tools import Toolbox, build_toolbox
 from agent.web import Page
-from bot_runtime.agent_bot import AGENT_DIR, AgentBot, build_agent_bot
+from bot_runtime.agent_bot import AGENT_DIR, AgentBot, _agent_sources, build_agent_bot
 from bot_runtime.bot import RoboBot, build_bot
 from bot_runtime.profiles import Profile, load_profiles, required_members, run_metadata
 from forecast_log import ForecastLogStore, config_hash
@@ -1071,6 +1071,359 @@ class TestAgentBot(unittest.TestCase):
         self.assertEqual(so_calls["n"], 2)
         self.assertAlmostEqual(float(cond_reports[0].prediction.prediction_yes), 0.40, places=6)
         self.assertAlmostEqual(float(cond_reports[0].prediction.prediction_no), 0.50, places=6)
+
+    def test_agent_default_takes_turns_while_second_opinion_and_baseline_do_not(self) -> None:
+        prof_second = _BOOK.profiles["agent-free-second"]
+        agent_bot = build_bot(
+            profile=prof_second,
+            run_metadata=run_metadata(_BOOK, prof_second),
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+        )
+        self.assertIsInstance(agent_bot, AgentBot)
+        assert isinstance(agent_bot, AgentBot)
+        self.assertTrue(agent_bot.get_llm("default", "llm").take_turns)
+        self.assertIsNotNone(agent_bot._second_opinion_llm)
+        self.assertFalse(agent_bot._second_opinion_llm.take_turns)
+
+        robo_bot = build_bot(
+            profile=_TEMPLATE_DEFAULT,
+            run_metadata=run_metadata(_BOOK, _TEMPLATE_DEFAULT),
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+        )
+        self.assertIsInstance(robo_bot, RoboBot)
+        self.assertFalse(robo_bot.get_llm("default", "llm").take_turns)
+        self.assertFalse(robo_bot.get_llm("parser", "llm").take_turns)
+
+    def test_log_config_options_and_methods_source_file(self) -> None:
+        base_bot = build_agent_bot(
+            profile=_AGENT_FREE,
+            run_metadata=run_metadata(_BOOK, _AGENT_FREE),
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(_AGENT_FREE),
+        )
+        base_cfg = base_bot._build_log_config()
+        self.assertNotIn("method", base_cfg)
+        self.assertNotIn("second_opinion", base_cfg)
+
+        prof_m = _BOOK.profiles["agent-free-methods"]
+        methods_bot = build_agent_bot(
+            profile=prof_m,
+            run_metadata=run_metadata(_BOOK, prof_m),
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(prof_m),
+        )
+        methods_cfg = methods_bot._build_log_config()
+        self.assertEqual(methods_cfg.get("method"), "by_class")
+        self.assertNotIn("second_opinion", methods_cfg)
+
+        prof_s = _BOOK.profiles["agent-free-second"]
+        second_bot = build_agent_bot(
+            profile=prof_s,
+            run_metadata=run_metadata(_BOOK, prof_s),
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(prof_s),
+        )
+        second_cfg = second_bot._build_log_config()
+        self.assertNotIn("method", second_cfg)
+        self.assertEqual(second_cfg["second_opinion"]["model"], "gemini/gemini-3.6-flash")
+
+        self.assertIn(
+            (AGENT_DIR / "methods.toml").resolve(), [p.resolve() for p in _agent_sources()]
+        )
+
+    def test_not_asked_reason_step_results_time_boundary_and_confidence_error(self) -> None:
+        so_link = replace(
+            _BOOK.profiles["agent-free-second"].second_opinion,  # type: ignore[arg-type]
+            min_interval_s=0.0,
+            tokens_per_minute=None,
+        )
+        now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+        reasoning = "Polymarket prices the event at 40 percent, and the recent filings support this estimate."
+
+        def _market_toolbox(prof: Profile) -> Any:
+            assert prof.limits is not None
+
+            def _factory() -> Toolbox:
+                assert prof.limits is not None
+                return build_toolbox(
+                    prof.tools,
+                    prof.limits,
+                    read_page=lambda u: Page(u, "Polymarket shows Yes at 40%.", False, 1),
+                    search=lambda q, recent_days=None: [
+                        SearchHit(
+                            "Market odds",
+                            "https://news.example/m",
+                            "2026-12-20",
+                            "Polymarket shows Yes 40% for this question.",
+                        )
+                    ],
+                    fred=_FakeFredClient(),  # type: ignore[arg-type]
+                )
+
+            return _factory
+
+        # 1. Binary question with second_opinion only (no by_class) -> reason="not_asked", price_refused=None
+        prof_second_only = replace(
+            _AGENT_FREE_FAST,
+            name="agent-second-only",
+            method="playbook",
+            second_opinion=so_link,
+        )
+        bot_so = build_agent_bot(
+            profile=prof_second_only,
+            run_metadata=run_metadata(_BOOK, prof_second_only),
+            publish=False,
+            reforecast=True,
+            max_questions=None,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_market_toolbox(prof_second_only),
+            utc_now=lambda: now,
+        )
+
+        async def second_only_model(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            if model == so_link.model:
+                return _make_response(
+                    json.dumps(
+                        {"tool": "finish", "args": {"reasoning": reasoning, "probability": 0.36}}
+                    ),
+                    model=model,
+                    cost=0.0,
+                )
+            if len(messages) == 2:
+                return _make_response(
+                    json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}),
+                    model=model,
+                    cost=0.0,
+                )
+            return _make_response(
+                json.dumps(
+                    {"tool": "finish", "args": {"reasoning": reasoning, "probability": 0.44}}
+                ),
+                model=model,
+                cost=0.0,
+            )
+
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=second_only_model
+        ):
+            rep_so = asyncio.run(bot_so.forecast_questions([_make_binary(3201, 4201)]))
+        self.assertAlmostEqual(float(rep_so[0].prediction), 0.40, places=6)
+        ev_na = [
+            e.data
+            for e in self.store.read_events().records
+            if e.event == "forecast_confidence" and e.data["forecast_question_id"] == 3201
+        ][-1]
+        self.assertEqual(ev_na["reason"], "not_asked")
+        self.assertEqual(ev_na["level"], "unknown")
+        self.assertIsNone(ev_na["price_refused"])
+        self.assertEqual(ev_na["combined"], "mean(2)")
+
+        # 2. step_result: moved, kept, withdrew, with first populated
+        prof_methods = replace(_AGENT_FREE_FAST, name="agent-methods-only", method="by_class")
+
+        def _finish_price(prob: float, *, same_q: bool = True) -> str:
+            return json.dumps(
+                {
+                    "tool": "finish",
+                    "args": {
+                        "class": "ELECT",
+                        "start": {
+                            "kind": "price",
+                            "value": 0.40,
+                            "source": "Polymarket",
+                            "date": "2026-12-20",
+                            "same_question": same_q,
+                        },
+                        "reasoning": reasoning,
+                        "probability": prob,
+                    },
+                }
+            )
+
+        for idx, (second_reply, expected_result) in enumerate(
+            [
+                (_finish_price(0.45), "moved"),
+                (_finish_price(0.68), "kept"),
+                (_finish_price(0.70, same_q=False), "withdrew"),
+            ]
+        ):
+            qid = 3210 + idx
+            bot_m = build_agent_bot(
+                profile=prof_methods,
+                run_metadata=run_metadata(_BOOK, prof_methods),
+                publish=False,
+                reforecast=True,
+                max_questions=None,
+                store=self.store,
+                run_label="test",
+                make_toolbox=_market_toolbox(prof_methods),
+                utc_now=lambda: now,
+            )
+            seq = iter(
+                [
+                    json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}),
+                    _finish_price(0.70),
+                    second_reply,
+                ]
+            )
+
+            async def _step_model(
+                *, model: str, messages: list[dict[str, str]], _seq: Any = seq, **kwargs: Any
+            ) -> ModelResponse:
+                return _make_response(next(_seq), model=model, cost=0.0)
+
+            with patch(
+                "forecasting_tools.ai_models.general_llm.acompletion", side_effect=_step_model
+            ):
+                asyncio.run(bot_m.forecast_questions([_make_binary(qid, qid + 1000)]))
+
+            ev_step = [
+                e.data
+                for e in self.store.read_events().records
+                if e.event == "forecast_confidence" and e.data["forecast_question_id"] == qid
+            ][-1]
+            self.assertEqual(ev_step["step_result"], expected_result)
+            self.assertEqual(ev_step["first"], {"value": 0.7, "price": 0.4, "distance": 0.3})
+
+        # 3. Second opinion time boundary: exactly 120s left -> not called ("no time"); 121s -> called
+        for qid, remaining_s, expect_called in ((3220, 120.0, False), (3221, 121.0, True)):
+            fake_now = [0.0]
+            bot_tb = build_agent_bot(
+                profile=prof_second_only,
+                run_metadata=run_metadata(_BOOK, prof_second_only),
+                publish=False,
+                reforecast=True,
+                max_questions=None,
+                store=self.store,
+                run_label="test",
+                make_toolbox=_market_toolbox(prof_second_only),
+                utc_now=lambda: now,
+            )
+            assert bot_tb._model_pool is not None
+            bot_tb._model_pool.clock = lambda _t=fake_now: _t[0]
+            bot_tb.configure_runtime(
+                pool=bot_tb._model_pool,
+                max_questions=1,
+                max_calls_per_question=100,
+                members_to_stop_rounds=1,
+                question_budget_s=1000.0,
+                utc_now=lambda: now,
+            )
+            so_seen = {"n": 0}
+
+            async def _boundary_model(
+                *,
+                model: str,
+                messages: list[dict[str, str]],
+                _t: list[float] = fake_now,
+                _rem: float = remaining_s,
+                _seen: dict[str, int] = so_seen,
+                **kwargs: Any,
+            ) -> ModelResponse:
+                if model == so_link.model:
+                    _seen["n"] += 1
+                    return _make_response(
+                        json.dumps(
+                            {
+                                "tool": "finish",
+                                "args": {"reasoning": reasoning, "probability": 0.60},
+                            }
+                        ),
+                        model=model,
+                        cost=0.0,
+                    )
+                if len(messages) == 2:
+                    return _make_response(
+                        json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}),
+                        model=model,
+                        cost=0.0,
+                    )
+                _t[0] = 1000.0 - _rem
+                return _make_response(
+                    json.dumps(
+                        {"tool": "finish", "args": {"reasoning": reasoning, "probability": 0.40}}
+                    ),
+                    model=model,
+                    cost=0.0,
+                )
+
+            with patch(
+                "forecasting_tools.ai_models.general_llm.acompletion", side_effect=_boundary_model
+            ):
+                reps = asyncio.run(bot_tb.forecast_questions([_make_binary(qid, qid + 1000)]))
+
+            ev_tb = [
+                e.data
+                for e in self.store.read_events().records
+                if e.event == "forecast_confidence" and e.data["forecast_question_id"] == qid
+            ][-1]
+            if expect_called:
+                self.assertEqual(so_seen["n"], 1)
+                self.assertAlmostEqual(float(reps[0].prediction), 0.50, places=6)
+                self.assertIsNone(ev_tb["second"]["error"])
+            else:
+                self.assertEqual(so_seen["n"], 0)
+                self.assertAlmostEqual(float(reps[0].prediction), 0.40, places=6)
+                self.assertEqual(ev_tb["second"]["error"], "no time")
+
+        # 4. _build_confidence_payload raises -> agent's number stands, reason="error", warning hides error text
+        bot_err = build_agent_bot(
+            profile=prof_second_only,
+            run_metadata=run_metadata(_BOOK, prof_second_only),
+            publish=False,
+            reforecast=True,
+            max_questions=None,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_market_toolbox(prof_second_only),
+            utc_now=lambda: now,
+        )
+        with (
+            patch(
+                "forecasting_tools.ai_models.general_llm.acompletion", side_effect=second_only_model
+            ),
+            patch(
+                "bot_runtime.agent_bot._build_confidence_payload",
+                side_effect=RuntimeError("SENSITIVE_INTERNAL_DETAIL_XYZ"),
+            ),
+            self.assertLogs("bot_runtime.agent_bot", level="WARNING") as logs,
+        ):
+            rep_err = asyncio.run(bot_err.forecast_questions([_make_binary(3230, 4230)]))
+
+        self.assertAlmostEqual(float(rep_err[0].prediction), 0.44, places=6)
+        self.assertTrue(any("RuntimeError" in line for line in logs.output))
+        self.assertFalse(any("SENSITIVE_INTERNAL_DETAIL_XYZ" in line for line in logs.output))
+        ev_err = [
+            e.data
+            for e in self.store.read_events().records
+            if e.event == "forecast_confidence" and e.data["forecast_question_id"] == 3230
+        ][-1]
+        self.assertEqual(ev_err["reason"], "error")
+        self.assertEqual(ev_err["level"], "unknown")
+        self.assertAlmostEqual(ev_err["final"], 0.44, places=6)
 
 
 if __name__ == "__main__":

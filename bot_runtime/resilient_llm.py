@@ -263,8 +263,37 @@ class _GroupState:
 @dataclass
 class _ModelBreaker:
     consecutive_giveups: int = 0
+    failed_turns: int = 0
     skip_until: float = 0.0
     probing: bool = False
+
+
+@dataclass
+class _TurnState:
+    link_idx: int
+    link: ModelLink
+    chain_link: ChainLink
+    attempt: int = 0
+    link_used: float = 0.0
+    ready_at: float | None = None
+
+
+def turn_groups(links: Sequence[ModelLink]) -> list[list[int]]:
+    """Positions of `links` grouped for taking turns.
+
+    Free links at the start of the chain that are retried in rounds form one
+    group when they have at least two different limit groups. Every other link
+    is alone.
+    """
+    prefix: list[int] = []
+    for idx, link in enumerate(links):
+        if link.retry_in_rounds and link.access == "free":
+            prefix.append(idx)
+        else:
+            break
+    if len({links[i].limit_group for i in prefix}) >= 2:
+        return [prefix, *([i] for i in range(len(prefix), len(links)))]
+    return [[i] for i in range(len(links))]
 
 
 class ModelPool:
@@ -365,6 +394,7 @@ class ModelPool:
         """Reset failure counters and close any open circuit breaker for `link`."""
         breaker = self._breaker(link.model)
         breaker.consecutive_giveups = 0
+        breaker.failed_turns = 0
         breaker.skip_until = 0.0
         breaker.probing = False
         group = self._group(link.limit_group)
@@ -416,6 +446,19 @@ class ModelPool:
         breaker = self._breaker(link.model)
         breaker.consecutive_giveups += 1
         if breaker.consecutive_giveups >= BREAKER_THRESHOLD:
+            breaker.skip_until = self.clock() + BREAKER_COOLDOWN_S
+
+    def record_failed_turn(
+        self, link: ModelLink, kind: FailureKind, *, whole: bool = False
+    ) -> None:
+        """Count a failed attempt of a link that takes turns, also across calls, and put it aside after too many in a row."""
+        if kind not in _BREAKER_KINDS:
+            return
+        step = link.attempts if (whole or kind == FailureKind.TIMEOUT) else 1
+        breaker = self._breaker(link.model)
+        breaker.failed_turns += step
+        if breaker.failed_turns >= BREAKER_THRESHOLD * link.attempts:
+            breaker.failed_turns = 0
             breaker.skip_until = self.clock() + BREAKER_COOLDOWN_S
 
     async def wait_for_pacing(
@@ -609,6 +652,7 @@ class ResilientLlm(RecordingLlm):
         pool: ModelPool,
         *,
         temperature: float,
+        take_turns: bool = False,
     ) -> None:
         """Build a chain for `role` over `links`; raises `ValueError` if empty or paid."""
         if not links:
@@ -620,6 +664,7 @@ class ResilientLlm(RecordingLlm):
         self.links = tuple(links)
         self.pool = pool
         self.temperature = temperature
+        self.take_turns = take_turns
         chain_links: list[ChainLink] = []
         for link in self.links:
             link_kwargs: dict[str, Any] = {}
@@ -847,6 +892,158 @@ class ResilientLlm(RecordingLlm):
             if wake_fut in scope._round_waiters:
                 scope._round_waiters.remove(wake_fut)
 
+    async def _run_turn(
+        self,
+        state: _TurnState,
+        *,
+        prompt: ModelInputType,
+        est_tokens: int,
+        in_group: bool,
+        skipped_by_breaker: list[tuple[int, ModelLink, ChainLink]],
+        link_failures: list[str],
+        observed_kinds: set[FailureKind],
+    ) -> tuple[TextTokenCostResponse | None, bool, DeadlineExceeded | None]:
+        """Run one attempt turn for `state` inside `_walk_links`.
+
+        Shared by solo links and turn-taking groups. Handles backoff sleep,
+        pacing, circuit-breaker probe tracking, call budget, attempt timeout,
+        and failure accounting. Returns `(response, keep, deferred_deadline)`.
+        """
+        link_idx = state.link_idx
+        link = state.link
+        chain_link = state.chain_link
+        state.attempt += 1
+
+        if (LINK_BUDGET_S - state.link_used) < MIN_ATTEMPT_BUDGET_S:
+            return None, False, None
+
+        if state.ready_at is not None:
+            wait = state.ready_at - self.pool.clock()
+            state.ready_at = None
+            if wait > 0.0:
+                if time_left() <= 0.0:
+                    raise _record_terminal(DeadlineExceeded("Question deadline exhausted"))
+                if wait >= time_left():
+                    return None, False, None
+                await self.pool.sleep(wait)
+
+        try:
+            proceed, model_probe, group_probe = await self.pool.wait_for_pacing(
+                link, est_tokens, check_breaker=True
+            )
+        except DeadlineExceeded as exc:
+            if in_group and time_left() > 0.0:
+                return None, False, exc
+            raise _record_terminal(exc) from exc
+
+        if not proceed:
+            self._log_skip(link_idx, link, "skipped_breaker")
+            skipped_by_breaker.append((link_idx, link, chain_link))
+            return None, False, None
+
+        if self.pool.is_cost_blocked(link.model):
+            self.pool.release_probe(link, model_probe=model_probe, group_probe=group_probe)
+            self._log_skip(link_idx, link, "skipped_cost")
+            link_failures.append(f"{link.model}:skipped_cost")
+            return None, False, None
+
+        is_probe = model_probe or group_probe
+        try:
+            q_left = time_left()
+            if q_left <= 0.0:
+                self.pool.release_probe(link, model_probe=model_probe, group_probe=group_probe)
+                raise _record_terminal(DeadlineExceeded("Question deadline exhausted"))
+
+            link_left = LINK_BUDGET_S - state.link_used
+            if link_left < MIN_ATTEMPT_BUDGET_S:
+                self.pool.release_probe(link, model_probe=model_probe, group_probe=group_probe)
+                return None, False, None
+
+            try:
+                self._consume_call_budget()
+            except CallBudgetExceeded:
+                self.pool.release_probe(link, model_probe=model_probe, group_probe=group_probe)
+                raise
+
+            attempt_timeout = min(link.timeout_s, link_left, q_left)
+            cut_by_deadline = q_left <= link.timeout_s and q_left <= link_left
+
+            call_t0 = self.pool.clock()
+            try:
+                response = await self._run_single_attempt(
+                    link_idx=link_idx,
+                    link=link,
+                    chain_link=chain_link,
+                    attempt=state.attempt,
+                    prompt=prompt,
+                    attempt_timeout=attempt_timeout,
+                )
+            finally:
+                state.link_used += max(0.0, self.pool.clock() - call_t0)
+        except asyncio.CancelledError:
+            self.pool.release_probe(link, model_probe=model_probe, group_probe=group_probe)
+            raise
+        except ChainFailed:
+            raise
+        except Exception as exc:
+            kind = classify(exc)
+            observed_kinds.add(kind)
+            hit_deadline = time_left() <= 0.0 or (cut_by_deadline and kind == FailureKind.TIMEOUT)
+            if hit_deadline:
+                self.pool.release_probe(link, model_probe=model_probe, group_probe=group_probe)
+                raise _record_terminal(DeadlineExceeded("Question deadline exhausted")) from exc
+
+            if is_probe:
+                self.pool.record_probe_failure(
+                    link,
+                    kind,
+                    model_probe=model_probe,
+                    group_probe=group_probe,
+                )
+                link_failures.append(f"{link.model}:{kind.value}")
+                return None, False, None
+
+            if kind == FailureKind.DAILY_QUOTA:
+                self.pool.record_daily_quota(link)
+                link_failures.append(f"{link.model}:{kind.value}")
+                return None, False, None
+
+            if state.attempt >= link.attempts:
+                delay: float | None = None
+            elif (
+                kind in (FailureKind.TRUNCATED, FailureKind.EMPTY)
+                and link.send_temperature
+                and self.temperature == 0
+            ):
+                delay = None
+            else:
+                hint = server_retry_hint(exc)
+                delay = wait_seconds(kind, state.attempt, hint, self.pool.random())
+
+            rem_link = LINK_BUDGET_S - state.link_used
+            rem_q = time_left()
+            leaving = delay is None or (rem_link - delay) < MIN_ATTEMPT_BUDGET_S or delay >= rem_q
+            if in_group:
+                self.pool.record_failed_turn(
+                    link, kind, whole=leaving and state.attempt < link.attempts
+                )
+                if leaving:
+                    link_failures.append(f"{link.model}:{kind.value}")
+                    return None, False, None
+            elif leaving:
+                self.pool.record_link_giveup(link, kind)
+                link_failures.append(f"{link.model}:{kind.value}")
+                return None, False, None
+
+            assert delay is not None
+            if delay > 0.0:
+                state.ready_at = self.pool.clock() + delay
+                state.link_used += delay
+            return None, True, None
+        else:
+            self.pool.record_success(link)
+            return response, False, None
+
     async def _walk_links(
         self,
         indexed_links: Sequence[tuple[int, ModelLink, ChainLink]],
@@ -854,157 +1051,67 @@ class ResilientLlm(RecordingLlm):
         prompt: ModelInputType,
         est_tokens: int,
     ) -> tuple[TextTokenCostResponse | None, list[str], set[FailureKind]]:
-        """Try each link in order, then give breaker-skipped links one last chance.
+        """Try each link group in order, then give breaker-skipped links one last chance.
 
-        Handles prompt-size checks, circuit-breaker skips and probes, pacing
-        waits, per-link time budgets, and same-link backoff retries. Returns
+        When `self.take_turns` is True, leading free round-retried links with
+        distinct limit groups alternate one attempt at a time; every other link
+        runs to completion before the next link starts. Returns
         `(response_or_None, failure_summaries, observed_kinds)`. Raises
         `DeadlineExceeded` or `CallBudgetExceeded` if question limits expire.
         """
         skipped_by_breaker: list[tuple[int, ModelLink, ChainLink]] = []
         link_failures: list[str] = []
         observed_kinds: set[FailureKind] = set()
+        deferred_deadline: DeadlineExceeded | None = None
 
-        for link_idx, link, chain_link in indexed_links:
-            if time_left() <= 0.0:
-                raise _record_terminal(DeadlineExceeded("Question deadline exhausted"))
+        groups = (
+            turn_groups([link for _, link, _ in indexed_links])
+            if self.take_turns
+            else [[i] for i in range(len(indexed_links))]
+        )
 
-            if self.pool.is_cost_blocked(link.model):
-                self._log_skip(link_idx, link, "skipped_cost")
-                link_failures.append(f"{link.model}:skipped_cost")
-                continue
-
-            if link.tokens_per_minute is not None and est_tokens > link.tokens_per_minute:
-                self._log_skip(link_idx, link, "skipped_too_large")
-                link_failures.append(f"{link.model}:skipped_too_large")
-                continue
-
-            if self.pool.is_skipped(link):
-                self._log_skip(link_idx, link, "skipped_breaker")
-                skipped_by_breaker.append((link_idx, link, chain_link))
-                continue
-
-            link_used = 0.0
-            for attempt in range(1, link.attempts + 1):
-                if (LINK_BUDGET_S - link_used) < MIN_ATTEMPT_BUDGET_S:
-                    break
-
-                try:
-                    proceed, model_probe, group_probe = await self.pool.wait_for_pacing(
-                        link, est_tokens, check_breaker=True
-                    )
-                except DeadlineExceeded as exc:
-                    raise _record_terminal(exc) from exc
-
-                if not proceed:
-                    self._log_skip(link_idx, link, "skipped_breaker")
-                    skipped_by_breaker.append((link_idx, link, chain_link))
-                    break
+        for group in groups:
+            in_group = len(group) > 1
+            active: deque[_TurnState] = deque()
+            for pos in group:
+                link_idx, link, chain_link = indexed_links[pos]
+                if time_left() <= 0.0:
+                    raise _record_terminal(DeadlineExceeded("Question deadline exhausted"))
 
                 if self.pool.is_cost_blocked(link.model):
-                    self.pool.release_probe(link, model_probe=model_probe, group_probe=group_probe)
                     self._log_skip(link_idx, link, "skipped_cost")
                     link_failures.append(f"{link.model}:skipped_cost")
-                    break
+                    continue
 
-                is_probe = model_probe or group_probe
-                try:
-                    q_left = time_left()
-                    if q_left <= 0.0:
-                        self.pool.release_probe(
-                            link, model_probe=model_probe, group_probe=group_probe
-                        )
-                        raise _record_terminal(DeadlineExceeded("Question deadline exhausted"))
+                if link.tokens_per_minute is not None and est_tokens > link.tokens_per_minute:
+                    self._log_skip(link_idx, link, "skipped_too_large")
+                    link_failures.append(f"{link.model}:skipped_too_large")
+                    continue
 
-                    link_left = LINK_BUDGET_S - link_used
-                    if link_left < MIN_ATTEMPT_BUDGET_S:
-                        self.pool.release_probe(
-                            link, model_probe=model_probe, group_probe=group_probe
-                        )
-                        break
+                if self.pool.is_skipped(link):
+                    self._log_skip(link_idx, link, "skipped_breaker")
+                    skipped_by_breaker.append((link_idx, link, chain_link))
+                    continue
 
-                    try:
-                        self._consume_call_budget()
-                    except CallBudgetExceeded:
-                        self.pool.release_probe(
-                            link, model_probe=model_probe, group_probe=group_probe
-                        )
-                        raise
+                active.append(_TurnState(link_idx=link_idx, link=link, chain_link=chain_link))
 
-                    attempt_timeout = min(link.timeout_s, link_left, q_left)
-                    cut_by_deadline = q_left <= link.timeout_s and q_left <= link_left
-
-                    call_t0 = self.pool.clock()
-                    try:
-                        response = await self._run_single_attempt(
-                            link_idx=link_idx,
-                            link=link,
-                            chain_link=chain_link,
-                            attempt=attempt,
-                            prompt=prompt,
-                            attempt_timeout=attempt_timeout,
-                        )
-                    finally:
-                        link_used += max(0.0, self.pool.clock() - call_t0)
-                except asyncio.CancelledError:
-                    self.pool.release_probe(link, model_probe=model_probe, group_probe=group_probe)
-                    raise
-                except ChainFailed:
-                    raise
-                except Exception as exc:
-                    kind = classify(exc)
-                    observed_kinds.add(kind)
-                    hit_deadline = time_left() <= 0.0 or (
-                        cut_by_deadline and kind == FailureKind.TIMEOUT
-                    )
-                    if hit_deadline:
-                        self.pool.release_probe(
-                            link, model_probe=model_probe, group_probe=group_probe
-                        )
-                        raise _record_terminal(
-                            DeadlineExceeded("Question deadline exhausted")
-                        ) from exc
-
-                    if is_probe:
-                        self.pool.record_probe_failure(
-                            link,
-                            kind,
-                            model_probe=model_probe,
-                            group_probe=group_probe,
-                        )
-                        link_failures.append(f"{link.model}:{kind.value}")
-                        break
-
-                    if kind == FailureKind.DAILY_QUOTA:
-                        self.pool.record_daily_quota(link)
-                        link_failures.append(f"{link.model}:{kind.value}")
-                        break
-
-                    if attempt >= link.attempts:
-                        delay: float | None = None
-                    elif (
-                        kind in (FailureKind.TRUNCATED, FailureKind.EMPTY)
-                        and link.send_temperature
-                        and self.temperature == 0
-                    ):
-                        delay = None
-                    else:
-                        hint = server_retry_hint(exc)
-                        delay = wait_seconds(kind, attempt, hint, self.pool.random())
-
-                    rem_link = LINK_BUDGET_S - link_used
-                    rem_q = time_left()
-                    if delay is None or (rem_link - delay) < MIN_ATTEMPT_BUDGET_S or delay >= rem_q:
-                        self.pool.record_link_giveup(link, kind)
-                        link_failures.append(f"{link.model}:{kind.value}")
-                        break
-
-                    if delay > 0.0:
-                        await self.pool.sleep(delay)
-                        link_used += delay
-                else:
-                    self.pool.record_success(link)
+            while active:
+                state = active.popleft()
+                response, keep, pacing_deadline = await self._run_turn(
+                    state,
+                    prompt=prompt,
+                    est_tokens=est_tokens,
+                    in_group=in_group,
+                    skipped_by_breaker=skipped_by_breaker,
+                    link_failures=link_failures,
+                    observed_kinds=observed_kinds,
+                )
+                if response is not None:
                     return response, link_failures, observed_kinds
+                if pacing_deadline is not None and deferred_deadline is None:
+                    deferred_deadline = pacing_deadline
+                if keep:
+                    active.append(state)
 
         # Last chance: try each breaker-skipped link once in chain order so the breaker never causes a miss.
         for link_idx, link, chain_link in skipped_by_breaker:
@@ -1050,6 +1157,9 @@ class ResilientLlm(RecordingLlm):
             else:
                 self.pool.record_success(link)
                 return response, link_failures, observed_kinds
+
+        if deferred_deadline is not None:
+            raise _record_terminal(deferred_deadline)
 
         return None, link_failures, observed_kinds
 

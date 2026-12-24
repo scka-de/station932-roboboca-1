@@ -256,6 +256,8 @@ def _format_confidence_text(ev: Mapping[str, Any]) -> str:
             _clean_inline(raw_cls) if isinstance(raw_cls, str) and raw_cls.strip() else "no class"
         )
         base = f"unknown: no price for this question ({cls_label})"
+    elif reason == "not_asked":
+        base = "unknown: this profile does not ask for a price"
     elif reason == "question_type":
         base = "unknown: not measured for this question type"
     else:

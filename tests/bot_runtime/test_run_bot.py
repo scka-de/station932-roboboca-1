@@ -95,8 +95,10 @@ class TestRunBotCli(unittest.TestCase):
         self.assertIn("missing tool key FRED_API_KEY", text)
         self.assertIn("missing tool key TAVILY_API_KEY", text)
         self.assertIn("no outage rounds", text)
+        self.assertIn("agent-nemotron-methods:", text)
+        self.assertIn("agent-nemotron-second:", text)
         self.assertEqual(text.count("status: ready"), 6)
-        self.assertEqual(text.count("status: not runnable:"), 8)
+        self.assertEqual(text.count("status: not runnable:"), 10)
 
         env_with_tools = {
             **env,
@@ -116,7 +118,7 @@ class TestRunBotCli(unittest.TestCase):
                 load_dotenv_file=False,
             )
         self.assertEqual(code2, 0)
-        self.assertEqual(out2.getvalue().count("status: ready"), 12)
+        self.assertEqual(out2.getvalue().count("status: ready"), 14)
         self.assertEqual(out2.getvalue().count("status: not runnable:"), 2)
 
     def test_unrunnable_and_invalid_profiles_exit_2_before_any_call(self) -> None:
@@ -1450,6 +1452,171 @@ class TestRunBotCli(unittest.TestCase):
             "low: 22 points from a price of 40%; second model 38%, agent 45%",
             buf.getvalue(),
         )
+
+    def test_summary_shows_last_confidence_event_per_part_in_order(self) -> None:
+        from forecast_log import ForecastLogStore, ForecastRecord, LogEvent
+        from forecast_log.records import SCHEMA_VERSION
+        from forecast_log.store import redact
+
+        c_store = ForecastLogStore(self.tmp_path / "log_cond_conf")
+        # Conditional question with yes child (881) and no child (882), two events per part
+        c_store.append_forecast(
+            ForecastRecord(
+                schema_version=SCHEMA_VERSION,
+                record_id="rec-cond",
+                run_id="run-parts",
+                variant="agent-free-methods",
+                account="main",
+                config_hash="0123456789ab",
+                source_hash="fedcba987654",
+                question_id=88,
+                post_id=188,
+                question_type="conditional",
+                question={"title": "Conditional Q"},
+                already_forecasted=False,
+                started_at="2027-01-01T00:00:00+00:00",
+                predicted_at="2027-01-01T00:00:10+00:00",
+                finished_at="2027-01-01T00:00:12+00:00",
+                status="ok",
+                error=None,
+                research=[],
+                members=[],
+                members_configured=1,
+                members_used=1,
+                aggregation="single",
+                payload={"yes": {"probability_yes": 0.35}, "no": {"probability_yes": 0.40}},
+                payload_problems=[],
+                publish=False,
+                submit_status="dry_run",
+                submitted_at=None,
+                submit_error=None,
+                comment_status="dry_run",
+                cost_usd=0.0,
+                llm_calls=None,
+            )
+        )
+        for idx, data in enumerate(
+            [
+                {
+                    "forecast_question_id": 881,
+                    "level": "unknown",
+                    "reason": "no_price",
+                    "class": "OTHER",
+                },
+                {
+                    "forecast_question_id": 881,
+                    "level": "high",
+                    "reason": "price",
+                    "distance": 0.05,
+                    "price": 0.30,
+                },
+                {
+                    "forecast_question_id": 882,
+                    "level": "low",
+                    "reason": "price",
+                    "distance": 0.25,
+                    "price": 0.60,
+                },
+                {
+                    "forecast_question_id": 882,
+                    "level": "medium",
+                    "reason": "price",
+                    "distance": 0.15,
+                    "price": 0.55,
+                },
+            ]
+        ):
+            c_store.append_event(
+                LogEvent(
+                    schema_version=SCHEMA_VERSION,
+                    event="forecast_confidence",
+                    run_id="run-parts",
+                    at=f"2027-01-01T00:00:0{idx + 1}+00:00",
+                    question_id=88,
+                    data=data,
+                )
+            )
+
+        # Second question with two events lacking forecast_question_id -> treated as one part, last wins
+        c_store.append_forecast(
+            ForecastRecord(
+                schema_version=SCHEMA_VERSION,
+                record_id="rec-legacy",
+                run_id="run-parts",
+                variant="agent-free-second",
+                account="main",
+                config_hash="0123456789ab",
+                source_hash="fedcba987654",
+                question_id=89,
+                post_id=189,
+                question_type="binary",
+                question={"title": "Legacy Event Q"},
+                already_forecasted=False,
+                started_at="2027-01-01T00:00:00+00:00",
+                predicted_at="2027-01-01T00:00:10+00:00",
+                finished_at="2027-01-01T00:00:12+00:00",
+                status="ok",
+                error=None,
+                research=[],
+                members=[],
+                members_configured=1,
+                members_used=1,
+                aggregation="single",
+                payload={"probability_yes": 0.42},
+                payload_problems=[],
+                publish=False,
+                submit_status="dry_run",
+                submitted_at=None,
+                submit_error=None,
+                comment_status="dry_run",
+                cost_usd=0.0,
+                llm_calls=None,
+            )
+        )
+        for idx, data in enumerate(
+            [
+                {"level": "unknown", "reason": "error"},
+                {
+                    "level": "unknown",
+                    "reason": "not_asked",
+                    "agent_value": 0.45,
+                    "second": {"value": 0.39},
+                },
+            ]
+        ):
+            c_store.append_event(
+                LogEvent(
+                    schema_version=SCHEMA_VERSION,
+                    event="forecast_confidence",
+                    run_id="run-parts",
+                    at=f"2027-01-01T00:00:1{idx}+00:00",
+                    question_id=89,
+                    data=data,
+                )
+            )
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            run_bot._print_summary(
+                store=c_store,
+                run_id="run-parts",
+                reports=["ok", "ok"],
+                redact_fn=redact,
+                profile_name="agent-free-methods",
+                width=100,
+            )
+        text = buf.getvalue()
+        conf_lines = [ln for ln in text.splitlines() if ln.startswith("  Confidence")]
+        self.assertEqual(len(conf_lines), 3)
+        self.assertIn("high: 5 points from a price of 30%", conf_lines[0])
+        self.assertIn("medium: 15 points from a price of 55%", conf_lines[1])
+        self.assertIn(
+            "unknown: this profile does not ask for a price; second model 39%, agent 45%",
+            conf_lines[2],
+        )
+        self.assertNotIn("no price for this question (OTHER)", text)
+        self.assertNotIn("low: 25 points from a price of 60%", text)
+        self.assertNotIn("could not be computed", text)
 
 
 if __name__ == "__main__":

@@ -104,6 +104,7 @@ def _build_confidence_payload(
     opinion: SecondOpinion | None,
     final_binary: float | None,
     combined: str | None,
+    price_asked: bool,
 ) -> dict[str, Any]:
     """Assemble the `forecast_confidence` event payload from an `AgentRun` and optional `SecondOpinion`."""
     is_binary = isinstance(question, BinaryQuestion)
@@ -158,12 +159,19 @@ def _build_confidence_payload(
 
     agent_val = float(run.answer.prediction)
     final_val = final_binary if final_binary is not None else agent_val
+    payload["agent_value"] = agent_val
+    payload["final"] = final_val
+
+    if not price_asked:
+        payload["level"] = "unknown"
+        payload["reason"] = "not_asked"
+        payload["price_refused"] = None
+        return payload
+
     price = ctx.check.price
     payload["price"] = price
     payload["price_age_days"] = ctx.check.age_days
     payload["price_refused"] = ctx.check.refused
-    payload["agent_value"] = agent_val
-    payload["final"] = final_val
 
     if (
         run.first_context is not None
@@ -365,6 +373,7 @@ class AgentForecaster(ForecastBot):
                     opinion=opinion,
                     final_binary=final_binary,
                     combined=combined,
+                    price_asked=by_class,
                 )
                 _record("forecast_confidence", conf_payload)
             except asyncio.CancelledError:
@@ -542,7 +551,11 @@ def build_agent_bot(
     client = GuardedMetaculusClient()
     llms: dict[str, Any] = {
         "default": ResilientLlm(
-            "default", profile.forecast, pool, temperature=profile.forecast_temperature
+            "default",
+            profile.forecast,
+            pool,
+            temperature=profile.forecast_temperature,
+            take_turns=True,
         ),
         "parser": "not_used",
         "summarizer": "not_used",

@@ -204,7 +204,7 @@ class TestProfiles(unittest.TestCase):
 
     def test_shipped_profiles_load_and_check_runnable(self) -> None:
         book = load_profiles(REAL_PROFILES_PATH)
-        self.assertEqual(len(book.profiles), 14)
+        self.assertEqual(len(book.profiles), 16)
         runnable = [
             name for name in book.profiles if not check_runnable(book, name, self.fake_keys)
         ]
@@ -223,6 +223,8 @@ class TestProfiles(unittest.TestCase):
                 "agent-nemotron-super",
                 "agent-free-methods",
                 "agent-free-second",
+                "agent-nemotron-methods",
+                "agent-nemotron-second",
             },
         )
 
@@ -611,15 +613,32 @@ max_context_chars = 36000
     def test_method_and_second_opinion_options_and_existing_agent_hashes(self) -> None:
         real_book = load_profiles(REAL_PROFILES_PATH)
 
-        # Existing agent profile identity hashes are unchanged (both new options off by default)
+        # Existing agent profile identity hashes are unchanged
         expected_hashes = {
             "agent-free": "12e345a91838",
             "agent-nemotron": "8424a56a33a0",
             "agent-gemini-flash": "4de888d39d26",
             "agent-nemotron-super": "c262991509e1",
+            "agent-free-methods": "69a4a6211704",
+            "agent-free-second": "a1d6e3d2e5de",
         }
         for name, digest in expected_hashes.items():
             self.assertEqual(short_hash(strategy_identity(real_book.profiles[name])), digest, name)
+
+        # Nemotron option profiles match agent-nemotron-super plus one option each
+        nm_prof = real_book.profiles["agent-nemotron-methods"]
+        ns_prof = real_book.profiles["agent-nemotron-second"]
+        super_prof = real_book.profiles["agent-nemotron-super"]
+        self.assertEqual(nm_prof.forecast, super_prof.forecast)
+        self.assertEqual(nm_prof.tools, super_prof.tools)
+        self.assertEqual(nm_prof.method, "by_class")
+        self.assertIsNone(nm_prof.second_opinion)
+        self.assertEqual(ns_prof.forecast, super_prof.forecast)
+        self.assertEqual(ns_prof.tools, super_prof.tools)
+        self.assertEqual(ns_prof.method, "playbook")
+        self.assertIsNotNone(ns_prof.second_opinion)
+        assert ns_prof.second_opinion is not None
+        self.assertEqual(ns_prof.second_opinion.key, "gemini-36-flash")
 
         # New profiles exist and differ from agent-free by one option each
         m_prof = real_book.profiles["agent-free-methods"]
@@ -670,6 +689,76 @@ max_context_chars = 36000
         for idx, text in enumerate(bad_cases):
             with self.subTest(idx=idx), self.assertRaises(ProfileError):
                 load_profiles(self._write_toml(text, f"opt_bad_{idx}.toml"))
+
+    def test_second_opinion_unapproved_or_missing_provider_key_reported_by_check_runnable(
+        self,
+    ) -> None:
+        so_toml = (
+            BASE_TOML
+            + """
+[models.so_unapproved]
+model = "gemini/gemini-3.6-flash"
+access = "free_tier"
+approved = false
+limit_group = "gemini/gemini-3.6-flash"
+timeout_s = 120
+attempts = 3
+min_interval_s = 13.0
+retry_in_rounds = true
+
+[models.so_approved]
+model = "gemini/gemini-3.6-flash"
+access = "free_tier"
+approved = true
+limit_group = "gemini/gemini-3.6-flash-ok"
+timeout_s = 120
+attempts = 3
+min_interval_s = 13.0
+retry_in_rounds = true
+
+[profiles.ag-unapproved]
+description = "Agent with unapproved second model"
+engine = "agent"
+forecast = ["or1"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+second_opinion = "so_unapproved"
+
+[profiles.ag-approved]
+description = "Agent with approved second model"
+engine = "agent"
+forecast = ["or1"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+second_opinion = "so_approved"
+"""
+        )
+        book = load_profiles(self._write_toml(so_toml, "so_check.toml"))
+
+        unapproved_reasons = check_runnable(book, "ag-unapproved", self.fake_keys)
+        self.assertTrue(any("not approved" in r for r in unapproved_reasons))
+
+        env_no_gemini = {
+            "OPENROUTER_API_KEY": "fake-openrouter-key-12345678",
+            "TAVILY_API_KEY": "fake-tavily-key-12345678",
+        }
+        missing_key_reasons = check_runnable(book, "ag-approved", env_no_gemini)
+        self.assertIn("missing provider key GEMINI_API_KEY", missing_key_reasons)
+        self.assertEqual(check_runnable(book, "ag-approved", self.fake_keys), [])
 
 
 if __name__ == "__main__":

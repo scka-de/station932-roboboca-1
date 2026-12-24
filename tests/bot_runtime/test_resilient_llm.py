@@ -5,6 +5,8 @@ import heapq
 import os
 import socket
 import unittest
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -15,6 +17,7 @@ from litellm.files.main import ModelResponse
 from litellm.types.utils import Choices, Message, Usage
 
 from bot_runtime.failures import FailureKind
+from bot_runtime.profiles import load_profiles
 from bot_runtime.resilient_llm import (
     AllModelsFailed,
     CallBudgetExceeded,
@@ -24,6 +27,7 @@ from bot_runtime.resilient_llm import (
     member_scope,
     note_member_succeeded,
     question_scope,
+    turn_groups,
 )
 from bot_runtime.settings import ROUND_WAITS_S, ModelLink
 
@@ -896,6 +900,366 @@ class TestResilientLlm(_IsolatedLlmTest):
         self.assertAlmostEqual(pool.money_alarms[0]["usd"], 0.002, places=9)
         self.assertTrue(pool.is_cost_blocked("openrouter/google/gemma-4-31b-it:free"))
         self.assertTrue(any("MONEY_ALARM" in line for line in logs.output))
+
+
+class TestTurnTaking(_IsolatedLlmTest):
+    def _503(self, model: str) -> Exception:
+        err = litellm.ServiceUnavailableError(message="503", model=model, llm_provider="gemini")
+        err.status_code = 503
+        return err
+
+    def _400(self, model: str) -> Exception:
+        err = litellm.BadRequestError(message="400", model=model, llm_provider="gemini")
+        err.status_code = 400
+        return err
+
+    def _429_hint(self, model: str, seconds: int) -> Exception:
+        err = litellm.RateLimitError(
+            message=f'{{"retryDelay": "{seconds}s"}}', model=model, llm_provider="gemini"
+        )
+        err.status_code = 429
+        return err
+
+    def test_turn_groups_on_shipped_profiles(self) -> None:
+        book = load_profiles(Path(__file__).resolve().parents[2] / "bot_profiles.toml")
+        self.assertEqual(turn_groups(book.profiles["agent-free"].forecast), [[0, 1]])
+        self.assertEqual(turn_groups(book.profiles["agent-nemotron-super"].forecast), [[0], [1]])
+        self.assertEqual(turn_groups(book.profiles["free-then-paid"].forecast), [[0, 1], [2], [3]])
+        self.assertEqual(turn_groups(book.profiles["gemma-31b-only"].forecast), [[0]])
+
+    def test_all_fail_takes_turns_then_openrouter(self) -> None:
+        clock = FakeClock()
+        pool = ModelPool(clock=clock.now, sleep=clock.sleep, random=lambda: 0.0)
+        llm = ResilientLlm("default", _links_3(), pool, temperature=0.3, take_turns=True)
+        calls: list[tuple[str, float]] = []
+
+        async def fail_all(*, model: str, **kwargs: Any) -> ModelResponse:
+            calls.append((model, round(clock.now(), 2)))
+            raise self._503(model)
+
+        async def go() -> None:
+            with question_scope(170.0, 150, members_to_stop_rounds=1, clock=clock.now):
+                await llm.invoke("hi")
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=fail_all):
+            with self.assertRaises(AllModelsFailed):
+                asyncio.run(go())
+
+        m31, m26, mor = (link.model for link in _links_3())
+        self.assertEqual(
+            calls,
+            [
+                (m31, 0.0),
+                (m26, 0.0),
+                (m31, 2.5),
+                (m26, 2.5),
+                (m31, 7.5),
+                (m26, 7.5),
+                (mor, 7.5),
+                (mor, 11.0),
+            ],
+        )
+
+    def test_31b_fails_26b_answers_with_and_without_turns(self) -> None:
+        m31, m26, _ = (link.model for link in _links_3())
+
+        # With take_turns=True
+        clock = FakeClock()
+        pool = ModelPool(clock=clock.now, sleep=clock.sleep, random=lambda: 0.0)
+        llm = ResilientLlm("default", _links_3(), pool, temperature=0.3, take_turns=True)
+        calls: list[tuple[str, float]] = []
+
+        async def fail_31b(*, model: str, **kwargs: Any) -> ModelResponse:
+            calls.append((model, round(clock.now(), 2)))
+            if model == m31:
+                raise self._503(model)
+            return _make_response("ok", model=model)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=fail_31b):
+            self.assertEqual(asyncio.run(llm.invoke("hi")), "ok")
+        self.assertEqual(calls, [(m31, 0.0), (m26, 0.0)])
+
+        # With take_turns=False
+        clock2 = FakeClock()
+        pool2 = ModelPool(clock=clock2.now, sleep=clock2.sleep, random=lambda: 0.0)
+        llm2 = ResilientLlm("default", _links_3(), pool2, temperature=0.3, take_turns=False)
+        calls2: list[tuple[str, float]] = []
+
+        async def fail_31b_2(*, model: str, **kwargs: Any) -> ModelResponse:
+            calls2.append((model, round(clock2.now(), 2)))
+            if model == m31:
+                raise self._503(model)
+            return _make_response("ok", model=model)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=fail_31b_2):
+            self.assertEqual(asyncio.run(llm2.invoke("hi")), "ok")
+        self.assertEqual(calls2, [(m31, 0.0), (m31, 2.5), (m31, 7.5), (m26, 7.5)])
+
+    def test_long_prompt_tpm_pacing_in_turns(self) -> None:
+        clock = FakeClock()
+        pool = ModelPool(clock=clock.now, sleep=clock.sleep, random=lambda: 0.0)
+        links = _links_3()[:2]
+        llm = ResilientLlm("default", links, pool, temperature=0.3, take_turns=True)
+        calls: list[tuple[str, float]] = []
+
+        async def fail_all(*, model: str, **kwargs: Any) -> ModelResponse:
+            calls.append((model, round(clock.now(), 2)))
+            raise self._503(model)
+
+        async def go() -> None:
+            with question_scope(175.0, 150, members_to_stop_rounds=1, clock=clock.now):
+                await llm.invoke("x" * 29_400)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=fail_all):
+            with self.assertRaises(AllModelsFailed):
+                asyncio.run(go())
+
+        m31, m26 = (link.model for link in links)
+        self.assertEqual(
+            calls,
+            [
+                (m31, 0.0),
+                (m26, 0.0),
+                (m31, 60.0),
+                (m26, 60.0),
+                (m31, 120.0),
+                (m26, 120.0),
+            ],
+        )
+
+    def test_31b_400_leaves_group_while_26b_finishes_then_openrouter(self) -> None:
+        clock = FakeClock()
+        pool = ModelPool(clock=clock.now, sleep=clock.sleep, random=lambda: 0.0)
+        llm = ResilientLlm("default", _links_3(), pool, temperature=0.3, take_turns=True)
+        m31, m26, mor = (link.model for link in _links_3())
+        calls: list[tuple[str, float]] = []
+
+        async def responder(*, model: str, **kwargs: Any) -> ModelResponse:
+            calls.append((model, round(clock.now(), 2)))
+            if model == m31:
+                raise self._400(model)
+            if model == m26:
+                raise self._503(model)
+            return _make_response("or answer", model=model)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=responder):
+            self.assertEqual(asyncio.run(llm.invoke("hi")), "or answer")
+
+        self.assertEqual(
+            calls,
+            [(m31, 0.0), (m26, 0.0), (m26, 2.5), (m26, 7.5), (mor, 7.5)],
+        )
+
+    def test_31b_hangs_stopped_by_link_budget_and_26b_answers(self) -> None:
+        clock = FakeClock()
+        pool = ModelPool(clock=clock.now, sleep=clock.sleep, random=lambda: 0.0)
+        llm = ResilientLlm("default", _links_3(), pool, temperature=0.3, take_turns=True)
+        m31, m26, _ = (link.model for link in _links_3())
+        calls: list[tuple[str, float]] = []
+        seen_26b = {"n": 0}
+
+        async def responder(*, model: str, **kwargs: Any) -> ModelResponse:
+            calls.append((model, round(clock.now(), 2)))
+            if model == m31:
+                await clock.sleep(10_000.0)
+                return _make_response("never", model=model)
+            seen_26b["n"] += 1
+            if seen_26b["n"] == 1:
+                raise self._503(model)
+            return _make_response("26b ok", model=model)
+
+        async def go() -> str:
+            with question_scope(1200.0, 150, members_to_stop_rounds=1, clock=clock.now):
+                return await llm.invoke("hi")
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=responder):
+            self.assertEqual(asyncio.run(go()), "26b ok")
+
+        self.assertEqual(
+            calls,
+            [(m31, 0.0), (m26, 120.0), (m31, 122.5), (m26, 200.0)],
+        )
+
+    def test_non_grouping_chains_keep_serial_order(self) -> None:
+        m31, m26, mor = _links_3()
+
+        # Case 1: 31b then OpenRouter (only one free retry_in_rounds link)
+        clock = FakeClock()
+        pool = ModelPool(clock=clock.now, sleep=clock.sleep, random=lambda: 0.0)
+        llm = ResilientLlm("default", (m31, mor), pool, temperature=0.3, take_turns=True)
+        calls: list[tuple[str, float]] = []
+
+        async def fail_31b(*, model: str, **kwargs: Any) -> ModelResponse:
+            calls.append((model, round(clock.now(), 2)))
+            if model == m31.model:
+                raise self._503(model)
+            return _make_response("ok", model=model)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=fail_31b):
+            self.assertEqual(asyncio.run(llm.invoke("hi")), "ok")
+        self.assertEqual(
+            calls,
+            [(m31.model, 0.0), (m31.model, 2.5), (m31.model, 7.5), (mor.model, 7.5)],
+        )
+
+        # Case 2: 26b shares limit_group of 31b -> no turns
+        clock2 = FakeClock()
+        pool2 = ModelPool(clock=clock2.now, sleep=clock2.sleep, random=lambda: 0.0)
+        same_group_26 = replace(m26, limit_group=m31.limit_group)
+        llm2 = ResilientLlm(
+            "default", (m31, same_group_26, mor), pool2, temperature=0.3, take_turns=True
+        )
+        calls2: list[tuple[str, float]] = []
+
+        async def fail_google(*, model: str, **kwargs: Any) -> ModelResponse:
+            calls2.append((model, round(clock2.now(), 2)))
+            if model != mor.model:
+                raise self._503(model)
+            return _make_response("ok", model=model)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=fail_google):
+            self.assertEqual(asyncio.run(llm2.invoke("hi")), "ok")
+        self.assertEqual(
+            calls2,
+            [
+                (m31.model, 0.0),
+                (m31.model, 2.5),
+                (m31.model, 7.5),
+                (m26.model, 9.7),
+                (m26.model, 12.2),
+                (m26.model, 17.2),
+                (mor.model, 17.2),
+            ],
+        )
+
+        # Case 3: 26b has access="free_tier" -> no turns
+        clock3 = FakeClock()
+        pool3 = ModelPool(clock=clock3.now, sleep=clock3.sleep, random=lambda: 0.0)
+        tier_26 = replace(m26, access="free_tier")
+        llm3 = ResilientLlm("default", (m31, tier_26, mor), pool3, temperature=0.3, take_turns=True)
+        calls3: list[tuple[str, float]] = []
+
+        async def fail_31b_3(*, model: str, **kwargs: Any) -> ModelResponse:
+            calls3.append((model, round(clock3.now(), 2)))
+            if model == m31.model:
+                raise self._503(model)
+            return _make_response("ok", model=model)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=fail_31b_3):
+            self.assertEqual(asyncio.run(llm3.invoke("hi")), "ok")
+        self.assertEqual(
+            calls3,
+            [(m31.model, 0.0), (m31.model, 2.5), (m31.model, 7.5), (m26.model, 7.5)],
+        )
+
+    def test_failed_turn_breaker_counts_failures_timeouts_resets_and_early_exits(self) -> None:
+        m31_link, m26_link, _ = _links_3()
+        m31 = m31_link.model
+
+        # 31b always fails, 26b answers, 30 calls -> 31b called 9 times then never
+        clock = FakeClock()
+        pool = ModelPool(clock=clock.now, sleep=clock.sleep, random=lambda: 0.0)
+        llm = ResilientLlm("default", _links_3(), pool, temperature=0.3, take_turns=True)
+        seen: list[str] = []
+
+        async def always_503(*, model: str, **kwargs: Any) -> ModelResponse:
+            seen.append(model)
+            if model == m31:
+                raise self._503(model)
+            return _make_response("ok", model=model)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=always_503):
+            for _ in range(30):
+                self.assertEqual(asyncio.run(llm.invoke("hi")), "ok")
+        self.assertEqual(seen.count(m31), 9)
+
+        # 31b always hangs, 26b answers, 6 calls -> 31b called 3 times then never
+        clock2 = FakeClock()
+        pool2 = ModelPool(clock=clock2.now, sleep=clock2.sleep, random=lambda: 0.0)
+        llm2 = ResilientLlm("default", _links_3(), pool2, temperature=0.3, take_turns=True)
+        seen2: list[str] = []
+
+        async def always_hang(*, model: str, **kwargs: Any) -> ModelResponse:
+            seen2.append(model)
+            if model == m31:
+                await clock2.sleep(10_000.0)
+                return _make_response("never", model=model)
+            return _make_response("ok", model=model)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=always_hang):
+            for _ in range(6):
+                self.assertEqual(asyncio.run(llm2.invoke("hi")), "ok")
+        self.assertEqual(seen2.count(m31), 3)
+
+        # 31b fails 8 times, answers once, then fails -> not skipped after 8 more, skipped after 9th
+        clock3 = FakeClock()
+        pool3 = ModelPool(clock=clock3.now, sleep=clock3.sleep, random=lambda: 0.0)
+        llm3 = ResilientLlm("default", _links_3(), pool3, temperature=0.3, take_turns=True)
+        state = {"succeed_31b": False}
+
+        async def toggle_31b(*, model: str, **kwargs: Any) -> ModelResponse:
+            if model == m31 and not state["succeed_31b"]:
+                raise self._503(model)
+            return _make_response("ok", model=model)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=toggle_31b):
+            for _ in range(8):
+                asyncio.run(llm3.invoke("hi"))
+            self.assertFalse(pool3.is_skipped(m31_link))
+            state["succeed_31b"] = True
+            asyncio.run(llm3.invoke("hi"))
+            state["succeed_31b"] = False
+            for _ in range(8):
+                asyncio.run(llm3.invoke("hi"))
+            self.assertFalse(pool3.is_skipped(m31_link))
+            asyncio.run(llm3.invoke("hi"))
+            self.assertTrue(pool3.is_skipped(m31_link))
+
+        # 31b answers 429 asking for 90s, 26b answers -> 3 calls to 31b, then never
+        clock4 = FakeClock()
+        pool4 = ModelPool(clock=clock4.now, sleep=clock4.sleep, random=lambda: 0.0)
+        llm4 = ResilientLlm("default", _links_3(), pool4, temperature=0.3, take_turns=True)
+        seen4: list[str] = []
+
+        async def hint_90(*, model: str, **kwargs: Any) -> ModelResponse:
+            seen4.append(model)
+            if model == m31:
+                raise self._429_hint(model, 90)
+            return _make_response("ok", model=model)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=hint_90):
+            for _ in range(10):
+                self.assertEqual(asyncio.run(llm4.invoke("hi")), "ok")
+        self.assertEqual(seen4.count(m31), 3)
+        self.assertFalse(pool4.is_skipped(m26_link))
+
+    def test_pacing_deadline_in_group_only_drops_that_link_until_all_exhausted(self) -> None:
+        clock = FakeClock()
+        pool = ModelPool(clock=clock.now, sleep=clock.sleep, random=lambda: 0.0)
+        links = _links_3()[:2]
+        llm = ResilientLlm("default", links, pool, temperature=0.3, take_turns=True)
+        calls: list[tuple[str, float]] = []
+
+        async def answer_fast(*, model: str, **kwargs: Any) -> ModelResponse:
+            calls.append((model, round(clock.now(), 2)))
+            return _make_response("ok", model=model)
+
+        prompt = "x" * 29_400
+
+        async def go() -> tuple[str, str]:
+            with question_scope(40.0, 150, members_to_stop_rounds=1, clock=clock.now):
+                r1 = await llm.invoke(prompt)
+                r2 = await llm.invoke(prompt)
+                with self.assertRaises(DeadlineExceeded):
+                    await llm.invoke(prompt)
+                return r1, r2
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=answer_fast):
+            r1, r2 = asyncio.run(go())
+
+        m31, m26 = (link.model for link in links)
+        self.assertEqual((r1, r2), ("ok", "ok"))
+        self.assertEqual(calls, [(m31, 0.0), (m26, 0.0)])
 
 
 if __name__ == "__main__":

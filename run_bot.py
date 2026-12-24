@@ -456,9 +456,17 @@ def _print_summary(
         q_agent_events = [
             ev.data for ev in agent_finished_events if ev.question_id == rec.question_id
         ]
-        q_conf_events = [ev.data for ev in confidence_events if ev.question_id == rec.question_id][
-            -1:
-        ]
+        conf_by_part: dict[Any, Mapping[str, Any]] = {}
+        for ev in confidence_events:
+            if ev.question_id == rec.question_id:
+                raw_part = ev.data.get("forecast_question_id")
+                part_key = (
+                    raw_part
+                    if isinstance(raw_part, (int, str)) and not isinstance(raw_part, bool)
+                    else None
+                )
+                conf_by_part[part_key] = ev.data
+        q_conf_events = list(conf_by_part.values())
         try:
             checks_lines = describe_checks(rec, q_agent_events, q_conf_events)
         except Exception as exc:  # noqa: BLE001 - display failures must never break a run report

@@ -1668,6 +1668,154 @@ class TestLoop(unittest.TestCase):
         self.assertIsNone(r_missing.context.class_name)
         self.assertEqual(r_missing.context.check.refused, "no_start")
 
+    def test_extra_step_exact_step_and_time_boundaries_and_failed_search_leaves_no_note(
+        self,
+    ) -> None:
+        from agent.search import SearchError
+
+        real_texts, _ = load_texts(AGENT_DIR, today=date(2027, 1, 5))
+        now = datetime(2027, 1, 5, 12, 0, tzinfo=UTC)
+        price_hit = [
+            SearchHit(
+                "Market odds",
+                "https://news.example/market",
+                "2027-01-04",
+                "Polymarket puts Yes at 40% for this exact question.",
+            )
+        ]
+        far_finish = json.dumps(
+            {
+                "tool": "finish",
+                "args": {
+                    "class": "ELECT",
+                    "start": {
+                        "kind": "price",
+                        "value": 0.40,
+                        "source": "Polymarket",
+                        "date": "2027-01-04",
+                        "same_question": True,
+                    },
+                    "reasoning": GOOD_REASONING,
+                    "probability": 0.75,
+                },
+            }
+        )
+        moved_finish = json.dumps(
+            {
+                "tool": "finish",
+                "args": {
+                    "class": "ELECT",
+                    "start": {
+                        "kind": "price",
+                        "value": 0.40,
+                        "source": "Polymarket",
+                        "date": "2027-01-04",
+                        "same_question": True,
+                    },
+                    "reasoning": GOOD_REASONING,
+                    "probability": 0.45,
+                },
+            }
+        )
+
+        def _run_boundary(
+            *, max_steps: int, time_left_val: float
+        ) -> tuple[Any, list[tuple[str, dict[str, Any]]]]:
+            lim = self._limits(max_steps=max_steps)
+            tb = build_toolbox(
+                ("web_search",),
+                lim,
+                read_page=lambda u: Page(u, "ok", False, 1),
+                search=lambda q, recent_days=None: price_hit,
+                fred=None,
+            )
+            seq = iter(
+                [
+                    json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}),
+                    far_finish,
+                    moved_finish,
+                ]
+            )
+            evts: list[tuple[str, dict[str, Any]]] = []
+
+            async def _ask(msgs: list[dict[str, str]], timeout_s: float) -> str:
+                return next(seq)
+
+            res = asyncio.run(
+                run_agent(
+                    _binary_q(),
+                    ask=_ask,
+                    toolbox=tb,
+                    limits=lim,
+                    texts=real_texts,
+                    now=now,
+                    clock=lambda: 0.0,
+                    time_left=lambda: time_left_val,
+                    record=lambda ev, d: evts.append((ev, d)),
+                    clean=lambda s: s,
+                    archive=lambda _s: "sha-1",
+                    by_class=True,
+                )
+            )
+            return res, evts
+
+        # Reply 2 of 3 -> not asked; reply 2 of 4 -> asked
+        r_s3, ev_s3 = _run_boundary(max_steps=3, time_left_val=1200.0)
+        self.assertIsNone(r_s3.first_context)
+        self.assertFalse(any(d.get("status") == "look_again" for _, d in ev_s3))
+
+        r_s4, ev_s4 = _run_boundary(max_steps=4, time_left_val=1200.0)
+        self.assertIsNotNone(r_s4.first_context)
+        self.assertTrue(any(d.get("status") == "look_again" for _, d in ev_s4))
+
+        # time_left() == 420 -> not asked; 421 -> asked
+        r_t420, ev_t420 = _run_boundary(max_steps=12, time_left_val=420.0)
+        self.assertIsNone(r_t420.first_context)
+        self.assertFalse(any(d.get("status") == "look_again" for _, d in ev_t420))
+
+        r_t421, ev_t421 = _run_boundary(max_steps=12, time_left_val=421.0)
+        self.assertIsNotNone(r_t421.first_context)
+        self.assertTrue(any(d.get("status") == "look_again" for _, d in ev_t421))
+
+        # A search that fails leaves no note
+        def _boom_search(query: str, *, recent_days: int | None = None) -> list[SearchHit]:
+            raise SearchError("upstream timeout")
+
+        lim_fail = self._limits()
+        tb_fail = build_toolbox(
+            ("web_search",),
+            lim_fail,
+            read_page=lambda u: Page(u, "ok", False, 1),
+            search=_boom_search,
+            fred=None,
+        )
+        seq_fail = iter(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "failing query"}}),
+                _finish_reply(0.45),
+            ]
+        )
+
+        async def _ask_fail(msgs: list[dict[str, str]], timeout_s: float) -> str:
+            return next(seq_fail)
+
+        r_fail = asyncio.run(
+            run_agent(
+                _binary_q(),
+                ask=_ask_fail,
+                toolbox=tb_fail,
+                limits=lim_fail,
+                texts=_small_texts(),
+                now=now,
+                clock=lambda: 0.0,
+                time_left=lambda: 1200.0,
+                record=lambda _ev, _d: None,
+                clean=lambda s: s,
+                archive=lambda _s: "sha-fail",
+            )
+        )
+        self.assertEqual(r_fail.notes, ())
+
 
 if __name__ == "__main__":
     unittest.main()
