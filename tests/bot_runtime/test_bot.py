@@ -1180,6 +1180,26 @@ class TestRoboBotRobustness(_IsolatedBotTest):
                 self.assertIn(30, started.data["question_ids"])
         self.assertIn(30, seen_qids)
 
+    def test_member_guard_sets_last_try_only_on_final_attempt(self) -> None:
+        from bot_runtime.resilient_llm import another_try_follows, held_early, hold_early
+
+        seen: list[tuple[bool, Any]] = []
+
+        class _RetryProbeBot(RoboBot):
+            async def _run_forecast_on_binary(
+                self, question: BinaryQuestion, research: str
+            ) -> ReasonedPrediction[float]:
+                seen.append((another_try_follows(), held_early()))
+                if len(seen) == 1:
+                    hold_early("from-first-try")
+                    raise ValueError("recoverable first-try error")
+                return ReasonedPrediction(prediction_value=0.45, reasoning="second try ok")
+
+        bot, _ = self._make_bot(publish=False, predictions_per_question=1, bot_cls=_RetryProbeBot)
+        reports = asyncio.run(bot.forecast_questions([_make_binary(991, 1991)]))
+        self.assertEqual(len(reports), 1)
+        self.assertEqual(seen, [(True, None), (False, "from-first-try")])
+
 
 if __name__ == "__main__":
     unittest.main()

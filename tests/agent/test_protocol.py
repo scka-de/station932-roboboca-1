@@ -112,6 +112,20 @@ class TestProtocol(unittest.TestCase):
         self.assertEqual(action.tool, "finish")
         self.assertIn("\n", action.args["reasoning"])
         self.assertEqual(action.args["probability"], 0.42)
+        self.assertIsNone(action.estimate)
+
+    def test_action_carries_raw_estimate_without_validating_it(self) -> None:
+        raw_obj = '{"thought":"t","estimate":{"probability":0.12,"why":"ok"},"tool":"web_search","args":{"query":"a"}}'
+        act = parse_action(raw_obj)
+        self.assertEqual(act.estimate, {"probability": 0.12, "why": "ok"})
+
+        raw_bad_est = '{"tool":"open_page","estimate":"12%","args":{"url":"https://e.org"}}'
+        act_str = parse_action(raw_bad_est)
+        self.assertEqual(act_str.estimate, "12%")
+
+        raw_list_est = '{"tool":"open_page","estimate":[1,2],"args":{"url":"https://e.org"}}'
+        act_list = parse_action(raw_list_est)
+        self.assertEqual(act_list.estimate, [1, 2])
 
 
 if __name__ == "__main__":

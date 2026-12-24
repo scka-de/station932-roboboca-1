@@ -1972,6 +1972,943 @@ class TestLoop(unittest.TestCase):
             elect_line,
         )
 
+    def test_early_answer_all_cases_binary_date_mc_prompts_and_size(self) -> None:
+        import re
+        from unittest.mock import patch
+
+        from forecasting_tools.data_models.multiple_choice_report import PredictedOptionList
+        from forecasting_tools.data_models.numeric_report import NumericDistribution
+        from forecasting_tools.data_models.questions import (
+            DateQuestion,
+            DiscreteQuestion,
+            MultipleChoiceQuestion,
+            NumericQuestion,
+        )
+
+        from agent.answer import early_format
+        from agent.loop import _EARLY_REMINDER_TEXT, AgentRun
+
+        now = datetime(2027, 1, 5, 12, 0, tzinfo=UTC)
+        real_texts, _ = load_texts(AGENT_DIR, today=date(2027, 1, 5))
+
+        def _search_reply(est: Any = None, query: str = "check") -> str:
+            obj: dict[str, Any] = {"tool": "web_search", "args": {"query": query}}
+            if est is not None:
+                obj["estimate"] = est
+            return json.dumps(obj)
+
+        def _page_reply(est: Any = None, url: str = "https://e.org/1") -> str:
+            obj: dict[str, Any] = {"tool": "open_page", "args": {"url": url}}
+            if est is not None:
+                obj["estimate"] = est
+            return json.dumps(obj)
+
+        def _run_early(
+            replies: list[str | BaseException],
+            *,
+            question: Any = None,
+            early_answer: bool = True,
+            by_class: bool = False,
+            another_try: bool = False,
+            held: AgentRun | None = None,
+            hold_out: list[AgentRun] | None = None,
+            time_left_val: float = 900.0,
+            limits: AgentLimits | None = None,
+            tools: tuple[str, ...] = ("web_search", "open_page", "calc"),
+            search_hits: list[SearchHit] | None = None,
+            page_text: str = "Polymarket shows Yes at 40%.",
+            archive_fn: Any = None,
+            texts: AgentTexts | None = None,
+        ) -> tuple[
+            Any, list[tuple[str, dict[str, Any]]], list[list[dict[str, str]]], list[dict[str, Any]]
+        ]:
+            q = question if question is not None else _binary_q()
+            lim = limits if limits is not None else self._limits()
+            hits = (
+                search_hits
+                if search_hits is not None
+                else [
+                    SearchHit(
+                        "Odds",
+                        "https://news.example/odds",
+                        "2027-01-04",
+                        "Polymarket shows Yes at 40% for this exact question.",
+                    )
+                ]
+            )
+            page_calls: list[dict[str, Any]] = []
+
+            def _read_page(u: str) -> Page:
+                page_calls.append({"url": u})
+                return Page(u, page_text, False, 1)
+
+            tb = build_toolbox(
+                tools,
+                lim,
+                read_page=_read_page,
+                search=(lambda query, recent_days=None: hits) if "web_search" in tools else None,
+                fred=None,
+            )
+            it = iter(replies)
+            seen: list[list[dict[str, str]]] = []
+            evts: list[tuple[str, dict[str, Any]]] = []
+
+            async def _ask(msgs: list[dict[str, str]], timeout_s: float) -> str:
+                seen.append([dict(m) for m in msgs])
+                nxt = next(it)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+
+            res = asyncio.run(
+                run_agent(
+                    q,
+                    ask=_ask,
+                    toolbox=tb,
+                    limits=lim,
+                    texts=texts if texts is not None else _small_texts(),
+                    now=now,
+                    clock=lambda: 0.0,
+                    time_left=lambda: time_left_val,
+                    record=lambda ev, d: evts.append((ev, d)),
+                    clean=lambda s: s,
+                    archive=archive_fn if archive_fn is not None else (lambda _s: "sha-1"),
+                    by_class=by_class,
+                    early_answer=early_answer,
+                    another_try=lambda: another_try,
+                    held=held,
+                    hold=(lambda r: hold_out.append(r))
+                    if hold_out is not None
+                    else (lambda _r: None),
+                )
+            )
+            return res, evts, seen, page_calls
+
+        # Case 1: search (useful); page with 0.12, why "Polls show 12%"; fails -> 0.12, early
+        r1, ev1, _, _ = _run_early(
+            [
+                _search_reply(),
+                _page_reply({"probability": 0.12, "why": "Polls show 12%"}),
+                AllModelsFailed("down"),
+            ]
+        )
+        self.assertAlmostEqual(float(r1.answer.prediction), 0.12, places=6)
+        self.assertTrue(r1.early)
+        self.assertEqual(
+            r1.answer.reasoning,
+            "Early forecast: the run stopped before the final answer. This is the last valid "
+            "estimate the model gave, after at least one search or page had returned a result.\n"
+            "Main reason at that point: Polls show 12%",
+        )
+        fin1 = ev1[-1][1]
+        self.assertTrue(fin1["early_answer"])
+        self.assertTrue(fin1["kept_answer"])
+        self.assertEqual(fin1["early_step"], 2)
+        self.assertEqual(fin1["early_from"], "this_try")
+        self.assertEqual(fin1["time_left_s"], 900.0)
+        self.assertFalse(fin1["unexpected_error"])
+
+        # Case 2: search with 0.30 (useful); fails -> raised; step 1 valid, evidence False, value 0.30; early_step None
+        ev2: list[tuple[str, dict[str, Any]]] = []
+        with self.assertRaises(AllModelsFailed):
+            lim2 = self._limits()
+            tb2 = build_toolbox(
+                ("web_search",),
+                lim2,
+                read_page=lambda u: Page(u, "x", False, 1),
+                search=lambda q, recent_days=None: [SearchHit("T", "https://e.org", None, "S")],
+                fred=None,
+            )
+            it2 = iter([_search_reply({"probability": 0.30}), AllModelsFailed("down")])
+
+            async def _ask2(msgs: list[dict[str, str]], timeout_s: float) -> str:
+                nxt = next(it2)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+
+            asyncio.run(
+                run_agent(
+                    _binary_q(),
+                    ask=_ask2,
+                    toolbox=tb2,
+                    limits=lim2,
+                    texts=_small_texts(),
+                    now=now,
+                    clock=lambda: 0.0,
+                    time_left=lambda: 900.0,
+                    record=lambda ev, d: ev2.append((ev, d)),
+                    clean=lambda s: s,
+                    archive=lambda _s: "sha",
+                    early_answer=True,
+                )
+            )
+        step1_est = ev2[0][1]["estimate"]
+        self.assertEqual(step1_est["status"], "valid")
+        self.assertFalse(step1_est["evidence"])
+        self.assertEqual(step1_est["value"], {"probability_yes": 0.30})
+        self.assertIsNone(ev2[-1][1]["early_step"])
+
+        # Case 3: search; page 0.12; page prob 12; fails -> 0.12, step 3 invalid, bad_replies 0, tool ran
+        r3, ev3, _, pages3 = _run_early(
+            [
+                _search_reply(),
+                _page_reply({"probability": 0.12}, url="https://e.org/1"),
+                _page_reply({"probability": 12}, url="https://e.org/2"),
+                AllModelsFailed("down"),
+            ]
+        )
+        self.assertAlmostEqual(float(r3.answer.prediction), 0.12, places=6)
+        steps3 = [d for e, d in ev3 if e == "agent_step"]
+        self.assertEqual(steps3[2]["estimate"]["status"], "invalid")
+        self.assertEqual(ev3[-1][1]["bad_replies"], 0)
+        self.assertEqual(len(pages3), 2)
+
+        # Case 4: finish 0.70 (sent back); search 0.60 (evidence False); page 0.40; fails -> 0.40, early
+        r4, ev4, _, _ = _run_early(
+            [
+                _finish_reply(0.70),
+                _search_reply({"probability": 0.60}),
+                _page_reply({"probability": 0.40}),
+                AllModelsFailed("down"),
+            ]
+        )
+        self.assertAlmostEqual(float(r4.answer.prediction), 0.40, places=6)
+        self.assertTrue(r4.early)
+        self.assertTrue(ev4[-1][1]["early_answer"])
+
+        # Case 5: finish 0.70 (sent back); search without estimate; fails -> 0.70, not early
+        r5, ev5, _, _ = _run_early([_finish_reply(0.70), _search_reply(), AllModelsFailed("down")])
+        self.assertAlmostEqual(float(r5.answer.prediction), 0.70, places=6)
+        self.assertFalse(r5.early)
+        self.assertFalse(ev5[-1][1]["early_answer"])
+        self.assertTrue(ev5[-1][1]["kept_answer"])
+
+        # Case 6: search; page 0.12; finish 0.20 -> 0.20, not early, not kept, early_step 2
+        r6, ev6, _, _ = _run_early(
+            [_search_reply(), _page_reply({"probability": 0.12}), _finish_reply(0.20)]
+        )
+        self.assertAlmostEqual(float(r6.answer.prediction), 0.20, places=6)
+        self.assertFalse(r6.early)
+        self.assertFalse(ev6[-1][1]["early_answer"])
+        self.assertFalse(ev6[-1][1]["kept_answer"])
+        self.assertEqual(ev6[-1][1]["early_step"], 2)
+
+        # Case 7: search; page 0.12; 3 bad replies -> 0.12, early
+        r7, ev7, _, _ = _run_early(
+            [_search_reply(), _page_reply({"probability": 0.12}), "bad1", "bad2", "bad3"]
+        )
+        self.assertAlmostEqual(float(r7.answer.prediction), 0.12, places=6)
+        self.assertTrue(r7.early)
+        self.assertFalse(ev7[-1][1]["unexpected_error"])
+
+        # Case 8: as 7 with another_try=True -> raised, hold got 0.12, early_answer False, early_step 2
+        held_box: list[AgentRun] = []
+        ev8: list[tuple[str, dict[str, Any]]] = []
+        with self.assertRaises(AgentFailed):
+            lim8 = self._limits()
+            tb8 = build_toolbox(
+                ("web_search", "open_page"),
+                lim8,
+                read_page=lambda u: Page(u, "x", False, 1),
+                search=lambda q, recent_days=None: [SearchHit("T", "https://e.org", None, "S")],
+                fred=None,
+            )
+            it8 = iter(
+                [_search_reply(), _page_reply({"probability": 0.12}), "bad1", "bad2", "bad3"]
+            )
+
+            async def _ask8(msgs: list[dict[str, str]], timeout_s: float) -> str:
+                return next(it8)
+
+            asyncio.run(
+                run_agent(
+                    _binary_q(),
+                    ask=_ask8,
+                    toolbox=tb8,
+                    limits=lim8,
+                    texts=_small_texts(),
+                    now=now,
+                    clock=lambda: 0.0,
+                    time_left=lambda: 900.0,
+                    record=lambda ev, d: ev8.append((ev, d)),
+                    clean=lambda s: s,
+                    archive=lambda _s: "sha",
+                    early_answer=True,
+                    another_try=lambda: True,
+                    hold=held_box.append,
+                )
+            )
+        self.assertEqual(len(held_box), 1)
+        self.assertAlmostEqual(float(held_box[0].answer.prediction), 0.12, places=6)
+        self.assertFalse(ev8[-1][1]["early_answer"])
+        self.assertEqual(ev8[-1][1]["early_step"], 2)
+
+        held_run = held_box[0]
+
+        # Case 9a: held 0.12; no reply, fails -> 0.12, early_from earlier_try
+        r9a, ev9a, _, _ = _run_early([AllModelsFailed("down")], held=held_run)
+        self.assertAlmostEqual(float(r9a.answer.prediction), 0.12, places=6)
+        self.assertTrue(r9a.early)
+        self.assertEqual(ev9a[-1][1]["early_from"], "earlier_try")
+
+        # Case 9b: held 0.12; search; page 0.30; fails -> 0.30, this_try
+        r9b, ev9b, _, _ = _run_early(
+            [_search_reply(), _page_reply({"probability": 0.30}), AllModelsFailed("down")],
+            held=held_run,
+        )
+        self.assertAlmostEqual(float(r9b.answer.prediction), 0.30, places=6)
+        self.assertEqual(ev9b[-1][1]["early_from"], "this_try")
+
+        # Case 9c: held 0.12; search; finish 0.20 -> 0.20, not early
+        r9c, _, _, _ = _run_early([_search_reply(), _finish_reply(0.20)], held=held_run)
+        self.assertAlmostEqual(float(r9c.answer.prediction), 0.20, places=6)
+        self.assertFalse(r9c.early)
+
+        # Case 9d & 9e: 400s left, finish 0.70 nothing read -> with held returns 0.12 (earlier_try); without -> 0.70
+        r9d, ev9d, _, _ = _run_early([_finish_reply(0.70)], held=held_run, time_left_val=400.0)
+        self.assertAlmostEqual(float(r9d.answer.prediction), 0.12, places=6)
+        self.assertTrue(r9d.early)
+        self.assertEqual(ev9d[-1][1]["early_from"], "earlier_try")
+
+        r9e, _, _, _ = _run_early([_finish_reply(0.70)], held=None, time_left_val=400.0)
+        self.assertAlmostEqual(float(r9e.answer.prediction), 0.70, places=6)
+        self.assertFalse(r9e.early)
+
+        # Case 9f: held 0.12; finish 0.70 (sent back, nothing read); fails -> 0.12, earlier_try
+        r9f, ev9f, _, _ = _run_early([_finish_reply(0.70), AllModelsFailed("down")], held=held_run)
+        self.assertAlmostEqual(float(r9f.answer.prediction), 0.12, places=6)
+        self.assertTrue(r9f.early)
+        self.assertEqual(ev9f[-1][1]["early_from"], "earlier_try")
+
+        # Case 10: cancelled -> CancelledError raised, early_answer False
+        ev10: list[tuple[str, dict[str, Any]]] = []
+        with self.assertRaises(asyncio.CancelledError):
+            lim10 = self._limits()
+            tb10 = build_toolbox(
+                ("web_search", "open_page"),
+                lim10,
+                read_page=lambda u: Page(u, "x", False, 1),
+                search=lambda q, recent_days=None: [SearchHit("T", "https://e.org", None, "S")],
+                fred=None,
+            )
+            it10 = iter(
+                [_search_reply(), _page_reply({"probability": 0.12}), asyncio.CancelledError()]
+            )
+
+            async def _ask10(msgs: list[dict[str, str]], timeout_s: float) -> str:
+                nxt = next(it10)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+
+            asyncio.run(
+                run_agent(
+                    _binary_q(),
+                    ask=_ask10,
+                    toolbox=tb10,
+                    limits=lim10,
+                    texts=_small_texts(),
+                    now=now,
+                    clock=lambda: 0.0,
+                    time_left=lambda: 900.0,
+                    record=lambda ev, d: ev10.append((ev, d)),
+                    clean=lambda s: s,
+                    archive=lambda _s: "sha",
+                    early_answer=True,
+                )
+            )
+        self.assertFalse(ev10[-1][1]["early_answer"])
+
+        # Case 11: search; estimate "12%", then list, then absent; fails -> raised, invalid/invalid/absent, bad_replies 0
+        ev11: list[tuple[str, dict[str, Any]]] = []
+        with self.assertRaises(AllModelsFailed):
+            lim11 = self._limits()
+            tb11 = build_toolbox(
+                ("web_search", "open_page"),
+                lim11,
+                read_page=lambda u: Page(u, "x", False, 1),
+                search=lambda q, recent_days=None: [SearchHit("T", "https://e.org", None, "S")],
+                fred=None,
+            )
+            it11 = iter(
+                [
+                    _search_reply(),
+                    _page_reply("12%", url="https://e.org/1"),
+                    _page_reply([0.12], url="https://e.org/2"),
+                    _page_reply(None, url="https://e.org/3"),
+                    AllModelsFailed("down"),
+                ]
+            )
+
+            async def _ask11(msgs: list[dict[str, str]], timeout_s: float) -> str:
+                nxt = next(it11)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+
+            asyncio.run(
+                run_agent(
+                    _binary_q(),
+                    ask=_ask11,
+                    toolbox=tb11,
+                    limits=lim11,
+                    texts=_small_texts(),
+                    now=now,
+                    clock=lambda: 0.0,
+                    time_left=lambda: 900.0,
+                    record=lambda ev, d: ev11.append((ev, d)),
+                    clean=lambda s: s,
+                    archive=lambda _s: "sha",
+                    early_answer=True,
+                )
+            )
+        st11 = [d["estimate"]["status"] for e, d in ev11 if e == "agent_step"]
+        self.assertEqual(st11[1:4], ["invalid", "invalid", "absent"])
+        self.assertEqual(ev11[-1][1]["bad_replies"], 0)
+
+        # Case 12: search; forced to finish (max_steps=2), answers with tool and 0.15; fails -> 0.15, early
+        r12, _, _, _ = _run_early(
+            [
+                _search_reply(),
+                _page_reply({"probability": 0.15}),
+                AllModelsFailed("down"),
+            ],
+            limits=self._limits(max_steps=2),
+        )
+        self.assertAlmostEqual(float(r12.answer.prediction), 0.15, places=6)
+        self.assertTrue(r12.early)
+
+        # Case 13: by_class price 0.40 read, finish 0.70 look_again, page 0.55, fails -> 0.55, class/price/first_context kept
+        fin_cls = json.dumps(
+            {
+                "tool": "finish",
+                "args": {
+                    "class": "ELECT",
+                    "start": {
+                        "kind": "price",
+                        "value": 0.40,
+                        "source": "Polymarket",
+                        "date": "2027-01-04",
+                        "same_question": True,
+                    },
+                    "reasoning": GOOD_REASONING,
+                    "probability": 0.70,
+                },
+            }
+        )
+        r13, _, _, _ = _run_early(
+            [_search_reply(), fin_cls, _page_reply({"probability": 0.55}), AllModelsFailed("down")],
+            by_class=True,
+            texts=real_texts,
+        )
+        self.assertAlmostEqual(float(r13.answer.prediction), 0.55, places=6)
+        self.assertTrue(r13.early)
+        self.assertEqual(r13.context.class_name, "ELECT")
+        self.assertEqual(r13.context.check.price, 0.40)
+        self.assertAlmostEqual(r13.context.value or 0.0, 0.55, places=6)
+        self.assertIsNotNone(r13.first_context)
+        from agent.confidence import price_level
+
+        lvl13, dist13 = price_level(r13.context.value or 0.0, r13.context.check.price or 0.0)
+        self.assertEqual(lvl13, "medium")
+        self.assertAlmostEqual(dist13, 0.15, places=6)
+
+        # Case 14: count_range with its own so_far in args and 0.12 at top -> tool got so_far, 0.12 early
+        r14, ev14, _, _ = _run_early(
+            [
+                _search_reply(),
+                json.dumps(
+                    {
+                        "estimate": {"probability": 0.12},
+                        "tool": "count_range",
+                        "args": {"history": [2, 4, 3, 5], "remaining_periods": 2, "so_far": 3},
+                    }
+                ),
+                AllModelsFailed("down"),
+            ]
+        )
+        self.assertAlmostEqual(float(r14.answer.prediction), 0.12, places=6)
+        self.assertTrue(r14.early)
+        steps14 = [d for e, d in ev14 if e == "agent_step"]
+        self.assertEqual(steps14[1]["status"], "ok")
+        self.assertEqual(steps14[1]["args"]["so_far"], 3)
+
+        # Case 15: misplaced estimate inside args -> 0.12 early, misplaced True, tool did not get estimate
+        r15, ev15, _, _ = _run_early(
+            [
+                _search_reply(),
+                json.dumps(
+                    {
+                        "tool": "open_page",
+                        "args": {"url": "https://e.org/1", "estimate": {"probability": 0.12}},
+                    }
+                ),
+                AllModelsFailed("down"),
+            ]
+        )
+        self.assertAlmostEqual(float(r15.answer.prediction), 0.12, places=6)
+        self.assertTrue(r15.early)
+        steps15 = [d for e, d in ev15 if e == "agent_step"]
+        self.assertTrue(steps15[1]["estimate"]["misplaced"])
+        self.assertNotIn("estimate", steps15[1]["args"])
+
+        # Case 16: NaN in estimate -> bad_replies 1, then page 0.12 -> 0.12 early
+        r16, ev16, _, _ = _run_early(
+            [
+                _search_reply(),
+                '{"estimate":{"probability":NaN},"tool":"open_page","args":{"url":"https://e.org/1"}}',
+                _page_reply({"probability": 0.12}, url="https://e.org/2"),
+                AllModelsFailed("down"),
+            ]
+        )
+        self.assertAlmostEqual(float(r16.answer.prediction), 0.12, places=6)
+        self.assertEqual(ev16[-1][1]["bad_replies"], 1)
+
+        # Case 17: archive raises KeyError on page text -> 0.12 early, unexpected_error True, one logger.error
+        def _boom_archive(txt: str) -> str | None:
+            if "PAGE_TRIGGER_BOOM" in txt:
+                raise KeyError("boom-archive")
+            return "sha-ok"
+
+        with self.assertLogs("agent.loop", level="ERROR") as err_logs:
+            r17, ev17, _, _ = _run_early(
+                [_search_reply(), _page_reply({"probability": 0.12})],
+                page_text="PAGE_TRIGGER_BOOM",
+                archive_fn=_boom_archive,
+            )
+        self.assertAlmostEqual(float(r17.answer.prediction), 0.12, places=6)
+        self.assertTrue(r17.early)
+        self.assertTrue(ev17[-1][1]["unexpected_error"])
+        self.assertEqual(len(err_logs.output), 1)
+        self.assertIn("KeyError", err_logs.output[0])
+
+        # Case 18: read_early raises RuntimeError -> status invalid, then finish 0.20 succeeds
+        with patch("agent.loop.read_early", side_effect=RuntimeError("bug-in-reader")):
+            r18, ev18, _, _ = _run_early(
+                [_search_reply(), _page_reply({"probability": 0.12}), _finish_reply(0.20)]
+            )
+        self.assertAlmostEqual(float(r18.answer.prediction), 0.20, places=6)
+        steps18 = [d for e, d in ev18 if e == "agent_step"]
+        self.assertEqual(steps18[1]["estimate"]["status"], "invalid")
+
+        # Case 19: Case 1 with option off -> raised, no 'estimate' key in steps
+        ev19: list[tuple[str, dict[str, Any]]] = []
+        with self.assertRaises(AllModelsFailed):
+            lim19 = self._limits()
+            tb19 = build_toolbox(
+                ("web_search", "open_page"),
+                lim19,
+                read_page=lambda u: Page(u, "x", False, 1),
+                search=lambda q, recent_days=None: [SearchHit("T", "https://e.org", None, "S")],
+                fred=None,
+            )
+            it19 = iter(
+                [_search_reply(), _page_reply({"probability": 0.12}), AllModelsFailed("down")]
+            )
+
+            async def _ask19(msgs: list[dict[str, str]], timeout_s: float) -> str:
+                nxt = next(it19)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+
+            asyncio.run(
+                run_agent(
+                    _binary_q(),
+                    ask=_ask19,
+                    toolbox=tb19,
+                    limits=lim19,
+                    texts=_small_texts(),
+                    now=now,
+                    clock=lambda: 0.0,
+                    time_left=lambda: 900.0,
+                    record=lambda ev, d: ev19.append((ev, d)),
+                    clean=lambda s: s,
+                    archive=lambda _s: "sha",
+                    early_answer=False,
+                )
+            )
+        for e, d in ev19:
+            if e == "agent_step":
+                self.assertNotIn("estimate", d)
+
+        # Cases 1, 3, and 11 on DateQuestion and MultipleChoiceQuestion
+        q_date = DateQuestion(
+            question_text="When will launch occur?",
+            id_of_question=50,
+            id_of_post=500,
+            lower_bound=datetime(2027, 1, 1, tzinfo=UTC),
+            upper_bound=datetime(2027, 12, 31, tzinfo=UTC),
+            open_lower_bound=True,
+            open_upper_bound=True,
+            cdf_size=201,
+        )
+        valid_dates = {
+            "percentiles": {
+                "5": "2027-02-01",
+                "10": "2027-03-01",
+                "20": "2027-04-01",
+                "40": "2027-05-01",
+                "50": "2027-06-01",
+                "60": "2027-07-01",
+                "80": "2027-08-01",
+                "90": "2027-09-01",
+                "95": "2027-10-01",
+            },
+            "why": "Official target is mid-year.",
+        }
+        r_d1, _, _, _ = _run_early(
+            [_search_reply(), _page_reply(valid_dates), AllModelsFailed("down")],
+            question=q_date,
+        )
+        self.assertTrue(r_d1.early)
+        self.assertIsInstance(r_d1.answer.prediction, NumericDistribution)
+
+        r_d3, ev_d3, _, _ = _run_early(
+            [
+                _search_reply(),
+                _page_reply(valid_dates, url="https://e.org/1"),
+                _page_reply({"percentiles": {"5": "2027-02-01"}}, url="https://e.org/2"),
+                AllModelsFailed("down"),
+            ],
+            question=q_date,
+        )
+        self.assertTrue(r_d3.early)
+        self.assertEqual(
+            [d for e, d in ev_d3 if e == "agent_step"][2]["estimate"]["status"], "invalid"
+        )
+        with self.assertRaises(AllModelsFailed):
+            _run_early(
+                [
+                    _search_reply(),
+                    _page_reply("2027-06-01", url="https://e.org/1"),
+                    _page_reply(["2027-06-01"], url="https://e.org/2"),
+                    _page_reply(None, url="https://e.org/3"),
+                    AllModelsFailed("down"),
+                ],
+                question=q_date,
+            )
+
+        q_mc = MultipleChoiceQuestion(
+            question_text="Who wins?",
+            id_of_question=51,
+            id_of_post=501,
+            options=["Alpha", "Beta"],
+        )
+        valid_mc = {"probabilities": {"Alpha": 0.3, "Beta": 0.7}, "why": "Beta leads."}
+        r_m1, _, _, _ = _run_early(
+            [_search_reply(), _page_reply(valid_mc), AllModelsFailed("down")],
+            question=q_mc,
+        )
+        self.assertTrue(r_m1.early)
+        self.assertIsInstance(r_m1.answer.prediction, PredictedOptionList)
+
+        r_m3, ev_m3, _, _ = _run_early(
+            [
+                _search_reply(),
+                _page_reply(valid_mc, url="https://e.org/1"),
+                _page_reply({"probabilities": {"Alpha": 2.0, "Beta": 0.5}}, url="https://e.org/2"),
+                AllModelsFailed("down"),
+            ],
+            question=q_mc,
+        )
+        self.assertTrue(r_m3.early)
+        self.assertEqual(
+            [d for e, d in ev_m3 if e == "agent_step"][2]["estimate"]["status"], "invalid"
+        )
+        with self.assertRaises(AllModelsFailed):
+            _run_early(
+                [
+                    _search_reply(),
+                    _page_reply("50%", url="https://e.org/1"),
+                    _page_reply([0.5, 0.5], url="https://e.org/2"),
+                    _page_reply(None, url="https://e.org/3"),
+                    AllModelsFailed("down"),
+                ],
+                question=q_mc,
+            )
+
+        # Prompt equality & forbidden words across all question types
+        forbidden = re.compile(r"\b(new|news|schedule)\b", re.IGNORECASE)
+        self.assertIsNone(forbidden.search(_EARLY_REMINDER_TEXT))
+        q_num = NumericQuestion(
+            question_text="What index?",
+            id_of_question=52,
+            id_of_post=502,
+            lower_bound=0.0,
+            upper_bound=100.0,
+            open_lower_bound=False,
+            open_upper_bound=True,
+            cdf_size=201,
+        )
+        q_disc = DiscreteQuestion(
+            question_text="How many?",
+            id_of_question=53,
+            id_of_post=503,
+            lower_bound=-0.5,
+            upper_bound=10.5,
+            nominal_lower_bound=0.0,
+            nominal_upper_bound=10.0,
+            open_lower_bound=False,
+            open_upper_bound=False,
+            cdf_size=12,
+        )
+        fin_by_q: list[tuple[Any, str]] = [
+            (_binary_q(), _finish_reply(0.45)),
+            (
+                q_mc,
+                json.dumps(
+                    {
+                        "tool": "finish",
+                        "args": {
+                            "reasoning": GOOD_REASONING,
+                            "probabilities": {"Alpha": 0.4, "Beta": 0.6},
+                        },
+                    }
+                ),
+            ),
+            (
+                q_num,
+                json.dumps(
+                    {
+                        "tool": "finish",
+                        "args": {
+                            "reasoning": GOOD_REASONING,
+                            "percentiles": {
+                                "5": 10,
+                                "10": 20,
+                                "20": 30,
+                                "40": 40,
+                                "50": 50,
+                                "60": 60,
+                                "80": 70,
+                                "90": 80,
+                                "95": 90,
+                            },
+                        },
+                    }
+                ),
+            ),
+            (
+                q_disc,
+                json.dumps(
+                    {
+                        "tool": "finish",
+                        "args": {
+                            "reasoning": GOOD_REASONING,
+                            "percentiles": {
+                                "5": 1,
+                                "10": 1,
+                                "20": 2,
+                                "40": 3,
+                                "50": 4,
+                                "60": 5,
+                                "80": 6,
+                                "90": 7,
+                                "95": 8,
+                            },
+                        },
+                    }
+                ),
+            ),
+            (
+                q_date,
+                json.dumps(
+                    {
+                        "tool": "finish",
+                        "args": {
+                            "reasoning": GOOD_REASONING,
+                            "percentiles": valid_dates["percentiles"],
+                        },
+                    }
+                ),
+            ),
+        ]
+        for q_obj, fin_json in fin_by_q:
+            with self.subTest(prompt_qtype=type(q_obj).__name__):
+                # Default (no early_answer kwarg) == early_answer=False byte for byte
+                _, _, seen_def, _ = _run_early(
+                    [_search_reply(), fin_json], question=q_obj, early_answer=False
+                )
+                seen_omitted: list[list[dict[str, str]]] = []
+                lim_o = self._limits()
+                tb_o = build_toolbox(
+                    ("web_search", "open_page", "calc"),
+                    lim_o,
+                    read_page=lambda u: Page(u, "x", False, 1),
+                    search=lambda q, recent_days=None: [
+                        SearchHit(
+                            "Odds",
+                            "https://news.example/odds",
+                            "2027-01-04",
+                            "Polymarket shows Yes at 40% for this exact question.",
+                        )
+                    ],
+                    fred=None,
+                )
+                it_o = iter([_search_reply(), fin_json])
+
+                async def _ask_o(
+                    msgs: list[dict[str, str]],
+                    timeout_s: float,
+                    _seen: Any = seen_omitted,
+                    _it: Any = it_o,
+                ) -> str:
+                    _seen.append([dict(m) for m in msgs])
+                    return next(_it)
+
+                asyncio.run(
+                    run_agent(
+                        q_obj,
+                        ask=_ask_o,
+                        toolbox=tb_o,
+                        limits=lim_o,
+                        texts=_small_texts(),
+                        now=now,
+                        clock=lambda: 0.0,
+                        time_left=lambda: 900.0,
+                        record=lambda _e, _d: None,
+                        clean=lambda s: s,
+                        archive=lambda _s: "sha-1",
+                    )
+                )
+                self.assertEqual(seen_def, seen_omitted)
+
+                # With early_answer=True, ONLY the two added texts differ
+                _, _, seen_on, _ = _run_early(
+                    [_search_reply(), fin_json], question=q_obj, early_answer=True
+                )
+                self.assertEqual(seen_on[1][0], seen_def[1][0])
+                self.assertEqual(
+                    seen_on[1][1]["content"],
+                    f"{seen_def[1][1]['content']}\n\n{early_format(q_obj)}",
+                )
+                self.assertEqual(seen_on[1][2], seen_def[1][2])
+                self.assertEqual(
+                    seen_on[1][3]["content"],
+                    f"{seen_def[1][3]['content']}\n{_EARLY_REMINDER_TEXT}",
+                )
+
+        # Size comparison: numeric question, 12 replies with 9 percentiles each, 4000-char results
+        big_pcts = {
+            "5": 10,
+            "10": 20,
+            "20": 30,
+            "40": 40,
+            "50": 50,
+            "60": 60,
+            "80": 70,
+            "90": 80,
+            "95": 90,
+        }
+        for flag in (False, True):
+            lim_sz = self._limits(
+                max_steps=12, max_pages=12, max_result_chars=4000, max_context_chars=36000
+            )
+            replies_sz: list[str | BaseException] = []
+            for idx in range(1, 13):
+                est = (
+                    {
+                        "why": "Latest figures point to the middle of the range.",
+                        "percentiles": big_pcts,
+                    }
+                    if flag
+                    else None
+                )
+                replies_sz.append(_page_reply(est, url=f"https://e.org/p{idx}"))
+            replies_sz.append(
+                json.dumps(
+                    {
+                        "tool": "finish",
+                        "args": {"reasoning": GOOD_REASONING, "percentiles": big_pcts},
+                    }
+                )
+            )
+            _, ev_sz, _, _ = _run_early(
+                replies_sz,
+                question=q_num,
+                early_answer=flag,
+                limits=lim_sz,
+                page_text="D" * 4000,
+                texts=real_texts,
+            )
+            self.assertIn(ev_sz[-1][1]["forced_by"], ("steps", "size"))
+
+        # Additional edge cases:
+        # A. held estimate; two finish without reading; auto-search fails -> held is used
+        r_auto_fail, ev_af, _, _ = _run_early(
+            [_finish_reply(0.70), _finish_reply(0.70)],
+            held=held_run,
+            search_hits=[],
+        )
+        self.assertAlmostEqual(float(r_auto_fail.answer.prediction), 0.12, places=6)
+        self.assertTrue(r_auto_fail.early)
+        self.assertEqual(ev_af[-1][1]["early_from"], "earlier_try")
+        self.assertTrue(ev_af[-1][1]["early_answer"])
+
+        # B. Valid estimate, then a non-JSON reply -> non-JSON step has estimate=None (not old value)
+        _, ev_reset, _, _ = _run_early(
+            [_search_reply(), _page_reply({"probability": 0.12}), "not json", _finish_reply(0.30)]
+        )
+        steps_reset = [d for e, d in ev_reset if e == "agent_step"]
+        self.assertIsNotNone(steps_reset[1]["estimate"])
+        self.assertEqual(steps_reset[1]["estimate"]["status"], "valid")
+        self.assertEqual(steps_reset[2]["status"], "bad_reply")
+        self.assertIsNone(steps_reset[2]["estimate"])
+
+        # C. Failed search brings no reminder
+        from agent.search import SearchError
+
+        lim_fs = self._limits()
+        tb_fs = build_toolbox(
+            ("web_search",),
+            lim_fs,
+            read_page=lambda u: Page(u, "x", False, 1),
+            search=lambda q, recent_days=None: (_ for _ in ()).throw(SearchError("boom")),
+            fred=None,
+        )
+        seen_fs: list[list[dict[str, str]]] = []
+        it_fs = iter([_search_reply(), _finish_reply(0.45)])
+
+        async def _ask_fs(msgs: list[dict[str, str]], timeout_s: float) -> str:
+            seen_fs.append([dict(m) for m in msgs])
+            return next(it_fs)
+
+        asyncio.run(
+            run_agent(
+                _binary_q(),
+                ask=_ask_fs,
+                toolbox=tb_fs,
+                limits=lim_fs,
+                texts=_small_texts(),
+                now=now,
+                clock=lambda: 0.0,
+                time_left=lambda: 900.0,
+                record=lambda _e, _d: None,
+                clean=lambda s: s,
+                archive=lambda _s: "sha",
+                early_answer=True,
+            )
+        )
+        self.assertNotIn(_EARLY_REMINDER_TEXT, seen_fs[1][-1]["content"])
+
+        # D. Estimate, THEN finish sent back for its price, then fails -> finish (0.70) used, not early
+        r_keep_fin, ev_kf, _, _ = _run_early(
+            [
+                _search_reply(),
+                _page_reply({"probability": 0.12}),
+                fin_cls,
+                AllModelsFailed("down"),
+            ],
+            by_class=True,
+            texts=real_texts,
+        )
+        self.assertAlmostEqual(float(r_keep_fin.answer.prediction), 0.70, places=6)
+        self.assertFalse(r_keep_fin.early)
+        self.assertFalse(ev_kf[-1][1]["early_answer"])
+        self.assertTrue(ev_kf[-1][1]["kept_answer"])
+
 
 if __name__ == "__main__":
     unittest.main()

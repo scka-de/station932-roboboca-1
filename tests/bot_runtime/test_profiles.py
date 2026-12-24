@@ -204,7 +204,7 @@ class TestProfiles(unittest.TestCase):
 
     def test_shipped_profiles_load_and_check_runnable(self) -> None:
         book = load_profiles(REAL_PROFILES_PATH)
-        self.assertEqual(len(book.profiles), 16)
+        self.assertEqual(len(book.profiles), 18)
         runnable = [
             name for name in book.profiles if not check_runnable(book, name, self.fake_keys)
         ]
@@ -225,6 +225,8 @@ class TestProfiles(unittest.TestCase):
                 "agent-free-second",
                 "agent-nemotron-methods",
                 "agent-nemotron-second",
+                "agent-free-early",
+                "agent-nemotron-early",
             },
         )
 
@@ -759,6 +761,64 @@ second_opinion = "so_approved"
         missing_key_reasons = check_runnable(book, "ag-approved", env_no_gemini)
         self.assertIn("missing provider key GEMINI_API_KEY", missing_key_reasons)
         self.assertEqual(check_runnable(book, "ag-approved", self.fake_keys), [])
+
+    def test_early_answer_option_validation_and_metadata(self) -> None:
+        real_book = load_profiles(REAL_PROFILES_PATH)
+
+        # Profiles without early_answer have no 'early_answer' key in identity or metadata
+        base_agent = real_book.profiles["agent-free"]
+        self.assertFalse(base_agent.early_answer)
+        self.assertNotIn("early_answer", strategy_identity(base_agent))
+        self.assertNotIn("early_answer", run_metadata(real_book, base_agent)["identity"])
+
+        # New early profiles mirror their parents with early_answer=True
+        for child_name, parent_name in (
+            ("agent-free-early", "agent-free"),
+            ("agent-nemotron-early", "agent-nemotron-super"),
+        ):
+            child = real_book.profiles[child_name]
+            parent = real_book.profiles[parent_name]
+            self.assertTrue(child.early_answer)
+            self.assertEqual(child.forecast, parent.forecast)
+            self.assertEqual(child.tools, parent.tools)
+            self.assertEqual(strategy_identity(child).get("early_answer"), True)
+            self.assertEqual(run_metadata(real_book, child)["identity"].get("early_answer"), True)
+
+        # Validation: rejected on template profile, non-bool rejected on agent profile
+        agent_base = (
+            BASE_TOML
+            + """
+[profiles.ag]
+description = "Agent"
+engine = "agent"
+forecast = ["m1"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+"""
+        )
+        for idx, bad_text in enumerate(
+            [
+                BASE_TOML + "early_answer = true\n",
+                agent_base + 'early_answer = "yes"\n',
+                agent_base + "early_answer = 1\n",
+            ]
+        ):
+            with self.subTest(idx=idx), self.assertRaises(ProfileError):
+                load_profiles(self._write_toml(bad_text, f"early_bad_{idx}.toml"))
+
+        # explicit early_answer = false on agent omits key from identity
+        ok_false = load_profiles(
+            self._write_toml(agent_base + "early_answer = false\n", "early_false.toml")
+        )
+        self.assertFalse(ok_false.profiles["ag"].early_answer)
+        self.assertNotIn("early_answer", strategy_identity(ok_false.profiles["ag"]))
 
 
 if __name__ == "__main__":

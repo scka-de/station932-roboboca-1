@@ -8,11 +8,13 @@ deterministically offline.
 
 from __future__ import annotations
 
+import logging
+import math
 import re
 import tomllib
 import urllib.parse
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -26,7 +28,14 @@ from forecasting_tools.data_models.questions import (
     NumericQuestion,
 )
 
-from agent.answer import Answer, AnswerError, answer_format, read_answer
+from agent.answer import (
+    Answer,
+    AnswerError,
+    answer_format,
+    early_format,
+    read_answer,
+    read_early,
+)
 from agent.confidence import (
     Note,
     PriceCheck,
@@ -74,6 +83,9 @@ _CUT_ACTIONS_NOTE = (
     "only from the tools. Before you finish, look up the fact most likely to have changed "
     "since your memory ends."
 )
+_EARLY_REMINDER_TEXT = 'If your next reply uses a tool, add your present "estimate".'
+
+logger = logging.getLogger(__name__)
 
 
 class AgentFailed(RuntimeError):
@@ -122,6 +134,7 @@ class AgentRun:
     notes: tuple[Note, ...]
     context: AnswerContext
     first_context: AnswerContext | None
+    early: bool = False
 
 
 def _fill_date_placeholders(text: str, today: date) -> str:
@@ -486,6 +499,10 @@ async def run_agent(
     clean: Callable[[str], str],
     archive: Callable[[str], str | None],
     by_class: bool = False,
+    early_answer: bool = False,
+    another_try: Callable[[], bool] = lambda: False,
+    held: AgentRun | None = None,
+    hold: Callable[[AgentRun], None] = lambda _run: None,
 ) -> AgentRun:
     """Run the multi-step forecasting conversation until a valid `finish` or failure.
 
@@ -493,13 +510,19 @@ async def run_agent(
     budget to `ask`. When `by_class=True`, replaces the playbook with `METHODS`,
     reads `class` and `start` on `finish`, and asks for one extra `look_again`
     check when a binary forecast is more than 0.20 away from a usable market
-    price. Emits one `agent_step` event per turn and exactly one `agent_finished`
-    event on every exit. Raises `AgentFailed` when no valid answer is produced,
-    and lets non-timeout errors from `ask` pass through unchanged.
+    price. When `early_answer=True`, asks for an `estimate` alongside tool
+    calls after at least one result has been read, keeps the last valid
+    estimate, and returns it (or a `held` estimate from an earlier try) if the
+    run breaks off on the final try. Emits one `agent_step` event per turn and
+    exactly one `agent_finished` event on every exit. Raises `AgentFailed` when
+    no valid answer is produced, and lets non-timeout errors from `ask` pass
+    through unchanged.
     """
     guide_text = _render_methods(texts) if by_class else texts.playbook
     system_content = "\n\n".join([texts.prompt, guide_text, texts.sources, toolbox.describe()])
     user_content = _format_question(question, now, by_class=by_class)
+    if early_answer:
+        user_content = f"{user_content}\n\n{early_format(question)}"
     messages: list[dict[str, str]] = [
         {"role": "system", "content": system_content},
         {"role": "user", "content": user_content},
@@ -524,6 +547,14 @@ async def run_agent(
     kept_context: AnswerContext | None = None
     first_context: AnswerContext | None = None
     kept_answer_used = False
+    early_ans: Answer | None = None
+    early_step: int | None = None
+    early_after_kept = False
+    used_early = False
+    early_from: str | None = None
+    unexpected_error = False
+    in_ask = False
+    step_estimate: dict[str, Any] | None = None
     no_evidence_reason: str | None = None
     forced_by: str | None = None
     forced_extra_used = False
@@ -576,22 +607,41 @@ async def run_agent(
         log: dict[str, Any],
         cut_actions: int,
     ) -> None:
-        record(
-            "agent_step",
-            {
-                "step": step,
-                "tool": tool,
-                "args": args,
-                "status": status,
-                "seconds": seconds,
-                "ask_seconds": ask_seconds,
-                "chars": chars,
-                "context_chars": _context_chars(messages),
-                "shortened": len(shortened_indices),
-                "text_sha256": text_sha256,
-                "log": log,
-                "cut_actions": cut_actions,
-            },
+        payload: dict[str, Any] = {
+            "step": step,
+            "tool": tool,
+            "args": args,
+            "status": status,
+            "seconds": seconds,
+            "ask_seconds": ask_seconds,
+            "chars": chars,
+            "context_chars": _context_chars(messages),
+            "shortened": len(shortened_indices),
+            "text_sha256": text_sha256,
+            "log": log,
+            "cut_actions": cut_actions,
+        }
+        if early_answer:
+            payload["estimate"] = step_estimate
+        record("agent_step", payload)
+
+    def _build_this_try_early_run() -> AgentRun:
+        assert early_ans is not None
+        val = float(early_ans.prediction) if isinstance(question, BinaryQuestion) else None
+        return AgentRun(
+            answer=early_ans,
+            usage=toolbox.usage(),
+            hosts=tuple(ok_hosts),
+            notes=tuple(notes),
+            context=AnswerContext(
+                class_name=None,
+                class_raw=None,
+                start=None,
+                check=PriceCheck(price=None, age_days=None, refused="no_start"),
+                value=val,
+            ),
+            first_context=None,
+            early=True,
         )
 
     def _process_tool_result(
@@ -628,6 +678,8 @@ async def run_agent(
             )
             if extra_note:
                 result_content = f"{result_content}\n{extra_note}"
+            if early_answer and forced_by is None and usage_now.evidence:
+                result_content = f"{result_content}\n{_EARLY_REMINDER_TEXT}"
             messages.append({"role": "user", "content": result_content})
             result_msg_indices.append(len(messages) - 1)
 
@@ -653,10 +705,13 @@ async def run_agent(
             else:
                 ask_timeout = max(0.0, time_left() - FINISH_RESERVE_S)
 
+            step_estimate = None
             ask_t0 = clock()
+            in_ask = True
             try:
                 reply = await ask(list(messages), ask_timeout)
             except TimeoutError:
+                in_ask = False
                 ask_seconds = max(0.0, clock() - ask_t0)
                 step += 1
                 _emit_step(
@@ -680,6 +735,7 @@ async def run_agent(
                     }
                 )
                 continue
+            in_ask = False
 
             ask_seconds = max(0.0, clock() - ask_t0)
             step += 1
@@ -797,6 +853,7 @@ async def run_agent(
                     asked_to_check = True
                     kept_answer = answer
                     kept_context = ctx
+                    early_after_kept = False
                     unchecked += 1
                     _emit_step(
                         tool="finish",
@@ -815,6 +872,7 @@ async def run_agent(
                     auto_searched = True
                     kept_answer = answer
                     kept_context = ctx
+                    early_after_kept = False
                     query = question.question_text[:_MAX_AUTO_QUERY_CHARS]
                     useful_before = usage_now.lookups_useful
                     tool_t0 = clock()
@@ -873,6 +931,12 @@ async def run_agent(
                         cut_actions=cut_actions,
                     )
                     finished_ok = True
+                    if not toolbox.usage().evidence and held is not None:
+                        used_early = True
+                        early_from = "earlier_try"
+                        kept_answer_used = True
+                        no_evidence_reason = None
+                        return held
                     return AgentRun(
                         answer=answer,
                         usage=toolbox.usage(),
@@ -901,6 +965,7 @@ async def run_agent(
                         auto_searched = True
                         kept_answer = answer
                         kept_context = ctx
+                        early_after_kept = False
                         first_context = ctx
                         check_text = _method_check_text(texts.methods, ctx.class_name)
                         _emit_step(
@@ -940,6 +1005,12 @@ async def run_agent(
                     cut_actions=cut_actions,
                 )
                 finished_ok = True
+                if not toolbox.usage().evidence and held is not None:
+                    used_early = True
+                    early_from = "earlier_try"
+                    kept_answer_used = True
+                    no_evidence_reason = None
+                    return held
                 return AgentRun(
                     answer=answer,
                     usage=toolbox.usage(),
@@ -949,11 +1020,55 @@ async def run_agent(
                     first_context=first_context,
                 )
 
+            tool_args = action.args
+            if early_answer:
+                ev_before = toolbox.usage().evidence
+                raw_est = action.estimate
+                misplaced = False
+                if raw_est is None and "estimate" in tool_args:
+                    misplaced = True
+                    tool_args = {k: v for k, v in tool_args.items() if k != "estimate"}
+                    raw_est = action.args["estimate"]
+
+                if raw_est is None:
+                    step_estimate = {
+                        "status": "absent",
+                        "evidence": ev_before,
+                        "value": None,
+                        "misplaced": misplaced,
+                        "error": None,
+                    }
+                else:
+                    try:
+                        parsed_est = read_early(raw_est, question, clean=clean)
+                        est_val = member_value(parsed_est.prediction)
+                    except Exception as est_exc:  # noqa: BLE001 - bad estimate never aborts the run
+                        step_estimate = {
+                            "status": "invalid",
+                            "evidence": ev_before,
+                            "value": None,
+                            "misplaced": misplaced,
+                            "error": clean(str(est_exc))[:_MAX_LOG_ERROR_CHARS],
+                        }
+                    else:
+                        step_estimate = {
+                            "status": "valid",
+                            "evidence": ev_before,
+                            "value": est_val,
+                            "misplaced": misplaced,
+                            "error": None,
+                        }
+                        if ev_before:
+                            early_ans = parsed_est
+                            early_step = step
+                            if kept_answer is not None:
+                                early_after_kept = True
+
             # Non-finish tool while forced to finish -> no tool call; allow one extra retry
             if forced_by is not None:
                 _emit_step(
                     tool=action.tool,
-                    args=_sanitize_args_for_log(action.args, clean),
+                    args=_sanitize_args_for_log(tool_args, clean),
                     status="limit",
                     seconds=0.0,
                     ask_seconds=ask_seconds,
@@ -975,7 +1090,7 @@ async def run_agent(
 
             tool_t0 = clock()
             tool_timeout = min(_MAX_TOOL_TIMEOUT_S, max(0.001, time_left()))
-            res = await toolbox.call(action.tool, action.args, timeout_s=tool_timeout)
+            res = await toolbox.call(action.tool, tool_args, timeout_s=tool_timeout)
             tool_seconds = max(0.0, clock() - tool_t0)
 
             scrubbed_text, text_sha = _process_tool_result(
@@ -986,7 +1101,7 @@ async def run_agent(
 
             _emit_step(
                 tool=action.tool,
-                args=_sanitize_args_for_log(action.args, clean),
+                args=_sanitize_args_for_log(tool_args, clean),
                 status=res.status,
                 seconds=tool_seconds,
                 ask_seconds=ask_seconds,
@@ -998,14 +1113,51 @@ async def run_agent(
     except Exception as exc:
         err_text = clean(f"{type(exc).__name__}: {exc}")
         finished_error = err_text[:_MAX_LOG_ERROR_CHARS]
+        is_unexpected = (not in_ask) and not isinstance(exc, (AgentFailed, TimeoutError))
+        exc_type_name = type(exc).__name__
+
+        def _note_unexpected() -> None:
+            nonlocal unexpected_error
+            if is_unexpected:
+                unexpected_error = True
+                logger.error("Early answer covered unexpected error (%s)", exc_type_name)
+
+        usage_now = toolbox.usage()
+
+        if not usage_now.evidence and held is not None and not another_try():
+            _note_unexpected()
+            used_early = True
+            early_from = "earlier_try"
+            kept_answer_used = True
+            finished_ok = True
+            no_evidence_reason = None
+            return held
+
         if kept_answer is not None and kept_context is not None:
             kept_answer_used = True
             finished_ok = True
-            usage_now = toolbox.usage()
             if usage_now.lookups_useful == 0:
                 no_evidence_reason = "search_failed" if usage_now.lookups_tried > 0 else "ignored"
             else:
                 no_evidence_reason = None
+            if early_after_kept and early_ans is not None:
+                _note_unexpected()
+                used_early = True
+                early_from = "this_try"
+                new_val = (
+                    float(early_ans.prediction)
+                    if isinstance(question, BinaryQuestion)
+                    else kept_context.value
+                )
+                return AgentRun(
+                    answer=early_ans,
+                    usage=usage_now,
+                    hosts=tuple(ok_hosts),
+                    notes=tuple(notes),
+                    context=replace(kept_context, value=new_val),
+                    first_context=first_context,
+                    early=True,
+                )
             return AgentRun(
                 answer=kept_answer,
                 usage=usage_now,
@@ -1014,6 +1166,28 @@ async def run_agent(
                 context=kept_context,
                 first_context=first_context,
             )
+
+        candidate_early: AgentRun | None = None
+        candidate_source: str | None = None
+        if early_ans is not None:
+            candidate_early = _build_this_try_early_run()
+            candidate_source = "this_try"
+        elif held is not None:
+            candidate_early = held
+            candidate_source = "earlier_try"
+
+        if candidate_early is not None:
+            if another_try():
+                hold(candidate_early)
+                raise
+            _note_unexpected()
+            used_early = True
+            early_from = candidate_source
+            kept_answer_used = True
+            finished_ok = True
+            no_evidence_reason = None
+            return candidate_early
+
         raise
     except BaseException as exc:
         err_text = clean(f"{type(exc).__name__}: {exc}")
@@ -1028,6 +1202,8 @@ async def run_agent(
         else:
             evidence_by = "model"
         final_reason = no_evidence_reason if (finished_ok and evidence_by == "none") else None
+        raw_rem = time_left()
+        time_left_s = round(raw_rem, 1) if math.isfinite(raw_rem) else None
         record(
             "agent_finished",
             {
@@ -1041,6 +1217,11 @@ async def run_agent(
                 "evidence_by": evidence_by,
                 "no_evidence_reason": final_reason,
                 "kept_answer": kept_answer_used,
+                "early_answer": used_early,
+                "early_step": early_step,
+                "early_from": early_from,
+                "time_left_s": time_left_s,
+                "unexpected_error": unexpected_error,
                 "forced_by": forced_by,
                 "searches": usage_final.searches,
                 "pages": usage_final.pages,

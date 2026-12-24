@@ -1486,6 +1486,15 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(code_tok, 0)
         self.assertEqual(observed_token, [""])
 
+    def test_bench_profile_refuses_early_answer(self) -> None:
+        for name in ("agent-free-early", "agent-nemotron-early"):
+            with self.subTest(profile=name), self.assertRaises(ValueError) as ctx:
+                bench_profile(_BOOK.profiles[name])
+            self.assertEqual(
+                str(ctx.exception),
+                f"Profile {name!r} uses early_answer and cannot run in the bench",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

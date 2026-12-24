@@ -16,7 +16,7 @@ from forecasting_tools.data_models.questions import (
     NumericQuestion,
 )
 
-from agent.answer import AnswerError, answer_format, read_answer
+from agent.answer import AnswerError, answer_format, early_format, read_answer, read_early
 
 VALID_REASONING = (
     "Starting from the recent base rate of 30 percent over the past five years, "
@@ -424,6 +424,109 @@ class TestAnswer(unittest.TestCase):
                 self.assertIn('"class"', cls_other)
                 self.assertIn('"start"', cls_other)
                 self.assertNotIn('"value"', cls_other)
+
+    def test_early_format_and_read_early_all_types_and_why_handling(self) -> None:
+        import re
+
+        forbidden = re.compile(r"\b(new|news|schedule)\b", re.IGNORECASE)
+        for q in (
+            self._binary(),
+            self._mc(["Alpha", "Beta"]),
+            self._numeric(),
+            self._discrete(),
+            self._date(),
+        ):
+            with self.subTest(qtype=type(q).__name__):
+                text = early_format(q)
+                self.assertIsNone(forbidden.search(text), text)
+                self.assertNotIn('"class"', text)
+                self.assertNotIn('"start"', text)
+                idx = text.index("Example: ") + len("Example: ")
+                ex = json.loads(text[idx:])
+                self.assertIn("estimate", ex)
+                with self.assertRaises(AnswerError):
+                    read_early(ex["estimate"], q, clean=lambda s: s)
+
+        # Binary: 0.12 -> 0.12, 0.999 -> 0.99, reasoning two lines, why cut at 400, secret cleaned, non-str why -> 1 line
+        q_bin = self._binary()
+        a1 = read_early(
+            {"probability": 0.12, "why": "  Polls   show\n12%  "}, q_bin, clean=lambda s: s
+        )
+        self.assertAlmostEqual(float(a1.prediction), 0.12, places=6)  # type: ignore[arg-type]
+        self.assertEqual(
+            a1.reasoning,
+            "Early forecast: the run stopped before the final answer. This is the last valid "
+            "estimate the model gave, after at least one search or page had returned a result.\n"
+            "Main reason at that point: Polls show 12%",
+        )
+        self.assertIsNone(forbidden.search(a1.reasoning))
+
+        a_hi = read_early({"probability": 0.999}, q_bin, clean=lambda s: s)
+        self.assertAlmostEqual(float(a_hi.prediction), 0.99, places=6)  # type: ignore[arg-type]
+        self.assertEqual(len(a_hi.reasoning.splitlines()), 1)
+
+        a_long = read_early({"probability": 0.25, "why": "w" * 1000}, q_bin, clean=lambda s: s)
+        why_line = a_long.reasoning.splitlines()[1]
+        self.assertEqual(len(why_line.removeprefix("Main reason at that point: ")), 400)
+
+        a_int_why = read_early({"probability": 0.25, "why": 5}, q_bin, clean=lambda s: s)
+        self.assertEqual(len(a_int_why.reasoning.splitlines()), 1)
+
+        a_secret = read_early(
+            {"probability": 0.25, "why": "secret=TOPSECRET99"},
+            q_bin,
+            clean=lambda s: s.replace("TOPSECRET99", "[REDACTED]"),
+        )
+        self.assertNotIn("TOPSECRET99", a_secret.reasoning)
+        self.assertIn("[REDACTED]", a_secret.reasoning)
+
+        # Non-dict rejected
+        for bad in ("12%", [0.5], None, 0.5):
+            with self.assertRaises(AnswerError):
+                read_early(bad, q_bin, clean=lambda s: s)
+
+        # Multiple choice: 0.3 and 0.7
+        q_mc = self._mc(["A", "B"])
+        a_mc = read_early({"probabilities": {"A": 0.3, "B": 0.7}}, q_mc, clean=lambda s: s)
+        assert isinstance(a_mc.prediction, PredictedOptionList)
+        by_name = {o.option_name: o.probability for o in a_mc.prediction.predicted_options}
+        self.assertAlmostEqual(by_name["A"], 0.3, places=6)
+        self.assertAlmostEqual(by_name["B"], 0.7, places=6)
+
+        # Numeric: 9 percentiles valid, 8 -> AnswerError
+        q_num = self._numeric()
+        pcts9 = {
+            "5": 10,
+            "10": 20,
+            "20": 30,
+            "40": 40,
+            "50": 50,
+            "60": 60,
+            "80": 70,
+            "90": 80,
+            "95": 90,
+        }
+        a_num = read_early({"percentiles": pcts9}, q_num, clean=lambda s: s)
+        assert isinstance(a_num.prediction, NumericDistribution)
+        pcts8 = {k: v for k, v in pcts9.items() if k != "95"}
+        with self.assertRaises(AnswerError):
+            read_early({"percentiles": pcts8}, q_num, clean=lambda s: s)
+
+        # Date: 9 dates valid
+        q_date = self._date()
+        dates9 = {
+            "5": "2027-02-01",
+            "10": "2027-03-01",
+            "20": "2027-04-01",
+            "40": "2027-05-01",
+            "50": "2027-06-01",
+            "60": "2027-07-01",
+            "80": "2027-08-01",
+            "90": "2027-09-01",
+            "95": "2027-10-01",
+        }
+        a_date = read_early({"percentiles": dates9}, q_date, clean=lambda s: s)
+        assert isinstance(a_date.prediction, NumericDistribution)
 
 
 if __name__ == "__main__":

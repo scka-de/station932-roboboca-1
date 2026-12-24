@@ -253,6 +253,35 @@ class TestSecondOpinion(unittest.TestCase):
         self.assertIsNone(res.value)
         self.assertEqual(res.error, "invalid answer")
 
+    def test_second_opinion_prompt_never_asks_for_early_estimate(self) -> None:
+        note = Note(step=1, tool="open_page", text="Committee meets next week.", sha256="sha1")
+        captured: list[list[dict[str, str]]] = []
+
+        async def ok_ask(msgs: list[dict[str, str]], timeout_s: float) -> str:
+            captured.append(msgs)
+            return json.dumps(
+                {
+                    "tool": "finish",
+                    "args": {"reasoning": _GOOD_REASONING, "probability": 0.4},
+                }
+            )
+
+        asyncio.run(
+            ask_second_opinion(
+                self.question,
+                model="gemini/gemini-3.6-flash",
+                notes=[note],
+                start_line=None,
+                now=self.now,
+                ask=ok_ask,
+                timeout_s=90.0,
+                clock=lambda: 0.0,
+            )
+        )
+        all_prompt = "\n".join(m["content"] for m in captured[0])
+        self.assertNotIn('"estimate"', all_prompt)
+        self.assertNotIn("conversation breaks off", all_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

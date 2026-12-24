@@ -72,6 +72,8 @@ def evidence_status(event_data: Mapping[str, Any]) -> tuple[str, str | None]:
 
 
 def _format_sources_text(event_data: Mapping[str, Any]) -> str:
+    if event_data.get("early_from") == "earlier_try":
+        return "only in the first try"
     ev_by, reason = evidence_status(event_data)
     if ev_by == "model":
         outcomes = event_data.get("outcomes")
@@ -229,7 +231,29 @@ def _collect_problems(
         if isinstance(unchecked, int) and not isinstance(unchecked, bool) and unchecked > 0:
             problems.append("the model first answered without checking anything")
 
-        if ev.get("kept_answer"):
+        if ev.get("early_answer"):
+            err = _clean_inline(str(ev.get("error") or ""))[:_MAX_ERROR_CHARS]
+            early_from = ev.get("early_from")
+            early_step = ev.get("early_step")
+            steps = ev.get("steps")
+            bracket = ""
+            if early_from == "earlier_try":
+                bracket = " (from the first try)"
+            elif (
+                isinstance(early_step, int)
+                and not isinstance(early_step, bool)
+                and early_step > 0
+                and isinstance(steps, int)
+                and not isinstance(steps, bool)
+                and steps > 0
+            ):
+                bracket = f" (from reply {early_step} of {steps})"
+            base = f"the run broke off; an early forecast was used{bracket}"
+            if err:
+                problems.append(f"{base}: {err}")
+            else:
+                problems.append(base)
+        elif ev.get("kept_answer"):
             err = _clean_inline(str(ev.get("error") or ""))[:_MAX_ERROR_CHARS]
             if err:
                 problems.append(f"the run failed later; the last valid answer was used: {err}")
@@ -265,6 +289,8 @@ def _format_confidence_text(ev: Mapping[str, Any]) -> str:
         base = f"unknown: no price for this question ({cls_label})"
     elif reason == "not_asked":
         base = "unknown: this profile does not ask for a price"
+    elif reason == "early_answer":
+        base = "unknown: the run broke off before the final answer"
     elif reason == "question_type":
         base = "unknown: not measured for this question type"
     else:

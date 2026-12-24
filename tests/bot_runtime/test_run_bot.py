@@ -97,8 +97,11 @@ class TestRunBotCli(unittest.TestCase):
         self.assertIn("no outage rounds", text)
         self.assertIn("agent-nemotron-methods:", text)
         self.assertIn("agent-nemotron-second:", text)
+        self.assertIn("agent-free-early:", text)
+        self.assertIn("agent-nemotron-early:", text)
+        self.assertIn(" | early_answer: on", text)
         self.assertEqual(text.count("status: ready"), 6)
-        self.assertEqual(text.count("status: not runnable:"), 10)
+        self.assertEqual(text.count("status: not runnable:"), 12)
 
         env_with_tools = {
             **env,
@@ -118,7 +121,7 @@ class TestRunBotCli(unittest.TestCase):
                 load_dotenv_file=False,
             )
         self.assertEqual(code2, 0)
-        self.assertEqual(out2.getvalue().count("status: ready"), 14)
+        self.assertEqual(out2.getvalue().count("status: ready"), 16)
         self.assertEqual(out2.getvalue().count("status: not runnable:"), 2)
 
     def test_unrunnable_and_invalid_profiles_exit_2_before_any_call(self) -> None:
@@ -975,7 +978,7 @@ class TestRunBotCli(unittest.TestCase):
             text,
         )
         self.assertIn(
-            "Agent summary: runs=4 no_evidence=2 forced=0 auto_evidence=1 kept_answers=1",
+            "Agent summary: runs=4 no_evidence=2 forced=0 auto_evidence=1 kept_answers=1 early_answers=0",
             text,
         )
 
@@ -1695,6 +1698,178 @@ class TestRunBotCli(unittest.TestCase):
         self.assertEqual(seen_store_roots[-1], self.log_dir)
         self.assertIsNone(created_bots[-1].queue_rank)
         self.assertIn("Could not read attempt history", err3.getvalue())
+
+    def test_technical_details_shows_early_answer_flag_and_splits_kept_vs_early_counts(
+        self,
+    ) -> None:
+        from forecast_log import ForecastLogStore, LogEvent
+        from forecast_log.records import SCHEMA_VERSION
+        from forecast_log.store import redact
+
+        store = ForecastLogStore(self.tmp_path / "log_early_tech")
+        run_id = "run-early-tech"
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="run_started",
+                run_id=run_id,
+                at="2027-01-01T00:00:00+00:00",
+                question_id=None,
+                data={"question_ids": [1, 2], "skipped_question_ids": []},
+            )
+        )
+        # 1. kept non-early answer
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="agent_finished",
+                run_id=run_id,
+                at="2027-01-01T00:01:00+00:00",
+                question_id=1,
+                data={
+                    "steps": 2,
+                    "searches": 0,
+                    "pages": 0,
+                    "outcomes": {},
+                    "bad_replies": 0,
+                    "bad_answers": 0,
+                    "unchecked": 1,
+                    "evidence_by": "none",
+                    "no_evidence_reason": "ignored",
+                    "kept_answer": True,
+                    "early_answer": False,
+                    "forced_by": None,
+                    "evidence": False,
+                },
+            )
+        )
+        # 2. early answer (kept_answer=True and early_answer=True)
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="agent_finished",
+                run_id=run_id,
+                at="2027-01-01T00:02:00+00:00",
+                question_id=2,
+                data={
+                    "steps": 3,
+                    "searches": 1,
+                    "pages": 1,
+                    "outcomes": {"web_search": {"ok": 1}, "open_page": {"ok": 1}},
+                    "bad_replies": 0,
+                    "bad_answers": 0,
+                    "unchecked": 0,
+                    "evidence_by": "model",
+                    "no_evidence_reason": None,
+                    "kept_answer": True,
+                    "early_answer": True,
+                    "early_step": 2,
+                    "early_from": "this_try",
+                    "forced_by": None,
+                    "evidence": True,
+                },
+            )
+        )
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            run_bot._print_summary(
+                store=store,
+                run_id=run_id,
+                reports=["ok", "ok"],
+                redact_fn=redact,
+                profile_name="agent-free-early",
+                verbose=True,
+            )
+        text = out.getvalue()
+        self.assertIn("kept_answer=yes early_answer=yes", text)
+        self.assertIn(
+            "Agent summary: runs=2 no_evidence=1 forced=0 auto_evidence=0 kept_answers=1 early_answers=1",
+            text,
+        )
+
+        # 3. earlier_try early answer: evidence=first_try without reason=, excluded from no_evidence
+        store2 = ForecastLogStore(self.tmp_path / "log_early_first_try")
+        run_id2 = "run-early-ft"
+        store2.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="run_started",
+                run_id=run_id2,
+                at="2027-01-01T00:00:00+00:00",
+                question_id=None,
+                data={"question_ids": [1, 2], "skipped_question_ids": []},
+            )
+        )
+        # Question 1: earlier_try rescued answer (evidence=False, no_evidence_reason="ignored")
+        store2.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="agent_finished",
+                run_id=run_id2,
+                at="2027-01-01T00:01:00+00:00",
+                question_id=1,
+                data={
+                    "steps": 1,
+                    "searches": 0,
+                    "pages": 0,
+                    "outcomes": {},
+                    "bad_replies": 0,
+                    "bad_answers": 0,
+                    "unchecked": 0,
+                    "evidence_by": "none",
+                    "no_evidence_reason": "ignored",
+                    "kept_answer": True,
+                    "early_answer": True,
+                    "early_from": "earlier_try",
+                    "forced_by": None,
+                    "evidence": False,
+                },
+            )
+        )
+        # Question 2: event without early_from -> prints evidence=NO with reason= and counts in no_evidence
+        store2.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="agent_finished",
+                run_id=run_id2,
+                at="2027-01-01T00:02:00+00:00",
+                question_id=2,
+                data={
+                    "steps": 2,
+                    "searches": 0,
+                    "pages": 0,
+                    "outcomes": {},
+                    "bad_replies": 0,
+                    "bad_answers": 0,
+                    "unchecked": 1,
+                    "evidence_by": "none",
+                    "no_evidence_reason": "ignored",
+                    "kept_answer": False,
+                    "forced_by": None,
+                    "evidence": False,
+                },
+            )
+        )
+        out2 = io.StringIO()
+        with redirect_stdout(out2):
+            run_bot._print_summary(
+                store=store2,
+                run_id=run_id2,
+                reports=["ok", "ok"],
+                redact_fn=redact,
+                profile_name="agent-free-early",
+                verbose=True,
+            )
+        text2 = out2.getvalue()
+        ft_line = next(ln for ln in text2.splitlines() if "evidence=first_try" in ln)
+        self.assertNotIn("reason=", ft_line)
+        self.assertIn("kept_answer=yes early_answer=yes", ft_line)
+        self.assertIn("evidence=NO bad_answers=0 unchecked=1 reason=ignored", text2)
+        self.assertIn(
+            "Agent summary: runs=2 no_evidence=1 forced=0 auto_evidence=0 kept_answers=0 early_answers=1",
+            text2,
+        )
 
 
 if __name__ == "__main__":

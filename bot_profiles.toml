@@ -295,3 +295,33 @@ max_pages = 6
 max_result_chars = 4000
 max_context_chars = 36000
 second_opinion = "gemini-36-flash"
+
+[profiles.agent-free-early]
+description = "agent-free keeping the last valid estimate if the run breaks off. Dry run only, not for the bench."
+engine = "agent"
+forecast = ["gemma-31b", "gemma-26b"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["fred", "open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+early_answer = true
+
+[profiles.agent-nemotron-early]
+description = "agent-nemotron-super keeping the last valid estimate if the run breaks off. Shares the 50 free OpenRouter calls a day. Dry run only, not for the bench."
+engine = "agent"
+forecast = ["nemotron-super-or", "nemotron-lightning-or"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+early_answer = true

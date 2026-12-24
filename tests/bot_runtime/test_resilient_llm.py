@@ -24,7 +24,12 @@ from bot_runtime.resilient_llm import (
     DeadlineExceeded,
     ModelPool,
     ResilientLlm,
+    _record_terminal,
+    another_try_follows,
+    held_early,
+    hold_early,
     member_scope,
+    note_last_try,
     note_member_succeeded,
     question_scope,
     turn_groups,
@@ -1260,6 +1265,30 @@ class TestTurnTaking(_IsolatedLlmTest):
         m31, m26 = (link.model for link in links)
         self.assertEqual((r1, r2), ("ok", "ok"))
         self.assertEqual(calls, [(m31, 0.0), (m26, 0.0)])
+
+    def test_member_scope_retry_helpers_and_held_early(self) -> None:
+        # Outside a member scope: another_try_follows is False, hold_early is a no-op, held_early is None
+        self.assertFalse(another_try_follows())
+        hold_early("outside")
+        self.assertIsNone(held_early())
+        note_last_try()
+        self.assertFalse(another_try_follows())
+
+        # Inside a member scope: True before last try, False after note_last_try, holds value
+        with member_scope():
+            self.assertTrue(another_try_follows())
+            self.assertIsNone(held_early())
+            hold_early("early-run-1")
+            self.assertEqual(held_early(), "early-run-1")
+            note_last_try()
+            self.assertFalse(another_try_follows())
+            self.assertEqual(held_early(), "early-run-1")
+
+        # After a ChainFailed in scope: another_try_follows is False
+        with member_scope():
+            self.assertTrue(another_try_follows())
+            _record_terminal(AllModelsFailed("all down"))
+            self.assertFalse(another_try_follows())
 
 
 if __name__ == "__main__":

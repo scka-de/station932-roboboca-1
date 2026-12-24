@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -38,7 +38,12 @@ _PERCENTILE_KEY_RE = re.compile(r"p?(\d{1,2})(?:\.0)?(?:st|nd|rd|th|%)?")
 _PLAIN_NUMBER_RE = re.compile(r"[+-]?\d+(?:\.\d+)?")
 _MIN_REASONING_CHARS = 50
 _MAX_REASONING_CHARS = 4000
+_MAX_EARLY_WHY_CHARS = 400
 _MAX_ERROR_CHARS = 300
+_EARLY_REASONING_HEADER = (
+    "Early forecast: the run stopped before the final answer. This is the last valid "
+    "estimate the model gave, after at least one search or page had returned a result."
+)
 
 
 class AnswerError(ValueError):
@@ -252,6 +257,59 @@ def answer_format(question: MetaculusQuestion, by_class: bool = False) -> str:
         )
 
     raise TypeError(f"Unsupported question type: {type(question).__name__}")
+
+
+def early_format(question: MetaculusQuestion) -> str:
+    """Tell the model how to send `estimate` for this kind of question."""
+    estimate_example: dict[str, Any] = {"why": "<one sentence with the main reason>"}
+    if isinstance(question, BinaryQuestion):
+        estimate_example["probability"] = "<number from 0.01 to 0.99>"
+    elif isinstance(question, MultipleChoiceQuestion):
+        estimate_example["probabilities"] = dict.fromkeys(question.options, "<number in 0..1>")
+    elif isinstance(question, (DiscreteQuestion, NumericQuestion)):
+        estimate_example["percentiles"] = dict.fromkeys(_PERCENTILE_KEYS, "<number>")
+    elif isinstance(question, DateQuestion):
+        estimate_example["percentiles"] = dict.fromkeys(_PERCENTILE_KEYS, "<ISO date YYYY-MM-DD>")
+    else:
+        raise TypeError(f"Unsupported question type: {type(question).__name__}")
+
+    example = {
+        "thought": "<short notes>",
+        "estimate": estimate_example,
+        "tool": "<tool name>",
+        "args": {"<name>": "<value>"},
+    }
+    return (
+        "In this run a reply that uses a tool has one more key. After you have read at least "
+        'one result, add "estimate": your forecast as it stands now, with the same fields for '
+        "the numbers as in finish. It is used only if this conversation breaks off. It does not "
+        "bind you: change it whenever the facts do.\n"
+        f"Example: {json.dumps(example)}"
+    )
+
+
+def read_early(
+    estimate: Any,
+    question: MetaculusQuestion,
+    *,
+    clean: Callable[[str], str],
+) -> Answer:
+    """Turn `estimate` into an answer whose public reasoning says it is early. Raises `AnswerError`."""
+    if not isinstance(estimate, Mapping):
+        raise AnswerError("estimate must be a JSON object")
+
+    raw_why = estimate.get("why")
+    if isinstance(raw_why, str):
+        why_clean = " ".join(clean(raw_why).split())[:_MAX_EARLY_WHY_CHARS]
+    else:
+        why_clean = ""
+
+    if why_clean:
+        reasoning = f"{_EARLY_REASONING_HEADER}\nMain reason at that point: {why_clean}"
+    else:
+        reasoning = _EARLY_REASONING_HEADER
+
+    return read_answer({**estimate, "reasoning": reasoning}, question)
 
 
 def _read_reasoning(args: Mapping[str, Any]) -> str:

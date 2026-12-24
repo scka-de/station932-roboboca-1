@@ -105,6 +105,8 @@ class _QuestionScope:
 @dataclass
 class _MemberScope:
     terminal: ChainFailed | None = None
+    last_try: bool = False
+    held_early: Any = None
 
 
 @dataclass
@@ -177,6 +179,32 @@ def terminal_failure() -> ChainFailed | None:
     """Return the first `ChainFailed` recorded in the active member scope, or None."""
     scope = _current_member_scope.get()
     return scope.terminal if scope is not None else None
+
+
+def note_last_try() -> None:
+    """Mark the active member scope as being on its final attempt."""
+    scope = _current_member_scope.get()
+    if scope is not None:
+        scope.last_try = True
+
+
+def another_try_follows() -> bool:
+    """Return True when inside a member scope that still has another attempt and no terminal failure."""
+    scope = _current_member_scope.get()
+    return scope is not None and not scope.last_try and scope.terminal is None
+
+
+def hold_early(run: Any) -> None:
+    """Store an early run in the active member scope for a later attempt; no-op outside a scope."""
+    scope = _current_member_scope.get()
+    if scope is not None:
+        scope.held_early = run
+
+
+def held_early() -> Any:
+    """Return the early run stored by an earlier attempt in the active member scope, or None."""
+    scope = _current_member_scope.get()
+    return scope.held_early if scope is not None else None
 
 
 def time_left() -> float:

@@ -46,7 +46,15 @@ from bot_runtime.bot import (
     _bot_runtime_sources,
 )
 from bot_runtime.profiles import Profile, required_members
-from bot_runtime.resilient_llm import ModelPool, ResilientLlm, member_scope, time_left
+from bot_runtime.resilient_llm import (
+    ModelPool,
+    ResilientLlm,
+    another_try_follows,
+    held_early,
+    hold_early,
+    member_scope,
+    time_left,
+)
 from bot_runtime.settings import REQUIRED_SUCCESSFUL_PREDICTIONS, ModelLink
 from forecast_log import ForecastLogMixin, ForecastLogStore, record_event, redact
 
@@ -151,6 +159,8 @@ def _build_confidence_payload(
         "reason": "question_type",
         "replayable": replayable,
     }
+    if run.early:
+        payload["early"] = True
 
     if not is_binary:
         if isinstance(question, NumericQuestion):
@@ -164,7 +174,7 @@ def _build_confidence_payload(
 
     if not price_asked:
         payload["level"] = "unknown"
-        payload["reason"] = "not_asked"
+        payload["reason"] = "early_answer" if run.early else "not_asked"
         payload["price_refused"] = None
         return payload
 
@@ -199,7 +209,7 @@ def _build_confidence_payload(
         payload["reason"] = "price"
     else:
         payload["level"] = "unknown"
-        payload["reason"] = "no_price"
+        payload["reason"] = "early_answer" if run.early else "no_price"
 
     return payload
 
@@ -221,6 +231,7 @@ class AgentForecaster(ForecastBot):
     _second_opinion_llm: Any = None
     _second_opinion_link: ModelLink | None = None
     _agent_forecast_temperature: float = 0.3
+    _agent_early_answer: bool = False
 
     def configure_agent(
         self,
@@ -233,8 +244,9 @@ class AgentForecaster(ForecastBot):
         second_opinion_llm: Any = None,
         second_opinion_link: ModelLink | None = None,
         forecast_temperature: float = 0.3,
+        early_answer: bool = False,
     ) -> None:
-        """Attach toolbox factory, prompt texts, limits, tools, method, and optional second opinion."""
+        """Attach toolbox factory, prompt texts, limits, tools, method, early answer, and optional second opinion."""
         self._make_toolbox = make_toolbox
         self._agent_texts = texts
         self._agent_limits = limits
@@ -243,6 +255,7 @@ class AgentForecaster(ForecastBot):
         self._second_opinion_llm = second_opinion_llm
         self._second_opinion_link = second_opinion_link
         self._agent_forecast_temperature = forecast_temperature
+        self._agent_early_answer = early_answer
 
     async def run_research(self, question: MetaculusQuestion) -> str:
         """Return an empty string because the agent gathers evidence via tools."""
@@ -285,25 +298,48 @@ class AgentForecaster(ForecastBot):
             record_event(event_name, {"agent_run": agent_run_id, **data})
 
         by_class = self._agent_method == "by_class"
-        run = await run_agent(
-            question,
-            ask=_ask,
-            toolbox=toolbox,
-            limits=self._agent_limits,
-            texts=self._agent_texts,
-            now=now,
-            clock=clock,
-            time_left=time_left,
-            record=_record,
-            clean=redact,
-            archive=archive_fn,
-            by_class=by_class,
-        )
+        early_on = self._agent_early_answer
+        prev_held = held_early() if early_on else None
+        if early_on:
+            run = await run_agent(
+                question,
+                ask=_ask,
+                toolbox=toolbox,
+                limits=self._agent_limits,
+                texts=self._agent_texts,
+                now=now,
+                clock=clock,
+                time_left=time_left,
+                record=_record,
+                clean=redact,
+                archive=archive_fn,
+                by_class=by_class,
+                early_answer=True,
+                another_try=another_try_follows,
+                held=prev_held,
+                hold=hold_early,
+            )
+            hold_early(None)
+        else:
+            run = await run_agent(
+                question,
+                ask=_ask,
+                toolbox=toolbox,
+                limits=self._agent_limits,
+                texts=self._agent_texts,
+                now=now,
+                clock=clock,
+                time_left=time_left,
+                record=_record,
+                clean=redact,
+                archive=archive_fn,
+                by_class=by_class,
+            )
 
         prediction_value: Any = run.answer.prediction
         reasoning = run.answer.reasoning
         has_second = self._second_opinion_llm is not None and self._second_opinion_link is not None
-        if by_class or has_second:
+        if by_class or has_second or run.early:
             try:
                 opinion: SecondOpinion | None = None
                 combined: str | None = None
@@ -412,6 +448,7 @@ class AgentForecaster(ForecastBot):
                         "level": "unknown",
                         "reason": "error",
                         "replayable": False,
+                        **({"early": True} if run.early else {}),
                     },
                 )
 
@@ -487,6 +524,8 @@ class AgentBot(QuestionGuardMixin, ForecastLogMixin, MemberGuardMixin, AgentFore
                 "temperature": self._agent_forecast_temperature if so.send_temperature else None,
                 "max_output_tokens": so.max_output_tokens,
             }
+        if self._agent_early_answer:
+            config["early_answer"] = True
         return config
 
 
@@ -633,6 +672,7 @@ def build_agent_bot(
         second_opinion_llm=second_llm,
         second_opinion_link=profile.second_opinion,
         forecast_temperature=profile.forecast_temperature,
+        early_answer=profile.early_answer,
     )
     bot.run_metadata = dict(run_metadata)
     bot.enable_forecast_log(

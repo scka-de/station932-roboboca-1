@@ -198,6 +198,8 @@ def _print_profiles(book: ProfileBook, environ: Mapping[str, str]) -> None:
             if profile.second_opinion is not None:
                 so_label = profile.second_opinion.key or profile.second_opinion.model
                 extras += f" | second_opinion: {so_label}"
+            if profile.early_answer:
+                extras += " | early_answer: on"
             print(
                 f"  engine: {profile.engine} | forecast: {forecast_chain} | "
                 f"tools: {tools_str} | members: {profile.members}{extras}{rounds_note}"
@@ -234,7 +236,10 @@ def _format_agent_finished_line(data: Mapping[str, Any]) -> str:
                         failed_tools += count
     forced = data.get("forced_by") or "none"
     ev_by, reason = evidence_status(data)
-    if ev_by == "model":
+    if data.get("early_from") == "earlier_try":
+        evidence = "first_try"
+        reason = None
+    elif ev_by == "model":
         evidence = "yes"
     elif ev_by == "auto":
         evidence = "auto"
@@ -252,6 +257,8 @@ def _format_agent_finished_line(data: Mapping[str, Any]) -> str:
         line += f" reason={reason}"
     if data.get("kept_answer"):
         line += " kept_answer=yes"
+    if data.get("early_answer"):
+        line += " early_answer=yes"
     return line
 
 
@@ -357,15 +364,25 @@ def _print_technical_details(
             )
         )
     if agent_finished_events:
-        no_evidence = sum(1 for e in agent_finished_events if not e.data.get("evidence"))
+        no_evidence = sum(
+            1
+            for e in agent_finished_events
+            if not e.data.get("evidence") and e.data.get("early_from") != "earlier_try"
+        )
         forced_count = sum(1 for e in agent_finished_events if e.data.get("forced_by"))
         auto_evidence = sum(1 for e in agent_finished_events if e.data.get("evidence_by") == "auto")
-        kept_answers = sum(1 for e in agent_finished_events if e.data.get("kept_answer"))
+        early_answers = sum(1 for e in agent_finished_events if e.data.get("early_answer"))
+        kept_answers = sum(
+            1
+            for e in agent_finished_events
+            if e.data.get("kept_answer") and not e.data.get("early_answer")
+        )
         print(
             redact_fn(
                 f"Agent summary: runs={len(agent_finished_events)} "
                 f"no_evidence={no_evidence} forced={forced_count} "
-                f"auto_evidence={auto_evidence} kept_answers={kept_answers}"
+                f"auto_evidence={auto_evidence} kept_answers={kept_answers} "
+                f"early_answers={early_answers}"
             )
         )
     print(f"Forecast log: {store.forecasts_path}")

@@ -34,6 +34,7 @@ from bot_runtime.resilient_llm import (
     ModelPool,
     ResilientLlm,
     member_scope,
+    note_last_try,
     note_member_succeeded,
     question_scope,
     terminal_failure,
@@ -370,6 +371,8 @@ class MemberGuardMixin:
         try:
             with member_scope():
                 for attempt in range(1, MEMBER_TRIES + 1):
+                    if attempt >= MEMBER_TRIES:
+                        note_last_try()
                     try:
                         result = await super()._make_prediction(question, research)  # type: ignore[misc]
                         if not isinstance(question, ConditionalQuestion):

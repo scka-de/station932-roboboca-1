@@ -416,6 +416,20 @@ class TestChecks(unittest.TestCase):
                 "  Confidence     unknown: this profile does not ask for a price; second model did not answer",
             ),
             (
+                {"level": "unknown", "reason": "early_answer", "early": True},
+                "  Confidence     unknown: the run broke off before the final answer",
+            ),
+            (
+                {
+                    "level": "unknown",
+                    "reason": "early_answer",
+                    "early": True,
+                    "agent_value": 0.45,
+                    "second": {"value": 0.38},
+                },
+                "  Confidence     unknown: the run broke off before the final answer; second model 38%, agent 45%",
+            ),
+            (
                 {"level": "unknown", "reason": "question_type"},
                 "  Confidence     unknown: not measured for this question type",
             ),
@@ -458,6 +472,74 @@ class TestChecks(unittest.TestCase):
             with self.subTest(ev=ev):
                 lines = describe_checks(rec, [ev])
                 self.assertFalse(any("wrote past its first action" in ln for ln in lines))
+
+    def test_early_answer_problem_row_variants_replace_kept_answer_row(self) -> None:
+        rec = _make_record()
+
+        # 1. this_try with reply numbers and error
+        lines1 = describe_checks(
+            rec,
+            [
+                {
+                    "evidence_by": "model",
+                    "kept_answer": True,
+                    "early_answer": True,
+                    "early_from": "this_try",
+                    "early_step": 2,
+                    "steps": 3,
+                    "error": "AllModelsFailed: 503",
+                }
+            ],
+        )
+        self.assertIn(
+            "  Problem        the run broke off; an early forecast was used (from reply 2 of 3): AllModelsFailed: 503",
+            lines1,
+        )
+        self.assertFalse(any("last valid answer was used" in ln for ln in lines1))
+
+        # 2. earlier_try -> (from the first try)
+        lines2 = describe_checks(
+            rec,
+            [
+                {
+                    "evidence_by": "none",
+                    "kept_answer": True,
+                    "early_answer": True,
+                    "early_from": "earlier_try",
+                    "error": "AllModelsFailed: 503",
+                }
+            ],
+        )
+        self.assertIn(
+            "  Problem        the run broke off; an early forecast was used (from the first try): AllModelsFailed: 503",
+            lines2,
+        )
+        self.assertIn("  Sources read   only in the first try", lines2)
+        self.assertFalse(any("NONE" in ln for ln in lines2))
+
+        # Event without early_from still renders answered from memory as before
+        lines_plain = describe_checks(rec, [{"evidence_by": "none", "ok": True}])
+        self.assertIn("  Sources read   NONE: answered from memory", lines_plain)
+
+        # 3. without numbers or error -> bracket omitted
+        lines3 = describe_checks(
+            rec,
+            [
+                {
+                    "evidence_by": "model",
+                    "kept_answer": True,
+                    "early_answer": True,
+                    "early_from": "this_try",
+                    "early_step": None,
+                    "steps": 0,
+                    "error": None,
+                }
+            ],
+        )
+        self.assertIn(
+            "  Problem        the run broke off; an early forecast was used",
+            lines3,
+        )
 
 
 if __name__ == "__main__":

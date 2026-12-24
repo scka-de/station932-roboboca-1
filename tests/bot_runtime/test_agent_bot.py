@@ -1425,6 +1425,247 @@ class TestAgentBot(unittest.TestCase):
         self.assertEqual(ev_err["level"], "unknown")
         self.assertAlmostEqual(ev_err["final"], 0.44, places=6)
 
+    def test_early_answer_config_chain_failure_second_try_and_held_fallback(self) -> None:
+        import litellm
+
+        # Config has early_answer only when enabled
+        base_bot = build_agent_bot(
+            profile=_AGENT_FREE,
+            run_metadata=run_metadata(_BOOK, _AGENT_FREE),
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(_AGENT_FREE),
+        )
+        self.assertNotIn("early_answer", base_bot._build_log_config())
+
+        prof_early_real = _BOOK.profiles["agent-free-early"]
+        early_cfg_bot = build_agent_bot(
+            profile=prof_early_real,
+            run_metadata=run_metadata(_BOOK, prof_early_real),
+            publish=False,
+            reforecast=False,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(prof_early_real),
+        )
+        self.assertIs(early_cfg_bot._build_log_config().get("early_answer"), True)
+
+        single_link = replace(_AGENT_FREE_FAST.forecast[0], attempts=1, retry_in_rounds=False)
+        prof_early = replace(
+            _AGENT_FREE_FAST,
+            name="agent-early-fast",
+            forecast=(single_link,),
+            early_answer=True,
+        )
+
+        def _err_503(model: str) -> Exception:
+            err = litellm.ServiceUnavailableError(message="503", model=model, llm_provider="gemini")
+            err.status_code = 503
+            return err
+
+        # 1. Chain fails after two replies -> status ok, dry_run, marked forecast_confidence event
+        bot1 = build_agent_bot(
+            profile=prof_early,
+            run_metadata=run_metadata(_BOOK, prof_early),
+            publish=False,
+            reforecast=True,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(prof_early),
+        )
+        seq1 = iter(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "outlook"}}),
+                json.dumps(
+                    {
+                        "estimate": {"probability": 0.18, "why": "Initial weather signal."},
+                        "tool": "open_page",
+                        "args": {"url": "https://example.org/p1"},
+                    }
+                ),
+            ]
+        )
+
+        async def _model1(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            nxt = next(seq1, None)
+            if nxt is None:
+                raise _err_503(model)
+            return _make_response(nxt, model=model, cost=0.0)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=_model1):
+            reps1 = asyncio.run(bot1.forecast_questions([_make_binary(3301, 4301)]))
+
+        self.assertEqual(len(reps1), 1)
+        self.assertAlmostEqual(float(reps1[0].prediction), 0.18, places=6)
+        rec1 = [r for r in self.store.read_forecasts().records if r.question_id == 3301][-1]
+        self.assertEqual(rec1.status, "ok")
+        self.assertEqual(rec1.submit_status, "dry_run")
+        conf1 = [
+            e.data
+            for e in self.store.read_events().records
+            if e.event == "forecast_confidence" and e.data["forecast_question_id"] == 3301
+        ][-1]
+        self.assertIs(conf1.get("early"), True)
+        self.assertEqual(conf1["reason"], "early_answer")
+
+        # 2. Three invalid replies in first try, then a good second try -> second try's final answer, not early
+        bot2 = build_agent_bot(
+            profile=prof_early,
+            run_metadata=run_metadata(_BOOK, prof_early),
+            publish=False,
+            reforecast=True,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(prof_early),
+        )
+        good_reason = "Second try gathered the evidence properly and produced a full forecast."
+        seq2 = iter(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "outlook"}}),
+                json.dumps(
+                    {
+                        "estimate": {"probability": 0.18},
+                        "tool": "open_page",
+                        "args": {"url": "https://example.org/p1"},
+                    }
+                ),
+                "not json 1",
+                "not json 2",
+                "not json 3",
+                json.dumps({"tool": "web_search", "args": {"query": "outlook 2"}}),
+                json.dumps(
+                    {"tool": "finish", "args": {"reasoning": good_reason, "probability": 0.62}}
+                ),
+            ]
+        )
+
+        async def _model2(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            return _make_response(next(seq2), model=model, cost=0.0)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=_model2):
+            reps2 = asyncio.run(bot2.forecast_questions([_make_binary(3302, 4302)]))
+
+        self.assertAlmostEqual(float(reps2[0].prediction), 0.62, places=6)
+        fin2 = [
+            e.data
+            for e in self.store.read_events().records
+            if e.event == "agent_finished" and e.question_id == 3302
+        ]
+        self.assertEqual(len(fin2), 2)
+        self.assertFalse(fin2[-1]["early_answer"])
+
+        # 3. Three invalid replies after an estimate, then second try chain fails before reading -> first try's estimate used
+        bot3 = build_agent_bot(
+            profile=prof_early,
+            run_metadata=run_metadata(_BOOK, prof_early),
+            publish=False,
+            reforecast=True,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(prof_early),
+        )
+        seq3 = iter(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "outlook"}}),
+                json.dumps(
+                    {
+                        "estimate": {"probability": 0.27, "why": "First try estimate."},
+                        "tool": "open_page",
+                        "args": {"url": "https://example.org/p1"},
+                    }
+                ),
+                "not json 1",
+                "not json 2",
+                "not json 3",
+            ]
+        )
+
+        async def _model3(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            nxt = next(seq3, None)
+            if nxt is None:
+                raise _err_503(model)
+            return _make_response(nxt, model=model, cost=0.0)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=_model3):
+            reps3 = asyncio.run(bot3.forecast_questions([_make_binary(3303, 4303)]))
+
+        self.assertAlmostEqual(float(reps3[0].prediction), 0.27, places=6)
+        fin3 = [
+            e.data
+            for e in self.store.read_events().records
+            if e.event == "agent_finished" and e.question_id == 3303
+        ]
+        self.assertEqual(len(fin3), 2)
+        self.assertFalse(fin3[0]["early_answer"])
+        self.assertTrue(fin3[1]["early_answer"])
+        self.assertEqual(fin3[1]["early_from"], "earlier_try")
+        conf3 = [
+            e.data
+            for e in self.store.read_events().records
+            if e.event == "forecast_confidence" and e.data["forecast_question_id"] == 3303
+        ][-1]
+        self.assertIs(conf3.get("early"), True)
+        self.assertEqual(conf3["reason"], "early_answer")
+
+        # 4. By class, early, without a price -> reason is early_answer (not no_price)
+        prof_cls_early = replace(prof_early, name="agent-cls-early", method="by_class")
+        bot4 = build_agent_bot(
+            profile=prof_cls_early,
+            run_metadata=run_metadata(_BOOK, prof_cls_early),
+            publish=False,
+            reforecast=True,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(prof_cls_early),
+        )
+        seq4 = iter(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "outlook"}}),
+                json.dumps(
+                    {
+                        "estimate": {"probability": 0.31, "why": "Base rate without market price."},
+                        "tool": "open_page",
+                        "args": {"url": "https://example.org/p1"},
+                    }
+                ),
+            ]
+        )
+
+        async def _model4(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            nxt = next(seq4, None)
+            if nxt is None:
+                raise _err_503(model)
+            return _make_response(nxt, model=model, cost=0.0)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=_model4):
+            reps4 = asyncio.run(bot4.forecast_questions([_make_binary(3304, 4304)]))
+
+        self.assertAlmostEqual(float(reps4[0].prediction), 0.31, places=6)
+        conf4 = [
+            e.data
+            for e in self.store.read_events().records
+            if e.event == "forecast_confidence" and e.data["forecast_question_id"] == 3304
+        ][-1]
+        self.assertIs(conf4.get("early"), True)
+        self.assertEqual(conf4["reason"], "early_answer")
+        self.assertEqual(conf4["level"], "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

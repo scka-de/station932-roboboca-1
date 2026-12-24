@@ -27,11 +27,12 @@ class BadAction(ValueError):
 
 @dataclass(frozen=True)
 class Action:
-    """One parsed tool invocation from the model (`thought`, `tool`, and `args`)."""
+    """One parsed tool invocation from the model (`thought`, `tool`, `args`, and raw `estimate`)."""
 
     thought: str
     tool: str
     args: dict[str, Any]
+    estimate: Any = None
 
 
 def _reject_constant(token: str) -> Any:
@@ -100,7 +101,7 @@ def _validate_action_dict(obj: dict[str, Any]) -> Action:
     else:
         raise BadAction("'thought' must be a string")
 
-    return Action(thought=thought, tool=tool, args=args)
+    return Action(thought=thought, tool=tool, args=args, estimate=obj.get("estimate"))
 
 
 def parse_action(reply: str) -> Action:

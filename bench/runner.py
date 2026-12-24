@@ -61,6 +61,8 @@ def bench_profile(profile: Profile) -> Profile:
         raise ValueError(
             f"Profile {profile.name!r} uses second_opinion and cannot run in the bench"
         )
+    if profile.early_answer:
+        raise ValueError(f"Profile {profile.name!r} uses early_answer and cannot run in the bench")
     tools = tuple(t for t in profile.tools if t != "fred")
     if "web_search" not in tools or "open_page" not in tools:
         raise ValueError(

@@ -77,6 +77,7 @@ _AGENT_PROFILE_KEYS = frozenset(
         "max_context_chars",
         "method",
         "second_opinion",
+        "early_answer",
     }
 )
 _AGENT_LIMIT_BOUNDS: dict[str, tuple[int, int]] = {
@@ -127,6 +128,7 @@ class Profile:
     limits: AgentLimits | None = None
     method: str = "playbook"
     second_opinion: ModelLink | None = None
+    early_answer: bool = False
 
 
 @dataclass(frozen=True)
@@ -533,6 +535,7 @@ def load_profiles(path: Path) -> ProfileBook:
             limits_obj: AgentLimits | None = None
             method_name = "playbook"
             second_opinion_link: ModelLink | None = None
+            early_answer_flag = False
 
             if engine == "template":
                 p_temp = raw_prof.get("parser_temperature")
@@ -583,6 +586,12 @@ def load_profiles(path: Path) -> ProfileBook:
                     )
                 else:
                     method_name = raw_method
+
+                raw_early = raw_prof.get("early_answer", False)
+                if not isinstance(raw_early, bool):
+                    problems.append(f"{ctx}.early_answer: must be a boolean")
+                else:
+                    early_answer_flag = raw_early
 
                 if "second_opinion" in raw_prof:
                     raw_so = raw_prof["second_opinion"]
@@ -644,6 +653,7 @@ def load_profiles(path: Path) -> ProfileBook:
                     limits=limits_obj,
                     method=method_name,
                     second_opinion=second_opinion_link,
+                    early_answer=early_answer_flag,
                 )
                 profiles[name] = profile
                 missing_approval: list[str] = []
@@ -771,6 +781,8 @@ def strategy_identity(profile: Profile) -> dict[str, Any]:
                 "temperature": profile.forecast_temperature if so.send_temperature else None,
                 "max_output_tokens": so.max_output_tokens,
             }
+        if profile.early_answer:
+            out["early_answer"] = True
         return out
     return {
         "forecast": forecast_list,
