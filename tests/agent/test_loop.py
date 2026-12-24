@@ -1816,6 +1816,162 @@ class TestLoop(unittest.TestCase):
         )
         self.assertEqual(r_fail.notes, ())
 
+    def test_cut_after_first_action_loop_flows_and_elect_prompt_text(self) -> None:
+        s = '{"tool":"web_search","args":{"query":"a"}}'
+        f1 = json.dumps(
+            {"tool": "finish", "args": {"reasoning": GOOD_REASONING, "probability": 0.11}}
+        )
+        f2 = json.dumps(
+            {"tool": "finish", "args": {"reasoning": GOOD_REASONING, "probability": 0.63}}
+        )
+        expected_note = (
+            "Only the first action of your reply was used; the rest was removed, because results "
+            "come only from the tools. Before you finish, look up the fact most likely to have "
+            "changed since your memory ends."
+        )
+        now = datetime(2027, 1, 5, 12, 0, tzinfo=UTC)
+
+        def _run_case(
+            replies: list[str | BaseException],
+            *,
+            max_steps: int = 12,
+            time_left_fn: Any = None,
+            texts: AgentTexts | None = None,
+            by_class: bool = False,
+        ) -> tuple[Any, list[tuple[str, dict[str, Any]]], list[list[dict[str, str]]], list[str]]:
+            queries: list[str] = []
+
+            def _search(query: str, *, recent_days: int | None = None) -> list[SearchHit]:
+                queries.append(query)
+                return [SearchHit("Hit", "https://e.org/1", "2027-01-01", "Actual tool result.")]
+
+            lim = self._limits(max_steps=max_steps)
+            tb = build_toolbox(
+                ("web_search",),
+                lim,
+                read_page=lambda u: Page(u, "ok", False, 1),
+                search=_search,
+                fred=None,
+            )
+            it = iter(replies)
+            seen: list[list[dict[str, str]]] = []
+            evts: list[tuple[str, dict[str, Any]]] = []
+
+            async def _ask(msgs: list[dict[str, str]], timeout_s: float) -> str:
+                seen.append([dict(m) for m in msgs])
+                nxt = next(it)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+
+            res = asyncio.run(
+                run_agent(
+                    _binary_q(),
+                    ask=_ask,
+                    toolbox=tb,
+                    limits=lim,
+                    texts=texts if texts is not None else _small_texts(),
+                    now=now,
+                    clock=lambda: 0.0,
+                    time_left=time_left_fn if time_left_fn is not None else (lambda: 1200.0),
+                    record=lambda ev, d: evts.append((ev, d)),
+                    clean=lambda x: x,
+                    archive=lambda _x: "sha-1",
+                    by_class=by_class,
+                )
+            )
+            return res, evts, seen, queries
+
+        # 1. S + invented text + F, then finish -> search ran, invented/F stripped, note added, counters exact
+        invented = "Search returned no direct market price."
+        r1, ev1, seen1, q1 = _run_case([f"{s}\n{invented}\n{f1}", f2])
+        self.assertEqual(q1, ["a"])
+        self.assertAlmostEqual(float(r1.answer.prediction), 0.63, places=6)
+        second_req_text = "\n".join(m["content"] for m in seen1[1])
+        self.assertNotIn(invented, second_req_text)
+        self.assertNotIn("0.11", second_req_text)
+        self.assertEqual(seen1[1][-2]["content"], s)
+        self.assertTrue(seen1[1][-1]["content"].endswith(expected_note))
+        steps1 = [d for e, d in ev1 if e == "agent_step"]
+        self.assertEqual([d["cut_actions"] for d in steps1], [1, 0])
+        fin1 = ev1[-1][1]
+        self.assertEqual(fin1["cut_replies"], 1)
+        self.assertEqual(fin1["bad_replies"], 0)
+
+        # 2. S]} -> full reply kept, no note, cut_actions 0
+        _, ev2, seen2, q2 = _run_case([f"{s}]}}", f2])
+        self.assertEqual(q2, ["a"])
+        self.assertEqual(seen2[1][-2]["content"], f"{s}]}}")
+        self.assertNotIn(expected_note, seen2[1][-1]["content"])
+        steps2 = [d for e, d in ev2 if e == "agent_step"]
+        self.assertEqual([d["cut_actions"] for d in steps2], [0, 0])
+        self.assertEqual(ev2[-1][1]["cut_replies"], 0)
+
+        # 3. F + invented text + S -> refused; next request keeps F without invented text; counts 1/1
+        r3, ev3, seen3, q3 = _run_case([f"{f1}\n{invented}\n{s}", s, f2])
+        self.assertEqual(q3, ["a"])
+        self.assertAlmostEqual(float(r3.answer.prediction), 0.63, places=6)
+        self.assertEqual(seen3[1][-2]["content"], f1)
+        self.assertNotIn(invented, "\n".join(m["content"] for m in seen3[1]))
+        steps3 = [d for e, d in ev3 if e == "agent_step"]
+        self.assertEqual(steps3[0]["status"], "bad_reply")
+        self.assertEqual(steps3[0]["cut_actions"], 1)
+        fin3 = ev3[-1][1]
+        self.assertEqual(fin3["bad_replies"], 1)
+        self.assertEqual(fin3["cut_replies"], 1)
+
+        # 4. A cut reply, then a reply that times out -> timeout step has cut_actions 0
+        r4, ev4, _, _ = _run_case([f"{s}\n{f1}", TimeoutError("hung"), f2])
+        self.assertAlmostEqual(float(r4.answer.prediction), 0.63, places=6)
+        steps4 = [d for e, d in ev4 if e == "agent_step"]
+        self.assertEqual(
+            [(d["status"], d["cut_actions"]) for d in steps4],
+            [("ok", 1), ("ask_timeout", 0), ("ok", 0)],
+        )
+        self.assertEqual(ev4[-1][1]["cut_replies"], 1)
+
+        # 5. Forced final answer: SF -> no tool call, status limit, cut_actions 1, prefix message; then finish -> ok
+        r5, ev5, seen5, q5 = _run_case(
+            [f"{s}{f1}", f2],
+            time_left_fn=lambda: 200.0,
+        )
+        self.assertEqual(q5, [])
+        self.assertAlmostEqual(float(r5.answer.prediction), 0.63, places=6)
+        steps5 = [d for e, d in ev5 if e == "agent_step"]
+        self.assertEqual(steps5[0]["status"], "limit")
+        self.assertEqual(steps5[0]["cut_actions"], 1)
+        self.assertTrue(
+            seen5[1][-1]["content"].startswith(
+                "Your reply had more than one action. Send only finish. "
+            )
+        )
+
+        # Second SF while forced -> AgentFailed
+        with self.assertRaises(AgentFailed):
+            _run_case([f"{s}{f1}", f"{s}{f1}"], time_left_fn=lambda: 200.0)
+
+        # 7. ELECT line of the by_class system prompt has both updated texts
+        real_texts, _ = load_texts(AGENT_DIR, today=date(2027, 1, 5))
+        _, _, seen_elect, _ = _run_case(
+            [s, f2],
+            texts=real_texts,
+            by_class=True,
+        )
+        sys_prompt = seen_elect[0][0]["content"]
+        elect_line = next(ln for ln in sys_prompt.splitlines() if ln.startswith("- ELECT ("))
+        self.assertIn(
+            "anything decided by the votes or the result of an election, however unusual or far "
+            "away: winner, share, seats, turnout",
+            elect_line,
+        )
+        self.assertIn(
+            "polling average or market prices, with a wide error. Small countries: wider still. "
+            "Far away and no price or poll: for a number or a share, start from the last results "
+            "of the same election and how much they moved between elections; for a rare outcome, "
+            "from how often it happened.",
+            elect_line,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

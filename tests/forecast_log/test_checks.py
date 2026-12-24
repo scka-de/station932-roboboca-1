@@ -434,6 +434,31 @@ class TestChecks(unittest.TestCase):
         conf_rows = [ln for ln in multi if ln.startswith("  Confidence")]
         self.assertEqual(len(conf_rows), 2)
 
+    def test_cut_replies_problem_row_and_ordering(self) -> None:
+        rec = _make_record()
+        row_1 = "  Problem        the model wrote past its first action in 1 reply; the rest was removed"
+        row_2 = "  Problem        the model wrote past its first action in 2 replies; the rest was removed"
+
+        self.assertIn(row_1, describe_checks(rec, [{"evidence_by": "model", "cut_replies": 1}]))
+        self.assertIn(row_2, describe_checks(rec, [{"evidence_by": "model", "cut_replies": 2}]))
+
+        # When both bad replies and cut replies occur, both lines appear with cut_replies right after
+        both = describe_checks(rec, [{"evidence_by": "model", "bad_replies": 1, "cut_replies": 1}])
+        bad_row = "  Problem        1 reply could not be used"
+        self.assertIn(bad_row, both)
+        self.assertIn(row_1, both)
+        self.assertLess(both.index(bad_row), both.index(row_1))
+
+        # No line for 0, missing key, or True
+        for ev in (
+            {"evidence_by": "model", "cut_replies": 0},
+            {"evidence_by": "model"},
+            {"evidence_by": "model", "cut_replies": True},
+        ):
+            with self.subTest(ev=ev):
+                lines = describe_checks(rec, [ev])
+                self.assertFalse(any("wrote past its first action" in ln for ln in lines))
+
 
 if __name__ == "__main__":
     unittest.main()

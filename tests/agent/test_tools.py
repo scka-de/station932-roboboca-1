@@ -75,6 +75,9 @@ class TestTools(unittest.TestCase):
             "count_range",
         ):
             self.assertIn(expected, desc)
+        ws_line = next(ln for ln in desc.splitlines() if ln.startswith("- web_search:"))
+        self.assertFalse(any(ch.isdigit() for ch in ws_line), ws_line)
+        self.assertIn("leave it out for history, rules and background.", ws_line)
 
     def test_page_limit_cache_and_find(self) -> None:
         reads: list[str] = []

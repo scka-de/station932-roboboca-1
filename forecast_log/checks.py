@@ -218,6 +218,13 @@ def _collect_problems(
         if bad_total > 0:
             problems.append(f"{_plural(bad_total, 'reply', 'replies')} could not be used")
 
+        cut_replies = ev.get("cut_replies")
+        if isinstance(cut_replies, int) and not isinstance(cut_replies, bool) and cut_replies > 0:
+            problems.append(
+                f"the model wrote past its first action in {_plural(cut_replies, 'reply', 'replies')}; "
+                "the rest was removed"
+            )
+
         unchecked = ev.get("unchecked")
         if isinstance(unchecked, int) and not isinstance(unchecked, bool) and unchecked > 0:
             problems.append("the model first answered without checking anything")

@@ -571,7 +571,11 @@ def _build_search_tool(
 
     return Tool(
         name="web_search",
-        usage='Search the web for news, polls, or sources. Args: {"query": "...", "recent_days": 30} (recent_days optional).',
+        usage=(
+            'Search the web for news, polls, or sources. Args: {"query": "..."}. '
+            'Optional "recent_days": a whole number, for the present state of something '
+            "that changes (a war, a bill, a price); leave it out for history, rules and background."
+        ),
         run=run_web_search,
     )
 

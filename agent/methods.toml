@@ -41,8 +41,8 @@ check = "Compare with the history of the same station for the same days of the y
 
 [[class]]
 name = "ELECT"
-fits = "elections: winner, share, seats, turnout"
-start = "polling average or market prices, with a wide error. Small countries: wider still."
+fits = "anything decided by the votes or the result of an election, however unusual or far away: winner, share, seats, turnout"
+start = "polling average or market prices, with a wide error. Small countries: wider still. Far away and no price or poll: for a number or a share, start from the last results of the same election and how much they moved between elections; for a rare outcome, from how often it happened."
 check = "Look for the newest poll or official result, and its day."
 
 [[class]]

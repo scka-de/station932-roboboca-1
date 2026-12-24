@@ -37,7 +37,7 @@ from agent.confidence import (
     read_start,
 )
 from agent.limits import FINISH_RESERVE_S, AgentLimits
-from agent.protocol import BadAction, parse_action
+from agent.protocol import BadAction, cut_after_first_action, parse_action
 from agent.tools import Toolbox, ToolResult, ToolUsage
 from agent.web import AccessRules
 from forecast_log.records import member_value
@@ -68,6 +68,11 @@ _ASK_CHECK_TEXT = (
 _AUTO_SEARCH_NOTE = (
     "You had not checked anything, so this search was made for you. It may be irrelevant. "
     "Compare it with what you remembered, look further if you need to, then finish."
+)
+_CUT_ACTIONS_NOTE = (
+    "Only the first action of your reply was used; the rest was removed, because results come "
+    "only from the tools. Before you finish, look up the fact most likely to have changed "
+    "since your memory ends."
 )
 
 
@@ -508,6 +513,7 @@ async def run_agent(
     step = 0
     bad_replies = 0
     bad_answers = 0
+    cut_replies = 0
     unchecked = 0
     consecutive_bad = 0
     asked_to_check = False
@@ -568,6 +574,7 @@ async def run_agent(
         chars: int,
         text_sha256: str | None,
         log: dict[str, Any],
+        cut_actions: int,
     ) -> None:
         record(
             "agent_step",
@@ -583,6 +590,7 @@ async def run_agent(
                 "shortened": len(shortened_indices),
                 "text_sha256": text_sha256,
                 "log": log,
+                "cut_actions": cut_actions,
             },
         )
 
@@ -660,6 +668,7 @@ async def run_agent(
                     chars=0,
                     text_sha256=None,
                     log={"error": "ask timed out"},
+                    cut_actions=0,
                 )
                 if forced_by is not None:
                     raise AgentFailed("model timed out during forced finish") from None
@@ -674,7 +683,10 @@ async def run_agent(
 
             ask_seconds = max(0.0, clock() - ask_t0)
             step += 1
-            messages.append({"role": "assistant", "content": reply})
+            shown, cut_actions = cut_after_first_action(reply)
+            if cut_actions > 0:
+                cut_replies += 1
+            messages.append({"role": "assistant", "content": shown})
 
             try:
                 action = parse_action(reply)
@@ -691,6 +703,7 @@ async def run_agent(
                     chars=0,
                     text_sha256=None,
                     log={"error": err_msg[:_MAX_LOG_ERROR_CHARS]},
+                    cut_actions=cut_actions,
                 )
                 if consecutive_bad >= _MAX_CONSECUTIVE_BAD_REPLIES:
                     raise AgentFailed(
@@ -732,6 +745,7 @@ async def run_agent(
                         chars=0,
                         text_sha256=None,
                         log={"error": err_msg[:_MAX_LOG_ERROR_CHARS]},
+                        cut_actions=cut_actions,
                     )
                     if forced_by is not None:
                         if forced_extra_used:
@@ -793,6 +807,7 @@ async def run_agent(
                         chars=len(answer.reasoning),
                         text_sha256=None,
                         log={"value": member_value(answer.prediction)},
+                        cut_actions=cut_actions,
                     )
                     messages.append({"role": "user", "content": _ASK_CHECK_TEXT})
                     continue
@@ -836,6 +851,7 @@ async def run_agent(
                             chars=len(scrubbed_text),
                             text_sha256=text_sha,
                             log=step_log,
+                            cut_actions=cut_actions,
                         )
                         continue
 
@@ -854,6 +870,7 @@ async def run_agent(
                         chars=len(scrubbed_text),
                         text_sha256=text_sha,
                         log=step_log,
+                        cut_actions=cut_actions,
                     )
                     finished_ok = True
                     return AgentRun(
@@ -899,6 +916,7 @@ async def run_agent(
                                 "price": ctx.check.price,
                                 "distance": dist,
                             },
+                            cut_actions=cut_actions,
                         )
                         messages.append(
                             {
@@ -919,6 +937,7 @@ async def run_agent(
                     chars=len(answer.reasoning),
                     text_sha256=None,
                     log={},
+                    cut_actions=cut_actions,
                 )
                 finished_ok = True
                 return AgentRun(
@@ -941,16 +960,17 @@ async def run_agent(
                     chars=0,
                     text_sha256=None,
                     log={"error": "forced finish: must use finish"},
+                    cut_actions=cut_actions,
                 )
                 if forced_extra_used:
                     raise AgentFailed("agent did not call finish on its final reply")
                 forced_extra_used = True
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (f"Tool {action.tool!r} cannot run now. {_LAST_REPLY_TEXT}"),
-                    }
-                )
+                forced_msg = f"Tool {action.tool!r} cannot run now. {_LAST_REPLY_TEXT}"
+                if cut_actions > 0:
+                    forced_msg = (
+                        f"Your reply had more than one action. Send only finish. {forced_msg}"
+                    )
+                messages.append({"role": "user", "content": forced_msg})
                 continue
 
             tool_t0 = clock()
@@ -958,7 +978,11 @@ async def run_agent(
             res = await toolbox.call(action.tool, action.args, timeout_s=tool_timeout)
             tool_seconds = max(0.0, clock() - tool_t0)
 
-            scrubbed_text, text_sha = _process_tool_result(action.tool, res)
+            scrubbed_text, text_sha = _process_tool_result(
+                action.tool,
+                res,
+                extra_note=_CUT_ACTIONS_NOTE if cut_actions > 0 else None,
+            )
 
             _emit_step(
                 tool=action.tool,
@@ -969,6 +993,7 @@ async def run_agent(
                 chars=len(scrubbed_text),
                 text_sha256=text_sha,
                 log=res.log,
+                cut_actions=cut_actions,
             )
     except Exception as exc:
         err_text = clean(f"{type(exc).__name__}: {exc}")
@@ -1011,6 +1036,7 @@ async def run_agent(
                 "steps": step,
                 "bad_replies": bad_replies,
                 "bad_answers": bad_answers,
+                "cut_replies": cut_replies,
                 "unchecked": unchecked,
                 "evidence_by": evidence_by,
                 "no_evidence_reason": final_reason,

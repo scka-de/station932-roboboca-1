@@ -226,6 +226,33 @@ class TestSecondOpinion(unittest.TestCase):
         self.assertTrue(res.notes_cut)
         self.assertEqual([n.step for n in res.notes_used], [1, 5, 6])
 
+    def test_search_then_finish_reply_is_refused_as_invalid_answer(self) -> None:
+        note = Note(step=1, tool="open_page", text="Committee meets next week.", sha256="sha1")
+        sf_reply = '{"tool":"web_search","args":{"query":"a"}}' + json.dumps(
+            {
+                "tool": "finish",
+                "args": {"reasoning": _GOOD_REASONING, "probability": 0.5},
+            }
+        )
+
+        async def sf_ask(msgs: list[dict[str, str]], timeout_s: float) -> str:
+            return sf_reply
+
+        res = asyncio.run(
+            ask_second_opinion(
+                self.question,
+                model="gemini/gemini-3.6-flash",
+                notes=[note],
+                start_line=None,
+                now=self.now,
+                ask=sf_ask,
+                timeout_s=90.0,
+                clock=lambda: 0.0,
+            )
+        )
+        self.assertIsNone(res.value)
+        self.assertEqual(res.error, "invalid answer")
+
 
 if __name__ == "__main__":
     unittest.main()
