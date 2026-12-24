@@ -1618,6 +1618,84 @@ class TestRunBotCli(unittest.TestCase):
         self.assertNotIn("low: 25 points from a price of 60%", text)
         self.assertNotIn("could not be computed", text)
 
+    def test_log_dir_flag_and_queue_rank_only_when_publishing(self) -> None:
+        custom_log_dir = self.tmp_path / "custom_log"
+        created_bots: list[Any] = []
+        seen_store_roots: list[Path] = []
+
+        class _CaptureBot:
+            log_failures = 0
+            last_run_id = None
+            money_alarms: tuple[Any, ...] = ()
+            queue_rank: Any = None
+
+            async def forecast_on_tournament(self, *args: Any, **kwargs: Any) -> list[Any]:
+                return []
+
+        def _fake_build_bot(*, store: Any, **kwargs: Any) -> Any:
+            seen_store_roots.append(store.root)
+            b = _CaptureBot()
+            created_bots.append(b)
+            return b
+
+        # Without --publish: --log-dir is respected, queue_rank stays None
+        out, err = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, self.valid_env, clear=True),
+            patch("bot_runtime.bot.build_bot", side_effect=_fake_build_bot),
+            redirect_stdout(out),
+            redirect_stderr(err),
+        ):
+            code = run_bot.main(
+                ["--mode", "test_questions", "--log-dir", str(custom_log_dir)],
+                log_dir=self.log_dir,
+                lock_path=self.lock_path,
+                load_dotenv_file=False,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(seen_store_roots[-1], custom_log_dir)
+        self.assertIsNone(created_bots[-1].queue_rank)
+
+        # With --publish: queue_rank is attached
+        out2, err2 = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, self.valid_env, clear=True),
+            patch("bot_runtime.bot.build_bot", side_effect=_fake_build_bot),
+            redirect_stdout(out2),
+            redirect_stderr(err2),
+        ):
+            code2 = run_bot.main(
+                ["--mode", "test_questions", "--publish", "--log-dir", str(custom_log_dir)],
+                log_dir=self.log_dir,
+                lock_path=self.lock_path,
+                load_dotenv_file=False,
+            )
+        self.assertEqual(code2, 0)
+        self.assertIsNotNone(created_bots[-1].queue_rank)
+
+        # Unreadable events with --publish: logs warning and keeps default order (queue_rank=None)
+        out3, err3 = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, self.valid_env, clear=True),
+            patch("bot_runtime.bot.build_bot", side_effect=_fake_build_bot),
+            patch(
+                "forecast_log.ForecastLogStore.read_events",
+                side_effect=OSError("cannot read events"),
+            ),
+            redirect_stdout(out3),
+            redirect_stderr(err3),
+        ):
+            code3 = run_bot.main(
+                ["--mode", "test_questions", "--publish"],
+                log_dir=self.log_dir,
+                lock_path=self.lock_path,
+                load_dotenv_file=False,
+            )
+        self.assertEqual(code3, 0)
+        self.assertEqual(seen_store_roots[-1], self.log_dir)
+        self.assertIsNone(created_bots[-1].queue_rank)
+        self.assertIn("Could not read attempt history", err3.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

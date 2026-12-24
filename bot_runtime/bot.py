@@ -159,6 +159,7 @@ class QuestionGuardMixin:
     """
 
     max_questions: int | None = None
+    queue_rank: Callable[[int], int | None] | None = None
     _question_lock: asyncio.Lock | None = None
     _question_lock_loop: asyncio.AbstractEventLoop | None = None
 
@@ -180,11 +181,13 @@ class QuestionGuardMixin:
         questions: Sequence[MetaculusQuestion],
         return_exceptions: bool = False,
     ) -> list[ForecastReport] | list[ForecastReport | BaseException]:
-        """Sort eligible questions by earliest close time, apply `max_questions`, and forecast.
+        """Sort eligible questions by optional `queue_rank` and earliest close time, apply `max_questions`, and forecast.
 
-        Records deferred question IDs on `self.deferred_question_ids` so
-        `ForecastLogMixin` includes them in the `run_started` event, then
-        delegates asynchronously to `super().forecast_questions`.
+        When `self.queue_rank` is set, ranks each eligible question (lower
+        first, ties broken by close time) and moves questions ranked `None`
+        into `self.deferred_question_ids` alongside any sliced past
+        `max_questions`, then delegates asynchronously to
+        `super().forecast_questions`.
         """
         if self.skip_previously_forecasted_questions:  # type: ignore[attr-defined]
             skipped = [q for q in questions if q.already_forecasted]
@@ -193,13 +196,29 @@ class QuestionGuardMixin:
             skipped = []
             eligible = list(questions)
 
-        ordered = sorted(eligible, key=_queue_sort_key)
+        rank_fn = self.queue_rank
+        if rank_fn is None:
+            ordered = sorted(eligible, key=_queue_sort_key)
+            held_back: list[MetaculusQuestion] = []
+        else:
+            ranked: list[tuple[int, tuple[int, datetime, int], MetaculusQuestion]] = []
+            held_back = []
+            for q in eligible:
+                rank = 0 if q.id_of_question is None else rank_fn(q.id_of_question)
+                if rank is None:
+                    held_back.append(q)
+                else:
+                    ranked.append((rank, _queue_sort_key(q), q))
+            ranked.sort(key=lambda item: (item[0], item[1]))
+            ordered = [item[2] for item in ranked]
+            held_back.sort(key=_queue_sort_key)
+
         if self.max_questions is not None:
             selected = ordered[: self.max_questions]
-            deferred = ordered[self.max_questions :]
+            deferred = ordered[self.max_questions :] + held_back
         else:
             selected = ordered
-            deferred = []
+            deferred = held_back
 
         self.deferred_question_ids = [  # type: ignore[attr-defined]
             q.id_of_question for q in deferred if q.id_of_question is not None

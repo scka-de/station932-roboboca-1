@@ -147,6 +147,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Metaculus question URL (required with --mode question).",
     )
     parser.add_argument(
+        "--log-dir",
+        type=Path,
+        default=None,
+        help="Directory for forecast log files (defaults to benchmarks/forecast_log).",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Show INFO logs and technical summary lines after the report.",
@@ -612,7 +618,8 @@ def main(
             from bot_runtime.bot import build_bot
             from forecast_log import ForecastLogStore
 
-            store = ForecastLogStore(log_dir)
+            effective_log_dir = args.log_dir if args.log_dir is not None else log_dir
+            store = ForecastLogStore(effective_log_dir)
             bot = build_bot(
                 profile=profile,
                 run_metadata=meta,
@@ -622,6 +629,22 @@ def main(
                 store=store,
                 run_label=args.mode,
             )
+            if args.publish:
+                try:
+                    from datetime import UTC, datetime
+
+                    from ops.queue import queue_rank, read_attempts
+
+                    now_utc = datetime.now(UTC)
+                    attempts = read_attempts(store.read_events().records, now=now_utc)
+                    bot.queue_rank = lambda qid, _a=attempts, _n=now_utc: queue_rank(
+                        qid, _a, now=_n
+                    )
+                except Exception as exc:  # noqa: BLE001 - fall back to default queue order
+                    logging.getLogger("run_bot").warning(
+                        "Could not read attempt history for queue order (%s); using default order",
+                        type(exc).__name__,
+                    )
 
             print(f"Forecasting with {profile_name}. This can take several minutes.")
             if "fred" in profile.tools:

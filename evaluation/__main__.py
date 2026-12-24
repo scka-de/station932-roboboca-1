@@ -1,9 +1,9 @@
-"""Command-line interface for fetching resolutions, scoring forecasts, and profile reports.
+"""Command-line interface for fetching resolutions, scoring forecasts, profile reports, and coverage.
 
-Run with `uv run python -m evaluation fetch ...`, `score ...`, or
-`profiles ...`. Reads logs via `ForecastLogStore`, fetches due resolutions
-from Metaculus, prints score or operational reports, and appends an audit line
-to `looks.jsonl` on each `score` run.
+Run with `uv run python -m evaluation fetch ...`, `score ...`, `profiles ...`,
+or `coverage ...`. Reads logs via `ForecastLogStore`, fetches due resolutions
+or live tournament coverage from Metaculus, prints reports, and appends an
+audit line to `looks.jsonl` on each `score` run.
 """
 
 from __future__ import annotations
@@ -18,11 +18,18 @@ from pathlib import Path
 import dotenv
 from forecasting_tools.helpers.metaculus_client import MetaculusClient
 
+from evaluation.coverage import (
+    CoverageError,
+    check_coverage,
+    fetch_states,
+    format_coverage,
+    read_known_questions,
+)
 from evaluation.operations import pair_report, profile_report
 from evaluation.records import ResolutionRecord, parse_utc_datetime
 from evaluation.report import score_report
 from evaluation.resolutions import fetch_resolutions, load_latest
-from forecast_log.store import ForecastLogStore, ReadResult, append_jsonl, read_jsonl
+from forecast_log.store import ForecastLogStore, ReadResult, append_jsonl, read_jsonl, redact
 
 DEFAULT_LOG_DIR = Path("benchmarks/forecast_log")
 DEFAULT_LOOKS_PATH = Path("benchmarks/comparisons/looks.jsonl")
@@ -65,6 +72,13 @@ def _build_parser() -> argparse.ArgumentParser:
     profiles_p.add_argument("--pair", nargs=2, metavar=("NAME_A", "NAME_B"), default=None)
     profiles_p.add_argument("--since", type=str, default=None)
     profiles_p.add_argument("--log-dir", type=Path, default=DEFAULT_LOG_DIR)
+
+    cov_p = subparsers.add_parser(
+        "coverage", help="Check unanswered and missed tournament questions"
+    )
+    cov_p.add_argument("--since", type=str, required=True)
+    cov_p.add_argument("--tournament", type=str, default="bot-testing-area")
+    cov_p.add_argument("--known", type=Path, default=None)
 
     return parser
 
@@ -221,11 +235,42 @@ def _run_profiles(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """Parse CLI arguments (`fetch`, `score`, or `profiles`), run the subcommand, and return an exit code.
+def _run_coverage(args: argparse.Namespace) -> int:
+    """Execute the `coverage` subcommand (0 ok, 1 attention, 2 could not check)."""
+    try:
+        since_dt = parse_utc_datetime(args.since)
+        if since_dt is None:
+            print("Error: --since cannot be empty", file=sys.stderr)
+            return 2
 
-    Returns 0 on success, 1 on missing token, I/O error, or per-post fetch
-    errors, and 2 on invalid CLI flags or arguments.
+        known_ids: set[int] = set()
+        if args.known is not None:
+            known_ids = read_known_questions(args.known)
+
+        dotenv.load_dotenv()
+        token = os.environ.get("METACULUS_TOKEN", "").strip()
+        if not token:
+            print("Error: environment variable 'METACULUS_TOKEN' is not set", file=sys.stderr)
+            return 2
+
+        states = fetch_states(args.tournament, token=token)
+        report = check_coverage(states, now=datetime.now(UTC), since=since_dt, known=known_ids)
+        print(format_coverage(report))
+        return 0 if report.ok else 1
+    except CoverageError as exc:
+        print(redact(f"Coverage error: {exc}"), file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - every coverage check error exits 2
+        print(redact(f"Error: {type(exc).__name__}: {exc}"), file=sys.stderr)
+        return 2
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Parse CLI arguments (`fetch`, `score`, `profiles`, or `coverage`), run, and return an exit code.
+
+    Returns 0 on success, 1 on missing token, I/O error, per-post fetch errors,
+    or coverage needing attention, and 2 on invalid CLI flags or coverage check
+    failures.
     """
     parser = _build_parser()
     try:
@@ -240,6 +285,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_score(args)
     if args.command == "profiles":
         return _run_profiles(args)
+    if args.command == "coverage":
+        return _run_coverage(args)
     return 2
 
 

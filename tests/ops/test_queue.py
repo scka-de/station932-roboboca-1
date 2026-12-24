@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+import unittest
+from datetime import UTC, datetime, timedelta
+
+from forecast_log.records import SCHEMA_VERSION, LogEvent
+from ops.queue import Attempts, queue_rank, read_attempts
+
+
+def _run_started(at: datetime, qids: list[int], *, publish: bool = True) -> LogEvent:
+    return LogEvent(
+        schema_version=SCHEMA_VERSION,
+        event="run_started",
+        run_id="r1",
+        at=at.isoformat(),
+        question_id=None,
+        data={"publish": publish, "question_ids": qids},
+    )
+
+
+class TestQueue(unittest.TestCase):
+    def test_read_attempts_ignores_non_publish_and_older_than_24h(self) -> None:
+        now = datetime(2027, 1, 10, 12, 0, tzinfo=UTC)
+        events = [
+            _run_started(now - timedelta(hours=25), [10, 20], publish=True),
+            _run_started(now - timedelta(hours=1), [10], publish=False),
+            _run_started(now - timedelta(hours=3), [10, 20], publish=True),
+            _run_started(now - timedelta(hours=1), [10], publish=True),
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="run_finished",
+                run_id="r1",
+                at=(now - timedelta(minutes=30)).isoformat(),
+                question_id=None,
+                data={"publish": True, "question_ids": [10]},
+            ),
+        ]
+        attempts = read_attempts(events, now=now)
+        self.assertEqual(attempts[10], Attempts(count=2, last=now - timedelta(hours=1)))
+        self.assertEqual(attempts[20], Attempts(count=1, last=now - timedelta(hours=3)))
+
+    def test_queue_rank_priority_and_six_attempt_cooldown(self) -> None:
+        now = datetime(2027, 1, 10, 12, 0, tzinfo=UTC)
+        attempts = {
+            1: Attempts(count=1, last=now - timedelta(minutes=20)),
+            2: Attempts(count=6, last=now - timedelta(hours=1, minutes=59)),
+            3: Attempts(count=6, last=now - timedelta(hours=2)),
+        }
+        self.assertEqual(queue_rank(99, attempts, now=now), 0)
+        self.assertEqual(queue_rank(1, attempts, now=now), 1)
+        self.assertIsNone(queue_rank(2, attempts, now=now))
+        self.assertEqual(queue_rank(3, attempts, now=now), 6)
+
+
+if __name__ == "__main__":
+    unittest.main()

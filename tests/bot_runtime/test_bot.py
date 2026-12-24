@@ -1089,6 +1089,97 @@ class TestRoboBotRobustness(_IsolatedBotTest):
         self.assertEqual(bot_3._max_calls_per_question, 90)
         self.assertEqual(bot_3._members_to_stop_rounds, 2)
 
+    def test_queue_rank_ordering_cooldown_and_two_failing_questions_reach_third(self) -> None:
+        from ops.queue import Attempts, queue_rank, read_attempts
+
+        now = _base_now()
+        q_a = _make_binary(10, 1010, close_time=now + timedelta(days=1))
+        q_b = _make_binary(20, 1020, close_time=now + timedelta(days=2))
+        q_c = _make_binary(30, 1030, close_time=now + timedelta(days=3))
+
+        async def fast_ok(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            if "data analyst" in messages[0]["content"]:
+                return _make_response('{"prediction_in_decimal": 0.5}', model=model)
+            return _make_response("Probability: 50%", model=model)
+
+        def _run_order(
+            questions: list[BinaryQuestion],
+            rank_fn: Any,
+        ) -> tuple[list[int], list[int]]:
+            bot, _ = self._make_bot(publish=False, max_questions=2, predictions_per_question=1)
+            bot.queue_rank = rank_fn
+            with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=fast_ok):
+                asyncio.run(bot.forecast_questions(questions))
+            started = [e for e in self.store.read_events().records if e.event == "run_started"][-1]
+            return list(started.data["question_ids"]), list(started.data["deferred_question_ids"])
+
+        # No rule -> today's order A, B
+        sel, defd = _run_order([q_c, q_a, q_b], None)
+        self.assertEqual(sel, [10, 20])
+        self.assertEqual(defd, [30])
+
+        # Attempts A=1, B=1, C=0 -> C, A
+        att1 = {
+            10: Attempts(1, now - timedelta(minutes=20)),
+            20: Attempts(1, now - timedelta(minutes=20)),
+        }
+        sel1, defd1 = _run_order([q_a, q_b, q_c], lambda qid: queue_rank(qid, att1, now=now))
+        self.assertEqual(sel1, [30, 10])
+        self.assertEqual(defd1, [20])
+
+        # A=6, last 1h 59m ago -> B, C, and A deferred
+        att_cool = {10: Attempts(6, now - timedelta(hours=1, minutes=59))}
+        sel_c, defd_c = _run_order([q_a, q_b, q_c], lambda qid: queue_rank(qid, att_cool, now=now))
+        self.assertEqual(sel_c, [20, 30])
+        self.assertEqual(defd_c, [10])
+
+        # A=6, last 2h 00m ago exact -> B, C with all 3; A alone -> A
+        att_due = {10: Attempts(6, now - timedelta(hours=2))}
+        sel_d, defd_d = _run_order([q_a, q_b, q_c], lambda qid: queue_rank(qid, att_due, now=now))
+        self.assertEqual(sel_d, [20, 30])
+        self.assertEqual(defd_d, [10])
+
+        sel_alone, defd_alone = _run_order([q_a], lambda qid: queue_rank(qid, att_due, now=now))
+        self.assertEqual(sel_alone, [10])
+        self.assertEqual(defd_alone, [])
+
+        # Two questions that always fail (A, B) and a third (C): C is reached on the second run
+        store2 = ForecastLogStore(self.tmp_path / "log_two_fail")
+        seen_qids: list[int] = []
+
+        async def fail_ab_pass_c(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            prompt = messages[0]["content"]
+            if "Will event 10 happen?" in prompt or "Will event 20 happen?" in prompt:
+                raise RuntimeError("question always fails")
+            if "data analyst" in prompt:
+                return _make_response('{"prediction_in_decimal": 0.5}', model=model)
+            return _make_response("Probability: 50%", model=model)
+
+        for run_idx in range(2):
+            bot, _ = self._make_bot(publish=True, max_questions=2, predictions_per_question=1)
+            bot.enable_forecast_log(store2, variant=_DEFAULT_PROFILE.name, run_label="test")
+            att_now = read_attempts(store2.read_events().records, now=datetime.now(UTC))
+            bot.queue_rank = lambda qid, _a=att_now: queue_rank(qid, _a, now=datetime.now(UTC))
+            with (
+                patch(
+                    "forecasting_tools.ai_models.general_llm.acompletion",
+                    side_effect=fail_ab_pass_c,
+                ),
+                patch("requests.post", return_value=_fake_http(200)),
+            ):
+                asyncio.run(bot.forecast_questions([q_a, q_b, q_c], return_exceptions=True))
+            started = [e for e in store2.read_events().records if e.event == "run_started"][-1]
+            seen_qids.extend(started.data["question_ids"])
+            if run_idx == 0:
+                self.assertEqual(started.data["question_ids"], [10, 20])
+            else:
+                self.assertIn(30, started.data["question_ids"])
+        self.assertIn(30, seen_qids)
+
 
 if __name__ == "__main__":
     unittest.main()
