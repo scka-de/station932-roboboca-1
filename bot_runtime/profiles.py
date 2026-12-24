@@ -24,6 +24,7 @@ _SLUG_RE = re.compile(r"[a-z0-9-]+")
 _ALLOWED_ACCESS = frozenset({"free", "free_tier", "paid"})
 _ALLOWED_FUNDING = frozenset({"personal", "metaculus_credits"})
 _ALLOWED_ENGINES = frozenset({"template", "agent"})
+_ALLOWED_METHODS = frozenset({"playbook", "by_class"})
 _MAX_PRIOR_LINK_BUDGET_S = 600.0
 _MAX_MEMBERS = 10
 _MAX_TEMPERATURE = 2.0
@@ -74,6 +75,8 @@ _AGENT_PROFILE_KEYS = frozenset(
         "max_pages",
         "max_result_chars",
         "max_context_chars",
+        "method",
+        "second_opinion",
     }
 )
 _AGENT_LIMIT_BOUNDS: dict[str, tuple[int, int]] = {
@@ -122,6 +125,8 @@ class Profile:
     engine: str = "template"
     tools: tuple[str, ...] = ()
     limits: AgentLimits | None = None
+    method: str = "playbook"
+    second_opinion: ModelLink | None = None
 
 
 @dataclass(frozen=True)
@@ -526,6 +531,8 @@ def load_profiles(path: Path) -> ProfileBook:
             p_temp: Any = 0.0
             tools_tuple: tuple[str, ...] = ()
             limits_obj: AgentLimits | None = None
+            method_name = "playbook"
+            second_opinion_link: ModelLink | None = None
 
             if engine == "template":
                 p_temp = raw_prof.get("parser_temperature")
@@ -569,6 +576,40 @@ def load_profiles(path: Path) -> ProfileBook:
                 if len(limit_vals) == len(_AGENT_LIMIT_BOUNDS):
                     limits_obj = AgentLimits(**limit_vals)
 
+                raw_method = raw_prof.get("method", "playbook")
+                if not isinstance(raw_method, str) or raw_method not in _ALLOWED_METHODS:
+                    problems.append(
+                        f"{ctx}.method: must be one of {sorted(_ALLOWED_METHODS)}, got {raw_method!r}"
+                    )
+                else:
+                    method_name = raw_method
+
+                if "second_opinion" in raw_prof:
+                    raw_so = raw_prof["second_opinion"]
+                    if not isinstance(raw_so, str) or not raw_so:
+                        problems.append(
+                            f"{ctx}.second_opinion: model key must be a non-empty string"
+                        )
+                    elif raw_so not in all_model_keys:
+                        problems.append(f"{ctx}.second_opinion: unknown model key {raw_so!r}")
+                    else:
+                        so_link = links.get(raw_so)
+                        if so_link is not None:
+                            if forecast_chain is not None and any(
+                                lnk.key == so_link.key or lnk.model == so_link.model
+                                for lnk in forecast_chain
+                            ):
+                                problems.append(
+                                    f"{ctx}.second_opinion: model {so_link.model!r} must not "
+                                    "also appear in forecast"
+                                )
+                            elif "fred" in tools_tuple and so_link.model.endswith(":free"):
+                                problems.append(
+                                    f"{ctx}: 'fred' tool cannot be combined with ':free' models"
+                                )
+                            else:
+                                second_opinion_link = so_link
+
                 if forecast_chain is not None:
                     if "fred" in tools_tuple and any(
                         lnk.model.endswith(":free") for lnk in forecast_chain
@@ -601,10 +642,13 @@ def load_profiles(path: Path) -> ProfileBook:
                     engine=engine,
                     tools=tools_tuple,
                     limits=limits_obj,
+                    method=method_name,
+                    second_opinion=second_opinion_link,
                 )
                 profiles[name] = profile
                 missing_approval: list[str] = []
-                for lnk in (*forecast_chain, *parser_chain):
+                extra_links = (second_opinion_link,) if second_opinion_link is not None else ()
+                for lnk in (*forecast_chain, *parser_chain, *extra_links):
                     if not approved_map.get(lnk.key, False) and lnk.key not in missing_approval:
                         missing_approval.append(lnk.key)
                 unapproved[name] = missing_approval
@@ -651,7 +695,11 @@ def check_runnable(
     for key in book.unapproved.get(name, []):
         reasons.append(f"model {key!r} is not approved")
 
-    all_links = (*profile.forecast, *profile.parser)
+    all_links = (
+        *profile.forecast,
+        *profile.parser,
+        *((profile.second_opinion,) if profile.second_opinion is not None else ()),
+    )
     if any(link.access == "paid" for link in all_links):
         reasons.append("paid models are not supported yet")
 
@@ -701,7 +749,7 @@ def strategy_identity(profile: Profile) -> dict[str, Any]:
     ]
     if profile.engine == "agent":
         assert profile.limits is not None
-        return {
+        out: dict[str, Any] = {
             "engine": "agent",
             "forecast": forecast_list,
             "members": profile.members,
@@ -714,6 +762,16 @@ def strategy_identity(profile: Profile) -> dict[str, Any]:
                 "max_context_chars": profile.limits.max_context_chars,
             },
         }
+        if profile.method != "playbook":
+            out["method"] = profile.method
+        if profile.second_opinion is not None:
+            so = profile.second_opinion
+            out["second_opinion"] = {
+                "model": so.model,
+                "temperature": profile.forecast_temperature if so.send_temperature else None,
+                "max_output_tokens": so.max_output_tokens,
+            }
+        return out
     return {
         "forecast": forecast_list,
         "parser": [
@@ -737,7 +795,8 @@ def operation_settings(book: ProfileBook, profile: Profile) -> dict[str, Any]:
     detect when operational settings changed within one strategy group.
     """
     used_links: dict[str, ModelLink] = {}
-    for link in (*profile.forecast, *profile.parser):
+    extra = (profile.second_opinion,) if profile.second_opinion is not None else ()
+    for link in (*profile.forecast, *profile.parser, *extra):
         used_links.setdefault(link.key or link.model, link)
 
     return {

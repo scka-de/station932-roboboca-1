@@ -363,6 +363,56 @@ class TestChecks(unittest.TestCase):
                 else:
                     self.assertFalse(any("could not be read" in ln for ln in lines))
 
+    def test_confidence_rows_all_reasons_and_second_opinion_suffixes(self) -> None:
+        rec = _make_record()
+        cases = [
+            (
+                {"level": "low", "reason": "price", "distance": 0.22, "price": 0.40},
+                "  Confidence     low: 22 points from a price of 40%",
+            ),
+            (
+                {
+                    "level": "high",
+                    "reason": "price",
+                    "distance": 0.02,
+                    "price": 0.40,
+                    "agent_value": 0.45,
+                    "second": {"value": 0.38},
+                },
+                "  Confidence     high: 2 points from a price of 40%; second model 38%, agent 45%",
+            ),
+            (
+                {"level": "unknown", "reason": "no_price", "class": "LEGAL"},
+                "  Confidence     unknown: no price for this question (LEGAL)",
+            ),
+            (
+                {
+                    "level": "unknown",
+                    "reason": "no_price",
+                    "class": None,
+                    "second": {"value": None, "error": "TimeoutError"},
+                },
+                "  Confidence     unknown: no price for this question (no class); second model did not answer",
+            ),
+            (
+                {"level": "unknown", "reason": "question_type"},
+                "  Confidence     unknown: not measured for this question type",
+            ),
+            (
+                {"level": "unknown", "reason": "error"},
+                "  Confidence     unknown: could not be computed",
+            ),
+        ]
+        for cev, expected in cases:
+            with self.subTest(cev=cev):
+                lines = describe_checks(rec, [], [cev])
+                self.assertIn(expected, lines)
+
+        # Multiple confidence events produce one Confidence row per event
+        multi = describe_checks(rec, [], [cases[0][0], cases[2][0]])
+        conf_rows = [ln for ln in multi if ln.startswith("  Confidence")]
+        self.assertEqual(len(conf_rows), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

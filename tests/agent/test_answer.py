@@ -404,6 +404,27 @@ class TestAnswer(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(AnswerError):
                 read_answer({"reasoning": VALID_REASONING, "probability": bad}, q_bin)
 
+    def test_answer_format_by_class_placeholders_and_non_binary_omits_value(self) -> None:
+        q_bin = self._binary()
+        plain_bin = answer_format(q_bin)
+        self.assertNotIn('"class"', plain_bin)
+        self.assertNotIn('"start"', plain_bin)
+
+        cls_bin = answer_format(q_bin, by_class=True)
+        self.assertIn('"class"', cls_bin)
+        self.assertIn('"start"', cls_bin)
+        self.assertIn('"value"', cls_bin)
+        self.assertLess(cls_bin.index('"class"'), cls_bin.index('"reasoning"'))
+        self.assertLess(cls_bin.index('"start"'), cls_bin.index('"reasoning"'))
+        self.assertIn('Also give "class" and "start", before "reasoning":', cls_bin)
+
+        for non_bin in (self._mc(["A", "B"]), self._numeric(), self._discrete(), self._date()):
+            with self.subTest(qtype=type(non_bin).__name__):
+                cls_other = answer_format(non_bin, by_class=True)
+                self.assertIn('"class"', cls_other)
+                self.assertIn('"start"', cls_other)
+                self.assertNotIn('"value"', cls_other)
+
 
 if __name__ == "__main__":
     unittest.main()

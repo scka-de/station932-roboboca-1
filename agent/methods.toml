@@ -1,0 +1,106 @@
+# One method per kind of question. The agent names the kind when it finishes.
+# fits: which questions belong here. start: where to begin and how to move.
+# check: the one fact to verify before finishing; asked again when the forecast is far from a price for the same question.
+schema_version = 1
+
+[[class]]
+name = "COUNT"
+fits = "how many events, cases or documents a tracker will show"
+start = "count so far, plus the rest. Give count_range the counts of past equal periods. If the pace moved, use only the periods since then, at least four. Counts come in bursts and some are reported late."
+check = "Read the counter itself once more: is the number current, and does it count exactly what the question counts?"
+
+[[class]]
+name = "METRIC"
+fits = "a published score, rank, chart, box office or AI benchmark"
+start = "current value, how fast it moved lately, and announced releases before the date. Often nothing moves."
+check = "Open the page that decides the question and check which row, which version and which day count."
+
+[[class]]
+name = "MARKET"
+fits = "price, yield, currency, index or crypto"
+start = "the last value is the centre; the width comes from its own past moves over the same number of steps (fred_series with target_date, or range_from_values). If the threshold equals the value you just looked up, the chance is close to 50 percent. 'Reaches X before a date' is more likely than 'is above X on the date': use the touch probability."
+check = "Get the last value again with its day, and calculate the chance again with the calculation tool."
+
+[[class]]
+name = "MACRO"
+fits = "official economic statistics: jobs, inflation, sales, growth"
+start = "last value and its past moves, then the consensus or an official nowcast. The month or quarter measured is what matters, not the day it is published. Mind revisions and seasonal adjustment."
+check = "Search once for the consensus or the official nowcast for exactly this month or quarter."
+
+[[class]]
+name = "RATE"
+fits = "central bank rates"
+start = "what markets or economists expect. Without a sign of a move, no move."
+check = "Find the last statement of this central bank and its day."
+
+[[class]]
+name = "NATURE"
+fits = "weather, rivers, storms, earthquakes"
+start = "an ensemble forecast up to 10 days ahead (all members in summarize_values), station history beyond that. Ensembles are too sure of themselves: widen. Exact station, unit and day."
+check = "Compare with the history of the same station for the same days of the year."
+
+[[class]]
+name = "ELECT"
+fits = "elections: winner, share, seats, turnout"
+start = "polling average or market prices, with a wide error. Small countries: wider still."
+check = "Look for the newest poll or official result, and its day."
+
+[[class]]
+name = "SPORT"
+fits = "matches, tournaments, seasons, chess"
+start = "betting odds if you find them, otherwise season results. In a field of many, the favourite still usually loses."
+check = "Look for the latest result, injury or line-up, and its day."
+
+[[class]]
+name = "AWARD"
+fits = "prizes and juries"
+start = "prices or odds, then the earlier prizes of the same season. One name among many: start low. When prices or odds show a clear favourite, do not pull the number towards 50 percent."
+check = "Check the list of nominees and the last earlier prize."
+
+[[class]]
+name = "LEGAL"
+fits = "laws, courts, regulation, tariffs, official acts"
+start = "current stage, time left, and how often that stage ends in time. Most bills and proposals do not finish by a near date."
+check = "Open the official page of the case, bill or rule and read its present stage."
+
+[[class]]
+name = "CONFLICT"
+fits = "war, ceasefire, treaties, diplomacy"
+start = "how often it happened in past windows of the same length. A claim is not a confirmation."
+check = "Look for a confirmation by both sides or by an official body, and its day."
+
+[[class]]
+name = "PERSON"
+fits = "a person leaves, is named, travels, meets or is arrested"
+start = "is there a fixed day? If not, the monthly rate for that kind of post is low. Rumours are not formal acts."
+check = "Look for the formal act: a resignation letter, a nomination, a court order, with its day."
+
+[[class]]
+name = "TECH"
+fits = "product releases, listings on an exchange, mergers"
+start = "gaps between past releases, and official statements by the company. Does this exact product count?"
+check = "Open the company's own page and check whether this exact product or deal counts."
+
+[[class]]
+name = "SCIHEALTH"
+fits = "health, science and space events by a date"
+start = "launches: the official target day, and they often slip. Drug approvals: the goal date is usually met, and the risk is a refusal. Emergency declarations are rare."
+check = "Check the target day on the official page of the agency or company."
+
+[[class]]
+name = "COMPANY"
+fits = "company reports: earnings, revenue, deliveries"
+start = "company guidance and consensus, otherwise the same quarter last year with recent growth."
+check = "Check which measure counts (adjusted or not) and the company's last guidance."
+
+[[class]]
+name = "POLL"
+fits = "approval ratings and polling averages"
+start = "the same pollster or average named in the question, its last value and its usual moves."
+check = "Open the average named in the question and read its last value and day."
+
+[[class]]
+name = "OTHER"
+fits = "anything else"
+start = "how often do similar things happen in this much time? Start there and move in small steps."
+check = "Read the resolution text again and check the fact it depends on most."

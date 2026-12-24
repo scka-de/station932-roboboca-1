@@ -96,7 +96,7 @@ class TestRunBotCli(unittest.TestCase):
         self.assertIn("missing tool key TAVILY_API_KEY", text)
         self.assertIn("no outage rounds", text)
         self.assertEqual(text.count("status: ready"), 6)
-        self.assertEqual(text.count("status: not runnable:"), 6)
+        self.assertEqual(text.count("status: not runnable:"), 8)
 
         env_with_tools = {
             **env,
@@ -116,7 +116,7 @@ class TestRunBotCli(unittest.TestCase):
                 load_dotenv_file=False,
             )
         self.assertEqual(code2, 0)
-        self.assertEqual(out2.getvalue().count("status: ready"), 10)
+        self.assertEqual(out2.getvalue().count("status: ready"), 12)
         self.assertEqual(out2.getvalue().count("status: not runnable:"), 2)
 
     def test_unrunnable_and_invalid_profiles_exit_2_before_any_call(self) -> None:
@@ -1358,6 +1358,98 @@ class TestRunBotCli(unittest.TestCase):
                         profile_name="agent-free",
                     )
                 self.assertIn(fallback_text, buf.getvalue())
+
+    def test_profiles_shows_new_options_and_summary_shows_confidence_row(self) -> None:
+        from forecast_log import ForecastLogStore, ForecastRecord, LogEvent
+        from forecast_log.records import SCHEMA_VERSION
+        from forecast_log.store import redact
+
+        out = io.StringIO()
+        with (
+            patch.dict(os.environ, self.valid_env, clear=True),
+            redirect_stdout(out),
+        ):
+            code = run_bot.main(
+                ["--mode", "profiles"],
+                log_dir=self.log_dir,
+                lock_path=self.lock_path,
+                load_dotenv_file=False,
+            )
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("agent-free-methods:", text)
+        self.assertIn("method: by_class", text)
+        self.assertIn("agent-free-second:", text)
+        self.assertIn("second_opinion: gemini-36-flash", text)
+
+        # Summary passes the last forecast_confidence event for a question to describe_checks
+        c_store = ForecastLogStore(self.tmp_path / "log_conf")
+        c_store.append_forecast(
+            ForecastRecord(
+                schema_version=SCHEMA_VERSION,
+                record_id="rec-c",
+                run_id="run-c",
+                variant="agent-free-second",
+                account="main",
+                config_hash="0123456789ab",
+                source_hash="fedcba987654",
+                question_id=77,
+                post_id=177,
+                question_type="binary",
+                question={"title": "Conf Q"},
+                already_forecasted=False,
+                started_at="2027-01-01T00:00:00+00:00",
+                predicted_at="2027-01-01T00:00:10+00:00",
+                finished_at="2027-01-01T00:00:12+00:00",
+                status="ok",
+                error=None,
+                research=[],
+                members=[],
+                members_configured=1,
+                members_used=1,
+                aggregation="single",
+                payload={"probability_yes": 0.415},
+                payload_problems=[],
+                publish=False,
+                submit_status="dry_run",
+                submitted_at=None,
+                submit_error=None,
+                comment_status="dry_run",
+                cost_usd=0.0,
+                llm_calls=None,
+            )
+        )
+        c_store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="forecast_confidence",
+                run_id="run-c",
+                at="2027-01-01T00:00:11+00:00",
+                question_id=77,
+                data={
+                    "level": "low",
+                    "reason": "price",
+                    "distance": 0.22,
+                    "price": 0.40,
+                    "agent_value": 0.45,
+                    "second": {"value": 0.38},
+                },
+            )
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            run_bot._print_summary(
+                store=c_store,
+                run_id="run-c",
+                reports=["ok"],
+                redact_fn=redact,
+                profile_name="agent-free-second",
+                width=100,
+            )
+        self.assertIn(
+            "low: 22 points from a price of 40%; second model 38%, agent 45%",
+            buf.getvalue(),
+        )
 
 
 if __name__ == "__main__":

@@ -232,8 +232,61 @@ def _collect_problems(
     return problems
 
 
-def describe_checks(record: ForecastRecord, agent_events: Sequence[Mapping[str, Any]]) -> list[str]:
-    """Return lines saying how far to trust one forecast: sources, model, calls, time, cost, problems."""
+def _fmt_pct_short(prob: float) -> str:
+    return f"{prob * 100.0:.1f}".rstrip("0").rstrip(".")
+
+
+def _format_confidence_text(ev: Mapping[str, Any]) -> str:
+    """Format one `forecast_confidence` payload into the plain-English `Confidence` row."""
+    reason = ev.get("reason")
+    level = _clean_inline(str(ev.get("level") or "unknown"))
+
+    if (
+        reason == "price"
+        and isinstance(ev.get("distance"), (int, float))
+        and not isinstance(ev.get("distance"), bool)
+        and isinstance(ev.get("price"), (int, float))
+        and not isinstance(ev.get("price"), bool)
+    ):
+        pts = round(float(ev["distance"]) * 100.0)
+        base = f"{level}: {pts} points from a price of {_fmt_pct_short(float(ev['price']))}%"
+    elif reason == "no_price":
+        raw_cls = ev.get("class")
+        cls_label = (
+            _clean_inline(raw_cls) if isinstance(raw_cls, str) and raw_cls.strip() else "no class"
+        )
+        base = f"unknown: no price for this question ({cls_label})"
+    elif reason == "question_type":
+        base = "unknown: not measured for this question type"
+    else:
+        base = "unknown: could not be computed"
+
+    second = ev.get("second")
+    if isinstance(second, Mapping):
+        sec_val = second.get("value")
+        ag_val = ev.get("agent_value")
+        if (
+            isinstance(sec_val, (int, float))
+            and not isinstance(sec_val, bool)
+            and isinstance(ag_val, (int, float))
+            and not isinstance(ag_val, bool)
+        ):
+            base += (
+                f"; second model {_fmt_pct_short(float(sec_val))}%, "
+                f"agent {_fmt_pct_short(float(ag_val))}%"
+            )
+        else:
+            base += "; second model did not answer"
+
+    return base
+
+
+def describe_checks(
+    record: ForecastRecord,
+    agent_events: Sequence[Mapping[str, Any]],
+    confidence_events: Sequence[Mapping[str, Any]] = (),
+) -> list[str]:
+    """Return lines saying how far to trust one forecast: sources, confidence, model, calls, time, cost, problems."""
     lines: list[str] = ["CHECKS"]
 
     if agent_events:
@@ -246,6 +299,9 @@ def describe_checks(record: ForecastRecord, agent_events: Sequence[Mapping[str, 
             else "none"
         )
         lines.append(_row("Research", research_text))
+
+    for cev in confidence_events:
+        lines.append(_row("Confidence", _format_confidence_text(cev)))
 
     lines.append(_row("Model", _format_models(record)))
 

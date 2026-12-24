@@ -57,6 +57,10 @@ def bench_profile(profile: Profile) -> Profile:
     """
     if profile.engine != "agent" or profile.limits is None:
         raise ValueError(f"Profile {profile.name!r} is not an agent profile")
+    if profile.second_opinion is not None:
+        raise ValueError(
+            f"Profile {profile.name!r} uses second_opinion and cannot run in the bench"
+        )
     tools = tuple(t for t in profile.tools if t != "fred")
     if "web_search" not in tools or "open_page" not in tools:
         raise ValueError(

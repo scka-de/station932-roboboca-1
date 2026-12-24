@@ -221,6 +221,8 @@ class TestRunner(unittest.TestCase):
     def test_clock_uses_world_time_and_hides_real_date(self) -> None:
         prof = _fast_profile("agent-free")
         self.assertNotIn("fred", bench_profile(prof).tools)
+        with self.assertRaises(ValueError):
+            bench_profile(_BOOK.profiles["agent-free-second"])
         seen_prompts: list[str] = []
 
         async def capture_model(

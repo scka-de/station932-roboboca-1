@@ -108,26 +108,75 @@ def _format_utc_date(dt: datetime) -> str:
     return aware.strftime("%Y-%m-%d")
 
 
-def answer_format(question: MetaculusQuestion) -> str:
+def _by_class_start_placeholder(*, is_binary: bool) -> dict[str, Any]:
+    start: dict[str, Any] = {
+        "kind": "<price|odds|poll|consensus|history|count|status|none>",
+    }
+    if is_binary:
+        start["value"] = "<chance of YES, 0 to 1, or null>"
+    start["source"] = "<name>"
+    start["date"] = "<YYYY-MM-DD>"
+    start["same_question"] = "<true or false>"
+    return start
+
+
+def _by_class_instructions(*, is_binary: bool) -> str:
+    if is_binary:
+        start_schema = (
+            '{"kind": "price|odds|poll|consensus|history|count|status|none", '
+            '"value": <chance of YES it implies, 0 to 1, or null>, '
+            '"source": "<name>", "date": "<YYYY-MM-DD>", "same_question": <true or false>}'
+        )
+    else:
+        start_schema = (
+            '{"kind": "price|odds|poll|consensus|history|count|status|none", '
+            '"source": "<name>", "date": "<YYYY-MM-DD>", "same_question": <true or false>}'
+        )
+    return (
+        '\nAlso give "class" and "start", before "reasoning":\n'
+        '"class": one name from the METHODS list.\n'
+        f'"start": where your forecast began: {start_schema}.\n'
+        '"price" means a market where people trade, never Metaculus or another forecast site; '
+        'surveys are "poll"; use "none" when you had nothing.\n'
+        '"same_question" is true only when the event, the terms and the deadline are all the same as here.'
+    )
+
+
+def answer_format(question: MetaculusQuestion, by_class: bool = False) -> str:
     """Describe the exact `finish` arguments for `question` with placeholders and bounds.
 
-    Puts `reasoning` first and uses non-numeric placeholders so echoing the
-    example back unchanged fails validation. Raises `TypeError` for unsupported
-    question types.
+    Puts `reasoning` first (after `class` and `start` when `by_class=True`) and
+    uses non-numeric placeholders so echoing the example back unchanged fails
+    validation. Raises `TypeError` for unsupported question types.
     """
+    is_binary = isinstance(question, BinaryQuestion)
+
+    def _with_optional_class(args_body: dict[str, Any]) -> dict[str, Any]:
+        if not by_class:
+            return args_body
+        return {
+            "class": "<name from METHODS>",
+            "start": _by_class_start_placeholder(is_binary=is_binary),
+            **args_body,
+        }
+
+    suffix = _by_class_instructions(is_binary=is_binary) if by_class else ""
+
     if isinstance(question, BinaryQuestion):
         example = {
             "thought": "<short final note>",
             "tool": "finish",
-            "args": {
-                "reasoning": "<public reasoning, 80 to 300 words>",
-                "probability": "<number from 0.01 to 0.99>",
-            },
+            "args": _with_optional_class(
+                {
+                    "reasoning": "<public reasoning, 80 to 300 words>",
+                    "probability": "<number from 0.01 to 0.99>",
+                }
+            ),
         }
         return (
             "Finish format (binary question): give a probability strictly between 0 and 1 "
             "(not a percent; clamped to 0.01..0.99).\n"
-            f"Example: {json.dumps(example)}"
+            f"Example: {json.dumps(example)}{suffix}"
         )
 
     if isinstance(question, MultipleChoiceQuestion):
@@ -135,15 +184,17 @@ def answer_format(question: MetaculusQuestion) -> str:
         example = {
             "thought": "<short final note>",
             "tool": "finish",
-            "args": {
-                "reasoning": "<public reasoning, 80 to 300 words>",
-                "probabilities": probs_example,
-            },
+            "args": _with_optional_class(
+                {
+                    "reasoning": "<public reasoning, 80 to 300 words>",
+                    "probabilities": probs_example,
+                }
+            ),
         }
         return (
             "Finish format (multiple choice): give every listed option exactly once with "
             f"probabilities summing to 1.0. Options: {question.options}.\n"
-            f"Example: {json.dumps(example)}"
+            f"Example: {json.dumps(example)}{suffix}"
         )
 
     if isinstance(question, (DiscreteQuestion, NumericQuestion)):
@@ -164,17 +215,19 @@ def answer_format(question: MetaculusQuestion) -> str:
         example = {
             "thought": "<short final note>",
             "tool": "finish",
-            "args": {
-                "reasoning": "<public reasoning, 80 to 300 words>",
-                "percentiles": pcts,
-            },
+            "args": _with_optional_class(
+                {
+                    "reasoning": "<public reasoning, 80 to 300 words>",
+                    "percentiles": pcts,
+                }
+            ),
         }
         kind = "discrete" if isinstance(question, DiscreteQuestion) else "numeric"
         return (
             f"Finish format ({kind} question): give all nine non-decreasing percentiles "
             f"5, 10, 20, 40, 50, 60, 80, 90, 95. Unit: {unit}. "
             f"Bounds: lower={lo_desc}, upper={hi_desc}.\n"
-            f"Example: {json.dumps(example)}"
+            f"Example: {json.dumps(example)}{suffix}"
         )
 
     if isinstance(question, DateQuestion):
@@ -184,16 +237,18 @@ def answer_format(question: MetaculusQuestion) -> str:
         example = {
             "thought": "<short final note>",
             "tool": "finish",
-            "args": {
-                "reasoning": "<public reasoning, 80 to 300 words>",
-                "percentiles": pcts,
-            },
+            "args": _with_optional_class(
+                {
+                    "reasoning": "<public reasoning, 80 to 300 words>",
+                    "percentiles": pcts,
+                }
+            ),
         }
         return (
             "Finish format (date question): give all nine non-decreasing ISO dates "
             f"5, 10, 20, 40, 50, 60, 80, 90, 95 (UTC when no offset). "
             f"Bounds: lower={lo_desc}, upper={hi_desc}.\n"
-            f"Example: {json.dumps(example)}"
+            f"Example: {json.dumps(example)}{suffix}"
         )
 
     raise TypeError(f"Unsupported question type: {type(question).__name__}")

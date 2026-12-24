@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from forecasting_tools.data_models.questions import (
+    BinaryQuestion,
     DateQuestion,
     DiscreteQuestion,
     MetaculusQuestion,
@@ -26,6 +27,15 @@ from forecasting_tools.data_models.questions import (
 )
 
 from agent.answer import Answer, AnswerError, answer_format, read_answer
+from agent.confidence import (
+    Note,
+    PriceCheck,
+    Start,
+    check_price,
+    price_level,
+    read_class,
+    read_start,
+)
 from agent.limits import FINISH_RESERVE_S, AgentLimits
 from agent.protocol import BadAction, parse_action
 from agent.tools import Toolbox, ToolResult, ToolUsage
@@ -43,6 +53,9 @@ _MAX_LOG_ARG_CHARS = 300
 _MAX_LOG_ERROR_CHARS = 300
 _CHECK_TIME_MARGIN_S = 120.0
 _MAX_AUTO_QUERY_CHARS = 300
+_MAX_CLASS_RAW_CHARS = 40
+_METHODS_TOP_KEYS = frozenset({"schema_version", "class"})
+_METHODS_ENTRY_KEYS = frozenset({"name", "fits", "start", "check"})
 _LOOKUP_TOOLS: tuple[str, ...] = ("web_search", "open_page", "fred_series")
 _CLOSING_TAG_RE = re.compile(r"</tool_result", flags=re.IGNORECASE)
 _LAST_REPLY_TEXT = "This is your last reply. Use finish now with your best forecast."
@@ -63,22 +76,47 @@ class AgentFailed(RuntimeError):
 
 
 @dataclass(frozen=True)
+class ClassMethod:
+    """One question-class entry loaded from `agent/methods.toml`."""
+
+    name: str
+    fits: str
+    start: str
+    check: str
+
+
+@dataclass(frozen=True)
 class AgentTexts:
-    """Loaded prompt, playbook, expanded source catalog, and per-host credit lines."""
+    """Loaded prompt, playbook, expanded source catalog, per-host credits, and class methods."""
 
     prompt: str
     playbook: str
     sources: str
     credits: dict[str, str]
+    methods: tuple[ClassMethod, ...] = ()
+
+
+@dataclass(frozen=True)
+class AnswerContext:
+    """Class, starting point, and price check attached to one specific agent answer."""
+
+    class_name: str | None
+    class_raw: str | None
+    start: Start | None
+    check: PriceCheck
+    value: float | None
 
 
 @dataclass(frozen=True)
 class AgentRun:
-    """Outcome of a completed agent run: validated answer, tool usage, and read page hosts."""
+    """Outcome of a completed agent run: answer, usage, hosts, collected notes, and answer context."""
 
     answer: Answer
     usage: ToolUsage
     hosts: tuple[str, ...]
+    notes: tuple[Note, ...]
+    context: AnswerContext
+    first_context: AnswerContext | None
 
 
 def _fill_date_placeholders(text: str, today: date) -> str:
@@ -111,8 +149,102 @@ def _require_str_list(table: Mapping[str, Any], field: str, file_name: str) -> t
     return tuple(x.strip() for x in raw)
 
 
+def _load_methods(folder: Path) -> tuple[ClassMethod, ...]:
+    """Read and validate `methods.toml`, requiring exact keys, unique names, and `OTHER`."""
+    methods_path = folder / "methods.toml"
+    try:
+        raw_toml = methods_path.read_text(encoding="utf-8")
+        data = tomllib.loads(raw_toml)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"methods.toml: cannot load TOML ({exc})") from exc
+
+    extra_top = sorted(set(data.keys()) - _METHODS_TOP_KEYS)
+    missing_top = sorted(_METHODS_TOP_KEYS - set(data.keys()))
+    if extra_top:
+        raise ValueError(f"methods.toml: unknown top-level key(s): {extra_top}")
+    if missing_top:
+        raise ValueError(f"methods.toml: missing top-level key(s): {missing_top}")
+
+    sv = data.get("schema_version")
+    if sv != 1 or isinstance(sv, bool):
+        raise ValueError("methods.toml: schema_version must be 1")
+
+    raw_classes = data.get("class")
+    if not isinstance(raw_classes, list) or not raw_classes:
+        raise ValueError("methods.toml: must contain at least one [[class]] entry")
+
+    methods: list[ClassMethod] = []
+    seen_names: set[str] = set()
+    for idx, entry in enumerate(raw_classes):
+        if not isinstance(entry, dict):
+            raise ValueError(f"methods.toml: class[{idx}] must be a table")
+        extra_keys = sorted(set(entry.keys()) - _METHODS_ENTRY_KEYS)
+        missing_keys = sorted(_METHODS_ENTRY_KEYS - set(entry.keys()))
+        if extra_keys:
+            raise ValueError(f"methods.toml: class[{idx}] has unknown key(s): {extra_keys}")
+        if missing_keys:
+            raise ValueError(f"methods.toml: class[{idx}] missing key(s): {missing_keys}")
+
+        vals: dict[str, str] = {}
+        for field in ("name", "fits", "start", "check"):
+            raw_val = entry.get(field)
+            if not isinstance(raw_val, str) or not raw_val.strip():
+                raise ValueError(f"methods.toml: class[{idx}].{field} must be a non-empty string")
+            vals[field] = raw_val.strip()
+
+        norm_name = vals["name"].upper()
+        if norm_name in seen_names:
+            raise ValueError(f"methods.toml: duplicate class name {vals['name']!r}")
+        seen_names.add(norm_name)
+        methods.append(ClassMethod(**vals))
+
+    if "OTHER" not in seen_names:
+        raise ValueError("methods.toml: missing required class 'OTHER'")
+
+    return tuple(methods)
+
+
+def _render_methods(texts: AgentTexts) -> str:
+    """Format the `METHODS` prompt section followed by the closing paragraph of the playbook."""
+    lines = ['METHODS (put the name in "class"; the resolution text decides, not the title):']
+    for method in texts.methods:
+        lines.append(f"- {method.name} ({method.fits}): {method.start} Check: {method.check}")
+    paragraphs = [p.strip() for p in texts.playbook.split("\n\n") if p.strip()]
+    if paragraphs:
+        lines.append("")
+        lines.append(paragraphs[-1])
+    return "\n".join(lines)
+
+
+def _method_check_text(methods: tuple[ClassMethod, ...], class_name: str | None) -> str:
+    if class_name is not None:
+        for method in methods:
+            if method.name == class_name:
+                return method.check
+    for method in methods:
+        if method.name.upper() == "OTHER":
+            return method.check
+    return "Read the resolution text again and check the fact it depends on most."
+
+
+def _fmt_pct_short(prob: float) -> str:
+    return f"{prob * 100.0:.1f}".rstrip("0").rstrip(".")
+
+
+def _format_look_again(probability: float, price: float, check_text: str) -> str:
+    return (
+        f"Not accepted yet: you say {_fmt_pct_short(probability)}% and the price you found for "
+        f"the same question says {_fmt_pct_short(price)}%. On past questions, forecasts this far "
+        "from such a price usually did worse than the price itself.\n"
+        f"Do this once: {check_text}\n"
+        "Then finish again. Keep your number only if you can name a dated fact that the price "
+        "could not include. Otherwise move to the price. If the price turns out to be for "
+        "another question, set same_question to false."
+    )
+
+
 def load_texts(folder: Path, *, today: date) -> tuple[AgentTexts, AccessRules]:
-    """Read `prompt.md`, `playbook.md`, and `sources.toml` from `folder` and expand dates.
+    """Read `prompt.md`, `playbook.md`, `sources.toml`, and `methods.toml` from `folder`.
 
     Replaces `{today}`, `{month_ago}` (`today - 30 days`), `{year}`, and
     `{last_year}` in source URLs and descriptions. Raises `ValueError` naming
@@ -178,11 +310,13 @@ def load_texts(folder: Path, *, today: date) -> tuple[AgentTexts, AccessRules]:
             if host:
                 credits[host] = credit.strip()
 
+    methods = _load_methods(folder)
     texts = AgentTexts(
         prompt=prompt,
         playbook=playbook,
         sources="\n".join(lines),
         credits=credits,
+        methods=methods,
     )
     return texts, rules
 
@@ -203,7 +337,7 @@ def _fmt_dt(dt: datetime | None) -> str | None:
     return aware.strftime("%Y-%m-%d %H:%M UTC")
 
 
-def _format_question(question: MetaculusQuestion, now: datetime) -> str:
+def _format_question(question: MetaculusQuestion, now: datetime, by_class: bool = False) -> str:
     """Build the initial user message describing `question` (never including community prediction)."""
     now_aware = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
     lines: list[str] = [
@@ -268,7 +402,7 @@ def _format_question(question: MetaculusQuestion, now: datetime) -> str:
     if background:
         lines.append(f"\nBackground:\n{background}")
 
-    lines.append("\n" + answer_format(question))
+    lines.append("\n" + answer_format(question, by_class=by_class))
     return "\n".join(lines)
 
 
@@ -346,19 +480,21 @@ async def run_agent(
     record: Callable[[str, dict[str, Any]], None],
     clean: Callable[[str], str],
     archive: Callable[[str], str | None],
+    by_class: bool = False,
 ) -> AgentRun:
     """Run the multi-step forecasting conversation until a valid `finish` or failure.
 
     Executes asynchronously, passing the message history and an explicit time
-    budget to `ask`. Ordinary turns leave `FINISH_RESERVE_S` for the final
-    answer; forced finishes may use all remaining time and get one extra retry
-    if the first forced reply is invalid. Emits one `agent_step` event per turn
-    and exactly one `agent_finished` event on every exit (including errors and
-    cancellation). Raises `AgentFailed` when no valid answer is produced, and
-    lets non-timeout errors from `ask` pass through unchanged.
+    budget to `ask`. When `by_class=True`, replaces the playbook with `METHODS`,
+    reads `class` and `start` on `finish`, and asks for one extra `look_again`
+    check when a binary forecast is more than 0.20 away from a usable market
+    price. Emits one `agent_step` event per turn and exactly one `agent_finished`
+    event on every exit. Raises `AgentFailed` when no valid answer is produced,
+    and lets non-timeout errors from `ask` pass through unchanged.
     """
-    system_content = "\n\n".join([texts.prompt, texts.playbook, texts.sources, toolbox.describe()])
-    user_content = _format_question(question, now)
+    guide_text = _render_methods(texts) if by_class else texts.playbook
+    system_content = "\n\n".join([texts.prompt, guide_text, texts.sources, toolbox.describe()])
+    user_content = _format_question(question, now, by_class=by_class)
     messages: list[dict[str, str]] = [
         {"role": "system", "content": system_content},
         {"role": "user", "content": user_content},
@@ -367,6 +503,7 @@ async def run_agent(
     result_msg_indices: list[int] = []
     shortened_indices: set[int] = set()
     ok_hosts: list[str] = []
+    notes: list[Note] = []
 
     step = 0
     bad_replies = 0
@@ -374,15 +511,52 @@ async def run_agent(
     unchecked = 0
     consecutive_bad = 0
     asked_to_check = False
+    asked_look_again = False
     auto_searched = False
     auto_search_useful = 0
     kept_answer: Answer | None = None
+    kept_context: AnswerContext | None = None
+    first_context: AnswerContext | None = None
     kept_answer_used = False
     no_evidence_reason: str | None = None
     forced_by: str | None = None
     forced_extra_used = False
     finished_ok = False
     finished_error: str | None = None
+    today = now.astimezone(UTC).date() if now.tzinfo is not None else now.date()
+    method_names = tuple(m.name for m in texts.methods)
+
+    def _build_context(action_args: Mapping[str, Any], answer_obj: Answer) -> AnswerContext:
+        is_binary = isinstance(question, BinaryQuestion)
+        val = float(answer_obj.prediction) if is_binary else None
+        if not by_class:
+            return AnswerContext(
+                class_name=None,
+                class_raw=None,
+                start=None,
+                check=PriceCheck(price=None, age_days=None, refused="no_start"),
+                value=val,
+            )
+        raw_cls = action_args.get("class")
+        class_raw = (
+            clean(raw_cls).strip()[:_MAX_CLASS_RAW_CHARS]
+            if isinstance(raw_cls, str) and raw_cls.strip()
+            else None
+        )
+        class_name = read_class(raw_cls, method_names)
+        start = read_start(action_args.get("start"))
+        pcheck = (
+            check_price(start, notes, today)
+            if is_binary
+            else PriceCheck(price=None, age_days=None, refused="no_start")
+        )
+        return AnswerContext(
+            class_name=class_name,
+            class_raw=class_raw,
+            start=start,
+            check=pcheck,
+            value=val,
+        )
 
     def _emit_step(
         *,
@@ -424,6 +598,9 @@ async def run_agent(
         text_sha: str | None = None
         if res.keep_text and res.status == "ok" and scrubbed_text:
             text_sha = archive(scrubbed_text)
+
+        if res.status == "ok" and scrubbed_text:
+            notes.append(Note(step=step, tool=tool_name, text=scrubbed_text, sha256=text_sha))
 
         if tool_name == "open_page" and res.status == "ok":
             final_url = res.log.get("final_url")
@@ -587,6 +764,7 @@ async def run_agent(
                         messages.append({"role": "user", "content": reply_msg})
                     continue
 
+                ctx = _build_context(action.args, answer)
                 usage_now = toolbox.usage()
                 has_lookup = any(toolbox.has(t) for t in _LOOKUP_TOOLS)
                 if usage_now.evidence:
@@ -604,6 +782,7 @@ async def run_agent(
                 ):
                     asked_to_check = True
                     kept_answer = answer
+                    kept_context = ctx
                     unchecked += 1
                     _emit_step(
                         tool="finish",
@@ -620,6 +799,7 @@ async def run_agent(
                 elif toolbox.has("web_search") and not auto_searched:
                     auto_searched = True
                     kept_answer = answer
+                    kept_context = ctx
                     query = question.question_text[:_MAX_AUTO_QUERY_CHARS]
                     useful_before = usage_now.lookups_useful
                     tool_t0 = clock()
@@ -676,9 +856,59 @@ async def run_agent(
                         log=step_log,
                     )
                     finished_ok = True
-                    return AgentRun(answer=answer, usage=toolbox.usage(), hosts=tuple(ok_hosts))
+                    return AgentRun(
+                        answer=answer,
+                        usage=toolbox.usage(),
+                        hosts=tuple(ok_hosts),
+                        notes=tuple(notes),
+                        context=ctx,
+                        first_context=first_context,
+                    )
                 else:
                     no_evidence_reason = "ignored"
+
+                if (
+                    by_class
+                    and isinstance(question, BinaryQuestion)
+                    and ctx.check.price is not None
+                    and ctx.value is not None
+                    and not asked_look_again
+                    and forced_by is None
+                    and step <= limits.max_steps - 2
+                    and time_left() > FINISH_RESERVE_S + _CHECK_TIME_MARGIN_S
+                ):
+                    _, dist = price_level(ctx.value, ctx.check.price)
+                    if dist > 0.20:
+                        asked_look_again = True
+                        asked_to_check = True
+                        auto_searched = True
+                        kept_answer = answer
+                        kept_context = ctx
+                        first_context = ctx
+                        check_text = _method_check_text(texts.methods, ctx.class_name)
+                        _emit_step(
+                            tool="finish",
+                            args={},
+                            status="look_again",
+                            seconds=0.0,
+                            ask_seconds=ask_seconds,
+                            chars=len(answer.reasoning),
+                            text_sha256=None,
+                            log={
+                                "value": member_value(answer.prediction),
+                                "price": ctx.check.price,
+                                "distance": dist,
+                            },
+                        )
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": _format_look_again(
+                                    ctx.value, ctx.check.price, check_text
+                                ),
+                            }
+                        )
+                        continue
 
                 _emit_step(
                     tool="finish",
@@ -691,7 +921,14 @@ async def run_agent(
                     log={},
                 )
                 finished_ok = True
-                return AgentRun(answer=answer, usage=toolbox.usage(), hosts=tuple(ok_hosts))
+                return AgentRun(
+                    answer=answer,
+                    usage=toolbox.usage(),
+                    hosts=tuple(ok_hosts),
+                    notes=tuple(notes),
+                    context=ctx,
+                    first_context=first_context,
+                )
 
             # Non-finish tool while forced to finish -> no tool call; allow one extra retry
             if forced_by is not None:
@@ -736,7 +973,7 @@ async def run_agent(
     except Exception as exc:
         err_text = clean(f"{type(exc).__name__}: {exc}")
         finished_error = err_text[:_MAX_LOG_ERROR_CHARS]
-        if kept_answer is not None:
+        if kept_answer is not None and kept_context is not None:
             kept_answer_used = True
             finished_ok = True
             usage_now = toolbox.usage()
@@ -744,7 +981,14 @@ async def run_agent(
                 no_evidence_reason = "search_failed" if usage_now.lookups_tried > 0 else "ignored"
             else:
                 no_evidence_reason = None
-            return AgentRun(answer=kept_answer, usage=usage_now, hosts=tuple(ok_hosts))
+            return AgentRun(
+                answer=kept_answer,
+                usage=usage_now,
+                hosts=tuple(ok_hosts),
+                notes=tuple(notes),
+                context=kept_context,
+                first_context=first_context,
+            )
         raise
     except BaseException as exc:
         err_text = clean(f"{type(exc).__name__}: {exc}")

@@ -186,9 +186,15 @@ def _print_profiles(book: ProfileBook, environ: Mapping[str, str]) -> None:
         print(f"{name}{mark}: {profile.description}")
         if profile.engine == "agent":
             tools_str = ", ".join(profile.tools)
+            extras = ""
+            if profile.method != "playbook":
+                extras += f" | method: {profile.method}"
+            if profile.second_opinion is not None:
+                so_label = profile.second_opinion.key or profile.second_opinion.model
+                extras += f" | second_opinion: {so_label}"
             print(
                 f"  engine: {profile.engine} | forecast: {forecast_chain} | "
-                f"tools: {tools_str} | members: {profile.members}{rounds_note}"
+                f"tools: {tools_str} | members: {profile.members}{extras}{rounds_note}"
             )
         else:
             parser_chain = " -> ".join(link.key or link.model for link in profile.parser)
@@ -402,6 +408,7 @@ def _print_summary(
     skipped_ids = list(started.data.get("skipped_question_ids", [])) if started else []
     deferred_ids = list(started.data.get("deferred_question_ids", [])) if started else []
     agent_finished_events = [e for e in events if e.event == "agent_finished"]
+    confidence_events = [e for e in events if e.event == "forecast_confidence"]
 
     event_alarm_strs = [_format_alarm(e.data) for e in events if e.event == "money_alarm"]
     bot_alarm_strs = [_format_alarm(a) for a in money_alarms]
@@ -449,8 +456,11 @@ def _print_summary(
         q_agent_events = [
             ev.data for ev in agent_finished_events if ev.question_id == rec.question_id
         ]
+        q_conf_events = [ev.data for ev in confidence_events if ev.question_id == rec.question_id][
+            -1:
+        ]
         try:
-            checks_lines = describe_checks(rec, q_agent_events)
+            checks_lines = describe_checks(rec, q_agent_events, q_conf_events)
         except Exception as exc:  # noqa: BLE001 - display failures must never break a run report
             log.warning(
                 "Could not render checks for question %s (%s)",

@@ -204,7 +204,7 @@ class TestProfiles(unittest.TestCase):
 
     def test_shipped_profiles_load_and_check_runnable(self) -> None:
         book = load_profiles(REAL_PROFILES_PATH)
-        self.assertEqual(len(book.profiles), 12)
+        self.assertEqual(len(book.profiles), 14)
         runnable = [
             name for name in book.profiles if not check_runnable(book, name, self.fake_keys)
         ]
@@ -221,6 +221,8 @@ class TestProfiles(unittest.TestCase):
                 "gemini-36-flash-only",
                 "agent-gemini-flash",
                 "agent-nemotron-super",
+                "agent-free-methods",
+                "agent-free-second",
             },
         )
 
@@ -605,6 +607,69 @@ max_context_chars = 36000
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_method_and_second_opinion_options_and_existing_agent_hashes(self) -> None:
+        real_book = load_profiles(REAL_PROFILES_PATH)
+
+        # Existing agent profile identity hashes are unchanged (both new options off by default)
+        expected_hashes = {
+            "agent-free": "12e345a91838",
+            "agent-nemotron": "8424a56a33a0",
+            "agent-gemini-flash": "4de888d39d26",
+            "agent-nemotron-super": "c262991509e1",
+        }
+        for name, digest in expected_hashes.items():
+            self.assertEqual(short_hash(strategy_identity(real_book.profiles[name])), digest, name)
+
+        # New profiles exist and differ from agent-free by one option each
+        m_prof = real_book.profiles["agent-free-methods"]
+        self.assertEqual(m_prof.method, "by_class")
+        self.assertIsNone(m_prof.second_opinion)
+        self.assertEqual(strategy_identity(m_prof)["method"], "by_class")
+        self.assertNotIn("second_opinion", strategy_identity(m_prof))
+
+        s_prof = real_book.profiles["agent-free-second"]
+        self.assertEqual(s_prof.method, "playbook")
+        self.assertIsNotNone(s_prof.second_opinion)
+        assert s_prof.second_opinion is not None
+        self.assertEqual(s_prof.second_opinion.key, "gemini-36-flash")
+        self.assertNotIn("method", strategy_identity(s_prof))
+        self.assertEqual(
+            strategy_identity(s_prof)["second_opinion"]["model"],
+            "gemini/gemini-3.6-flash",
+        )
+        self.assertIn("gemini-36-flash", operation_settings(real_book, s_prof)["models"])
+
+        # Validation errors: template profile, bad method, unknown key, duplicate in forecast, :free+fred
+        agent_base = (
+            BASE_TOML
+            + """
+[profiles.ag]
+description = "Agent"
+engine = "agent"
+forecast = ["m1"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["fred", "open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+"""
+        )
+        bad_cases = [
+            BASE_TOML + 'method = "by_class"\n',
+            BASE_TOML + 'second_opinion = "m2"\n',
+            agent_base + 'method = "other"\n',
+            agent_base + 'second_opinion = "missing"\n',
+            agent_base + 'second_opinion = "m1"\n',
+            agent_base + 'second_opinion = "or1"\n',
+        ]
+        for idx, text in enumerate(bad_cases):
+            with self.subTest(idx=idx), self.assertRaises(ProfileError):
+                load_profiles(self._write_toml(text, f"opt_bad_{idx}.toml"))
 
 
 if __name__ == "__main__":

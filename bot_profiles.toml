@@ -235,3 +235,33 @@ max_searches = 4
 max_pages = 6
 max_result_chars = 4000
 max_context_chars = 36000
+
+[profiles.agent-free-methods]
+description = "agent-free with one method per kind of question. Dry run only."
+engine = "agent"
+forecast = ["gemma-31b", "gemma-26b"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["fred", "open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+method = "by_class"
+
+[profiles.agent-free-second]
+description = "agent-free plus one opinion of Gemini 3.6 Flash on yes/no questions, at most 20 a day. Dry run only, not for the bench."
+engine = "agent"
+forecast = ["gemma-31b", "gemma-26b"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["fred", "open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+second_opinion = "gemini-36-flash"

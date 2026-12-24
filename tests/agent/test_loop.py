@@ -1347,6 +1347,327 @@ class TestLoop(unittest.TestCase):
         self.assertIn("error", search_step["log"])
         self.assertIn("search backend down", search_step["log"]["error"])
 
+    def test_load_methods_validation_and_system_prompt_switch(self) -> None:
+        import shutil
+        import tempfile
+
+        real_texts, _ = load_texts(AGENT_DIR, today=date(2027, 1, 5))
+        self.assertEqual(len(real_texts.methods), 17)
+        self.assertIn("OTHER", [m.name for m in real_texts.methods])
+
+        # Invalid methods.toml cases raise ValueError naming file and field
+        bad_tomls = [
+            (
+                'schema_version = 1\nextra = 2\n[[class]]\nname="OTHER"\nfits="a"\nstart="b"\ncheck="c"\n',
+                "methods.toml",
+            ),
+            (
+                'schema_version = 1\n[[class]]\nname="ELECT"\nfits="a"\nstart="b"\ncheck="c"\n',
+                "OTHER",
+            ),
+            (
+                'schema_version = 1\n[[class]]\nname="OTHER"\nfits="a"\nstart="b"\ncheck="c"\n'
+                '[[class]]\nname="other"\nfits="a"\nstart="b"\ncheck="c"\n',
+                "duplicate",
+            ),
+            (
+                'schema_version = 1\n[[class]]\nname="OTHER"\nfits=""\nstart="b"\ncheck="c"\n',
+                "fits",
+            ),
+            (
+                'schema_version = 1\n[[class]]\nname="OTHER"\nfits="a"\nstart="b"\ncheck="c"\nextra="x"\n',
+                "unknown",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            for fname in ("prompt.md", "playbook.md", "sources.toml"):
+                shutil.copy2(AGENT_DIR / fname, tdir / fname)
+            for content, needle in bad_tomls:
+                (tdir / "methods.toml").write_text(content, encoding="utf-8")
+                with self.subTest(needle=needle), self.assertRaises(ValueError) as ctx:
+                    load_texts(tdir, today=date(2027, 1, 5))
+                self.assertIn(needle, str(ctx.exception))
+
+        # System prompt has METHODS (and not PLAYBOOK) when by_class=True, reverse when False
+        for by_class in (False, True):
+            seen: list[list[dict[str, str]]] = []
+            replies = iter(
+                [
+                    json.dumps({"tool": "web_search", "args": {"query": "q"}}),
+                    _finish_reply(0.4),
+                ]
+            )
+            tb = build_toolbox(
+                ("web_search",),
+                self._limits(),
+                read_page=lambda u: Page(u, "ok", False, 1),
+                search=lambda q, recent_days=None: [
+                    SearchHit("T", "https://e.org/1", "2027-01-01", "Fact")
+                ],
+                fred=None,
+            )
+
+            async def _ask_cap(
+                msgs: list[dict[str, str]],
+                timeout_s: float,
+                _seen: list[list[dict[str, str]]] = seen,
+                _replies: Any = replies,
+            ) -> str:
+                _seen.append([dict(m) for m in msgs])
+                return next(_replies)
+
+            asyncio.run(
+                run_agent(
+                    _binary_q(),
+                    ask=_ask_cap,
+                    toolbox=tb,
+                    limits=self._limits(),
+                    texts=real_texts,
+                    now=datetime(2027, 1, 5, 12, 0, tzinfo=UTC),
+                    clock=lambda: 0.0,
+                    time_left=lambda: 1200.0,
+                    record=lambda _e, _d: None,
+                    clean=lambda s: s,
+                    archive=lambda _s: "sha",
+                    by_class=by_class,
+                )
+            )
+            sys_msg = seen[0][0]["content"]
+            if by_class:
+                self.assertIn("METHODS (put the name in", sys_msg)
+                self.assertNotIn("PLAYBOOK:", sys_msg)
+                self.assertIn("Will X happen by DATE", sys_msg)
+            else:
+                self.assertIn("PLAYBOOK:", sys_msg)
+                self.assertNotIn("METHODS (put the name in", sys_msg)
+
+    def test_by_class_extra_step_all_cases_and_kept_context(self) -> None:
+        real_texts, _ = load_texts(AGENT_DIR, today=date(2027, 1, 5))
+        now = datetime(2027, 1, 5, 12, 0, tzinfo=UTC)
+        price_hit = [
+            SearchHit(
+                "Market odds",
+                "https://news.example/market",
+                "2027-01-04",
+                "Polymarket puts Yes at 40% for this exact question.",
+            )
+        ]
+
+        def _finish_cls(
+            prob: float,
+            *,
+            cls_name: str | None = "ELECT",
+            same_q: bool = True,
+            price_val: float | None = 0.40,
+            include_start: bool = True,
+        ) -> str:
+            args: dict[str, Any] = {
+                "reasoning": GOOD_REASONING,
+                "probability": prob,
+            }
+            if cls_name is not None:
+                args["class"] = cls_name
+            if include_start:
+                args["start"] = {
+                    "kind": "price",
+                    "value": price_val,
+                    "source": "Polymarket",
+                    "date": "2027-01-04",
+                    "same_question": same_q,
+                }
+            return json.dumps({"tool": "finish", "args": args})
+
+        def _run_seq(
+            replies: list[str | BaseException],
+            *,
+            by_class: bool = True,
+            question: Any = None,
+            limits: AgentLimits | None = None,
+        ) -> tuple[Any, list[tuple[str, dict[str, Any]]], list[list[dict[str, str]]]]:
+            q = question if question is not None else _binary_q()
+            lim = limits if limits is not None else self._limits()
+            tb = build_toolbox(
+                ("web_search", "open_page"),
+                lim,
+                read_page=lambda u: Page(u, "Polymarket Yes 40%", False, 1),
+                search=lambda query, recent_days=None: price_hit,
+                fred=None,
+            )
+            it = iter(replies)
+            seen: list[list[dict[str, str]]] = []
+            evts: list[tuple[str, dict[str, Any]]] = []
+
+            async def _ask(msgs: list[dict[str, str]], timeout_s: float) -> str:
+                seen.append([dict(m) for m in msgs])
+                nxt = next(it)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+
+            res = asyncio.run(
+                run_agent(
+                    q,
+                    ask=_ask,
+                    toolbox=tb,
+                    limits=lim,
+                    texts=real_texts,
+                    now=now,
+                    clock=lambda: 0.0,
+                    time_left=lambda: 1200.0,
+                    record=lambda ev, d: evts.append((ev, d)),
+                    clean=lambda s: s,
+                    archive=lambda _s: "sha-1",
+                    by_class=by_class,
+                )
+            )
+            return res, evts, seen
+
+        # 1. Far from price (0.70 vs 0.40) -> look_again asked once, then kept even if still far
+        r_kept, ev_kept, seen_kept = _run_seq(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}),
+                _finish_cls(0.70),
+                _finish_cls(0.68),
+            ]
+        )
+        self.assertAlmostEqual(float(r_kept.answer.prediction), 0.68, places=6)
+        self.assertIsNotNone(r_kept.first_context)
+        assert r_kept.first_context is not None
+        self.assertAlmostEqual(r_kept.first_context.value or 0.0, 0.70, places=6)
+        self.assertAlmostEqual(r_kept.context.value or 0.0, 0.68, places=6)
+        look_steps = [
+            d for e, d in ev_kept if e == "agent_step" and d.get("status") == "look_again"
+        ]
+        self.assertEqual(len(look_steps), 1)
+        self.assertIn("Look for the newest poll or official result", seen_kept[-1][-1]["content"])
+
+        # 2. Moved to price (0.70 -> 0.45)
+        r_moved, _, _ = _run_seq(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}),
+                _finish_cls(0.70),
+                _finish_cls(0.45),
+            ]
+        )
+        self.assertIsNotNone(r_moved.first_context)
+        self.assertAlmostEqual(r_moved.context.value or 0.0, 0.45, places=6)
+        self.assertEqual(r_moved.context.check.price, 0.40)
+
+        # 3. Withdrew price (same_question becomes False)
+        r_withdrew, _, _ = _run_seq(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}),
+                _finish_cls(0.70),
+                _finish_cls(0.70, same_q=False),
+            ]
+        )
+        self.assertIsNotNone(r_withdrew.first_context)
+        self.assertIsNone(r_withdrew.context.check.price)
+        self.assertEqual(r_withdrew.context.check.refused, "not_same")
+
+        # 4. Distance == 0.20 (0.60 vs 0.40) -> NO extra step
+        r_med, ev_med, _ = _run_seq(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}),
+                _finish_cls(0.60),
+            ]
+        )
+        self.assertIsNone(r_med.first_context)
+        self.assertFalse(any(d.get("status") == "look_again" for _, d in ev_med))
+
+        # 5. by_class=False -> NO extra step
+        r_off, ev_off, _ = _run_seq(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}),
+                _finish_cls(0.70),
+            ],
+            by_class=False,
+        )
+        self.assertIsNone(r_off.first_context)
+        self.assertFalse(any(d.get("status") == "look_again" for _, d in ev_off))
+
+        # 6. Forced finish (max_steps=2 -> step 2 is forced) -> NO extra step
+        r_forced, ev_forced, _ = _run_seq(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}),
+                _finish_cls(0.70),
+            ],
+            limits=AgentLimits(2, 4, 4, 4000, 36000),
+        )
+        self.assertIsNone(r_forced.first_context)
+        self.assertFalse(any(d.get("status") == "look_again" for _, d in ev_forced))
+
+        # 7. Numeric question -> NO extra step
+        from forecasting_tools.data_models.questions import NumericQuestion
+
+        num_q = NumericQuestion(
+            question_text="What number?",
+            id_of_question=9,
+            id_of_post=19,
+            lower_bound=0.0,
+            upper_bound=100.0,
+            open_lower_bound=False,
+            open_upper_bound=False,
+            cdf_size=201,
+        )
+        num_finish = json.dumps(
+            {
+                "tool": "finish",
+                "args": {
+                    "class": "MARKET",
+                    "start": {
+                        "kind": "price",
+                        "source": "Polymarket",
+                        "date": "2027-01-04",
+                        "same_question": True,
+                    },
+                    "reasoning": GOOD_REASONING,
+                    "percentiles": {
+                        "5": 10,
+                        "10": 20,
+                        "20": 30,
+                        "40": 40,
+                        "50": 50,
+                        "60": 60,
+                        "80": 70,
+                        "90": 80,
+                        "95": 90,
+                    },
+                },
+            }
+        )
+        r_num, ev_num, _ = _run_seq(
+            [json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}), num_finish],
+            question=num_q,
+        )
+        self.assertIsNone(r_num.first_context)
+        self.assertEqual(r_num.context.class_name, "MARKET")
+        self.assertFalse(any(d.get("status") == "look_again" for _, d in ev_num))
+
+        # 8. Next call raises after look_again -> kept answer returns with ITS OWN class, start, price
+        r_rescue, _, _ = _run_seq(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}),
+                _finish_cls(0.75, cls_name="LEGAL"),
+                RuntimeError("provider 503"),
+            ]
+        )
+        self.assertAlmostEqual(float(r_rescue.answer.prediction), 0.75, places=6)
+        self.assertEqual(r_rescue.context.class_name, "LEGAL")
+        self.assertEqual(r_rescue.context.check.price, 0.40)
+
+        # 9. Missing class and start still succeed
+        r_missing, _, _ = _run_seq(
+            [
+                json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}),
+                _finish_cls(0.45, cls_name=None, include_start=False),
+            ]
+        )
+        self.assertAlmostEqual(float(r_missing.answer.prediction), 0.45, places=6)
+        self.assertIsNone(r_missing.context.class_name)
+        self.assertEqual(r_missing.context.check.refused, "no_start")
+
 
 if __name__ == "__main__":
     unittest.main()

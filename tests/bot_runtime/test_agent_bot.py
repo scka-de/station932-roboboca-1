@@ -841,6 +841,237 @@ class TestAgentBot(unittest.TestCase):
         self.assertEqual(rec2.status, "failed")
         self.assertIn("CallBudgetExceeded", rec2.error or "")
 
+    def test_second_opinion_mean_single_attempt_numeric_range_width_and_conditional_isolation(
+        self,
+    ) -> None:
+        import litellm
+        from forecasting_tools.data_models.questions import ConditionalQuestion
+
+        # 1. Binary question with both by_class and second_opinion -> mean(0.45, 0.38) = 0.415, high
+        so_link = replace(
+            _BOOK.profiles["agent-free-second"].second_opinion,  # type: ignore[arg-type]
+            min_interval_s=0.0,
+            tokens_per_minute=None,
+        )
+        prof_both = replace(
+            _AGENT_FREE_FAST,
+            name="agent-both",
+            method="by_class",
+            second_opinion=so_link,
+        )
+        now = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
+        reasoning = "Polymarket prices the event at 40 percent, and the recent filings support a similar view."
+
+        def _market_toolbox() -> Toolbox:
+            assert prof_both.limits is not None
+            return build_toolbox(
+                prof_both.tools,
+                prof_both.limits,
+                read_page=lambda u: Page(u, "Polymarket shows Yes at 40%.", False, 1),
+                search=lambda q, recent_days=None: [
+                    SearchHit(
+                        "Market odds",
+                        "https://news.example/m",
+                        "2026-12-20",
+                        "Polymarket shows Yes 40% for this question.",
+                    )
+                ],
+                fred=_FakeFredClient(),  # type: ignore[arg-type]
+            )
+
+        bot = build_agent_bot(
+            profile=prof_both,
+            run_metadata=run_metadata(_BOOK, prof_both),
+            publish=False,
+            reforecast=True,
+            max_questions=None,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_market_toolbox,
+            utc_now=lambda: now,
+        )
+        so_calls = {"n": 0}
+        agent_turn = {"n": 0}
+
+        async def model_with_second(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            if model == so_link.model:
+                so_calls["n"] += 1
+                return _make_response(
+                    json.dumps(
+                        {
+                            "tool": "finish",
+                            "args": {"reasoning": reasoning, "probability": 0.38},
+                        }
+                    ),
+                    model=model,
+                    cost=0.0,
+                )
+            agent_turn["n"] += 1
+            if agent_turn["n"] == 1:
+                return _make_response(
+                    json.dumps({"tool": "web_search", "args": {"query": "polymarket"}}),
+                    model=model,
+                    cost=0.0,
+                )
+            return _make_response(
+                json.dumps(
+                    {
+                        "tool": "finish",
+                        "args": {
+                            "class": "ELECT",
+                            "start": {
+                                "kind": "price",
+                                "value": 0.40,
+                                "source": "Polymarket",
+                                "date": "2026-12-20",
+                                "same_question": True,
+                            },
+                            "reasoning": reasoning,
+                            "probability": 0.45,
+                        },
+                    }
+                ),
+                model=model,
+                cost=0.0,
+            )
+
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=model_with_second
+        ):
+            reports = asyncio.run(bot.forecast_questions([_make_binary(3101, 4101)]))
+
+        self.assertEqual(so_calls["n"], 1)
+        self.assertAlmostEqual(float(reports[0].prediction), 0.415, delta=1e-9)
+        self.assertIn(
+            "Final number: the average of two forecasts made by different models "
+            "from the same sources (45% and 38%).",
+            reports[0].explanation,
+        )
+        conf_evts = [
+            e.data for e in self.store.read_events().records if e.event == "forecast_confidence"
+        ]
+        self.assertEqual(len(conf_evts), 1)
+        self.assertEqual(conf_evts[0]["level"], "high")
+        self.assertAlmostEqual(conf_evts[0]["distance"], 0.015, places=6)
+        self.assertEqual(conf_evts[0]["combined"], "mean(2)")
+        self.assertTrue(conf_evts[0]["replayable"])
+
+        # 2. Numeric question: second opinion NOT asked, range_width = (60-20)/(100-0) = 0.4
+        so_calls["n"] = 0
+        agent_turn["n"] = 0
+
+        async def numeric_model(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            if model == so_link.model:
+                so_calls["n"] += 1
+                raise AssertionError("second opinion must not run on numeric questions")
+            agent_turn["n"] += 1
+            if agent_turn["n"] == 1:
+                return _make_response(
+                    json.dumps({"tool": "web_search", "args": {"query": "index"}}),
+                    model=model,
+                    cost=0.0,
+                )
+            return _make_response(
+                json.dumps(
+                    {
+                        "tool": "finish",
+                        "args": {
+                            "class": "MARKET",
+                            "reasoning": reasoning,
+                            "percentiles": {
+                                "5": 10,
+                                "10": 20,
+                                "20": 30,
+                                "40": 35,
+                                "50": 40,
+                                "60": 45,
+                                "80": 55,
+                                "90": 60,
+                                "95": 70,
+                            },
+                        },
+                    }
+                ),
+                model=model,
+                cost=0.0,
+            )
+
+        with patch(
+            "forecasting_tools.ai_models.general_llm.acompletion", side_effect=numeric_model
+        ):
+            asyncio.run(bot.forecast_questions([_make_numeric(3102, 4102)]))
+
+        self.assertEqual(so_calls["n"], 0)
+        num_conf = [
+            e.data
+            for e in self.store.read_events().records
+            if e.event == "forecast_confidence" and e.data["forecast_question_id"] == 3102
+        ][-1]
+        self.assertEqual(num_conf["reason"], "question_type")
+        self.assertEqual(num_conf["range_width"], 0.4)
+
+        # 3. Conditional question: second opinion fails with 503 on yes child (1 request only);
+        #    no child is still forecast because second opinion ran inside its own member_scope!
+        cond_q = ConditionalQuestion(
+            question_text="Conditional test",
+            id_of_question=3103,
+            id_of_post=4103,
+            page_url="https://www.metaculus.com/questions/4103",
+            parent=_make_binary(3104, 4104),
+            child=_make_binary(3105, 4105),
+            question_yes=_make_binary(3106, 4106),
+            question_no=_make_binary(3107, 4107),
+            tournament_slugs=["bot-testing-area"],
+            already_forecasted=False,
+            api_json={"id": 4103, "question": {"id": 3103, "my_forecasts": {"history": []}}},
+        )
+        so_calls["n"] = 0
+
+        async def cond_model(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            if model == so_link.model:
+                so_calls["n"] += 1
+                if so_calls["n"] == 1:
+                    err = litellm.ServiceUnavailableError(
+                        message="503 on yes child", model=model, llm_provider="gemini"
+                    )
+                    err.status_code = 503
+                    raise err
+                return _make_response(
+                    json.dumps(
+                        {"tool": "finish", "args": {"reasoning": reasoning, "probability": 0.60}}
+                    ),
+                    model=model,
+                    cost=0.0,
+                )
+            if len(messages) == 2:
+                return _make_response(
+                    json.dumps({"tool": "web_search", "args": {"query": "cond"}}),
+                    model=model,
+                    cost=0.0,
+                )
+            return _make_response(
+                json.dumps(
+                    {"tool": "finish", "args": {"reasoning": reasoning, "probability": 0.40}}
+                ),
+                model=model,
+                cost=0.0,
+            )
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=cond_model):
+            cond_reports = asyncio.run(bot.forecast_questions([cond_q]))
+
+        self.assertEqual(len(cond_reports), 1)
+        # Exactly 1 attempt for yes child (failed) + 1 attempt for no child (succeeded) = 2 calls
+        self.assertEqual(so_calls["n"], 2)
+        self.assertAlmostEqual(float(cond_reports[0].prediction.prediction_yes), 0.40, places=6)
+        self.assertAlmostEqual(float(cond_reports[0].prediction.prediction_no), 0.50, places=6)
+
 
 if __name__ == "__main__":
     unittest.main()
