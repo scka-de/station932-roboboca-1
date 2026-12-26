@@ -799,6 +799,37 @@ class TestUnattendedCycle(unittest.TestCase):
         self.assertNotIn(cov_url, sigs_u10)
         self.assertEqual(rc_u10, 1)
 
+        # Missed 1 hour ago, nothing closing_soon -> /fail called, plain not called, report names missed
+        _, work_missed = self._make_repo("missed_only")
+        (work_missed / "started_at.txt").write_text("2027-01-09T00:00:00+00:00\n", encoding="utf-8")
+        sigs_missed: list[str] = []
+        rc_missed = run_cycle(
+            work_missed,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t0,
+            run_bot=_bot_clean(work_missed, t0),
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _s: [
+                _ok_state(
+                    88,
+                    waiting=True,
+                    open_time="2027-01-10T08:00:00Z",
+                    close_time="2027-01-10T11:00:00Z",
+                )
+            ],
+            signal=lambda url: (sigs_missed.append(url), True)[1],
+            echo=lambda _: None,
+        )
+        self.assertEqual(rc_missed, 0)
+        self.assertEqual(sigs_missed, [cycle_url, cov_fail])
+        self.assertNotIn(cov_url, sigs_missed)
+        rep_missed = (
+            work_missed / "reports" / t0.strftime("%Y-%m-%d") / f"{t0.strftime('%H%M%S')}.txt"
+        ).read_text(encoding="utf-8")
+        self.assertIn("missed: 88", rep_missed)
+
     def test_case_11_run_bot_process_interrupts_at_limit_and_keeps_last_line(self) -> None:
         child = (
             "import signal, sys, time\n"

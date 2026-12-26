@@ -119,7 +119,10 @@ def _build_parser() -> argparse.ArgumentParser:
         "--mode",
         required=True,
         choices=["test_questions", "tournament", "question", "profiles"],
-        help="Execution mode (no default; only testing, configured tournament, and profile modes are supported).",
+        help=(
+            "Execution mode (no default): test_questions, tournament (from bot_target.toml), "
+            "question, or profiles."
+        ),
     )
     parser.add_argument(
         "--profile",
@@ -131,12 +134,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "--limit",
         type=int,
         default=1,
-        help="Maximum number of unforecasted questions to attempt in test_questions mode (default: 1).",
+        help=(
+            "Maximum number of unforecasted questions to attempt in test_questions or "
+            "tournament mode (default: 1)."
+        ),
     )
     parser.add_argument(
         "--publish",
         action="store_true",
-        help="Publish forecasts in test_questions mode (default profile only; off by default).",
+        help=(
+            "Publish forecasts in test_questions (optional) or tournament (required) mode "
+            "(default profile only; off by default)."
+        ),
     )
     parser.add_argument(
         "--reforecast",
@@ -605,8 +614,9 @@ def main(
         1: One or more questions failed, a logging failure or money alarm
            occurred, or an unexpected runtime exception was caught.
         2: Invalid CLI flags, invalid profile file, unrunnable profile,
-           non-default `--publish`, missing `METACULUS_TOKEN`, unsupported
-           group URL, or question outside `ALLOWED_TOURNAMENT_SLUG`.
+           non-default `--publish`, invalid target file, a season outside
+           GitHub Actions, missing `METACULUS_TOKEN`, unsupported group URL,
+           or question outside `ALLOWED_TOURNAMENT_SLUG`.
         3: Another process currently holds `lock_path`.
     """
     for stream in (sys.stdout, sys.stderr):

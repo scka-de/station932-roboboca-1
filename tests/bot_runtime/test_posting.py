@@ -116,6 +116,37 @@ class TestSettleComments(unittest.TestCase):
             self.assertEqual(posted, [])
             self.assertEqual(len(pending.read()[0]), 1)
 
+        # HTTP 200 with missing "results" or non-list "results" -> file stays, nothing sent
+        for bad_payload in ({}, {"results": "x"}):
+            with self.subTest(payload=bad_payload):
+                with tempfile.TemporaryDirectory() as tmp:
+                    pending = PendingComments(Path(tmp))
+                    pending.save(PendingComment(101, 201, "text", self.now - timedelta(minutes=5)))
+
+                    def fake_get_bad(
+                        url: str, *, _payload: dict[str, Any] = bad_payload, **kw: Any
+                    ) -> _Resp:
+                        if url.endswith("/users/me/"):
+                            return _Resp(200, {"id": 99})
+                        if url.endswith("/posts/201/"):
+                            return _Resp(
+                                200,
+                                {"question": {"id": 101, "my_forecasts": {"history": [{"x": 1}]}}},
+                            )
+                        return _Resp(200, _payload)
+
+                    posted_bad: list[Any] = []
+                    with patch(
+                        "forecasting_tools.helpers.metaculus_client.requests.post",
+                        side_effect=lambda *a, _p=posted_bad, **k: _p.append(a) or _Resp(200),
+                    ):
+                        res_bad = settle_comments(
+                            _client(), pending, now=lambda: self.now, get=fake_get_bad
+                        )
+                    self.assertEqual(res_bad.waiting, (101,))
+                    self.assertEqual(posted_bad, [])
+                    self.assertEqual(len(pending.read()[0]), 1)
+
     def test_s3_no_forecast_59m_stays_61m_dropped(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pending = PendingComments(Path(tmp))

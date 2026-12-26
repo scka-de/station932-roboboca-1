@@ -191,6 +191,32 @@ class TestCheckTarget(unittest.TestCase):
         self.assertEqual(len(r_week.problems), 1)
         self.assertEqual(r_week.notes, ())
 
+        # start_date later than forecasting_end_date -> quiet_since uses start_date
+        later_start_payload = {
+            "type": "tournament",
+            "start_date": "2027-01-25T00:00:00Z",
+            "forecasting_end_date": "2027-01-10T00:00:00Z",
+        }
+        for dt, expect_problem in (
+            (datetime(2027, 1, 20, 0, 0, 0, tzinfo=UTC), False),
+            (datetime(2027, 1, 31, 23, 59, 59, tzinfo=UTC), False),
+            (datetime(2027, 2, 1, 0, 0, 0, tzinfo=UTC), True),
+        ):
+            with self.subTest(now=dt.isoformat()):
+                r_ls = check_target(
+                    Target(("future-season",), False),
+                    token="tok",
+                    now=dt,
+                    get=lambda *a, **kw: _Resp(200, later_start_payload),
+                    sleep=lambda _: None,
+                )
+                if expect_problem:
+                    self.assertEqual(len(r_ls.problems), 1)
+                    self.assertEqual(r_ls.notes, ())
+                else:
+                    self.assertEqual(r_ls.problems, ())
+                    self.assertEqual(len(r_ls.notes), 1)
+
     def test_t5_t6_t7_errors_retries_token_scrub_and_not_started(self) -> None:
         # T5: 404 -> problem after 1 call
         calls_404 = 0

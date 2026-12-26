@@ -2114,6 +2114,281 @@ class TestRunBotCli(unittest.TestCase):
             self.assertFalse(any(e.event == "run_started" for e in evs_r4))
             self.assertEqual(sum(1 for e in evs_r4 if e.event == "fetch_failed"), 2)
 
+    def test_configure_publishing_settle_comments_and_cooldown_wiring(self) -> None:
+        from datetime import UTC, datetime, timedelta
+
+        from bot_runtime.bot import GuardedMetaculusClient
+        from bot_runtime.posting import PendingComment, PendingComments
+        from forecast_log import ForecastLogStore
+        from forecast_log.records import SCHEMA_VERSION, LogEvent
+
+        class _HttpResp:
+            def __init__(self, status_code: int, payload: Any = None) -> None:
+                self.status_code = status_code
+                self._payload = payload
+                self.text = ""
+                self.reason = "OK"
+                self.url = "https://www.metaculus.com/api/comments/create/"
+
+            def json(self) -> Any:
+                return self._payload
+
+            def raise_for_status(self) -> None:
+                pass
+
+        class _WireBot:
+            log_failures = 0
+            last_run_id: str | None = None
+            money_alarms: tuple[Any, ...] = ()
+
+            def __init__(self, fetch_map: dict[str, Any]) -> None:
+                self._fetch_map = fetch_map
+                self.run_metadata: dict[str, Any] = {}
+                self.configured: dict[str, Any] | None = None
+                self.queue_rank: Any = None
+                client = GuardedMetaculusClient(
+                    token="test-token",
+                    sleep_seconds_between_requests=0.0,
+                    sleep_jitter_seconds=0.0,
+                )
+                client.get_all_open_questions_from_tournament = self._fetch  # type: ignore[method-assign]
+                self.metaculus_client = client
+
+            def _fetch(self, slug: str) -> list[Any]:
+                val = self._fetch_map[slug]
+                if isinstance(val, Exception):
+                    raise val
+                return val
+
+            def configure_publishing(self, **kw: Any) -> None:
+                self.configured = kw
+
+            async def forecast_on_tournament(
+                self, slug: str, return_exceptions: bool = False
+            ) -> list[Any]:
+                self.last_run_id = "run-tq"
+                return []
+
+            async def forecast_questions(
+                self, questions: list[Any], return_exceptions: bool = False
+            ) -> list[Any]:
+                self.last_run_id = "run-tm"
+                return []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            season_only = root / "season.toml"
+            season_only.write_text(
+                'tournaments = ["spring-futureeval-2027"]\nminibench_allowed = false\n',
+                encoding="utf-8",
+            )
+            season_and_mb = root / "season_mb.toml"
+            season_and_mb.write_text(
+                'tournaments = ["spring-futureeval-2027", "minibench"]\nminibench_allowed = true\n',
+                encoding="utf-8",
+            )
+            testing_only = root / "testing.toml"
+            testing_only.write_text(
+                'tournaments = ["bot-testing-area"]\nminibench_allowed = false\n',
+                encoding="utf-8",
+            )
+            gh_env = {**self.valid_env, "GITHUB_ACTIONS": "true"}
+
+            # 1a: season with minibench_allowed=false
+            ld_1a = root / "log_1a"
+            bot_1a = _WireBot({"spring-futureeval-2027": []})
+            with (
+                patch.dict(os.environ, gh_env, clear=True),
+                patch("bot_runtime.bot.build_bot", return_value=bot_1a),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_1a = run_bot.main(
+                    ["--mode", "tournament", "--publish"],
+                    log_dir=ld_1a,
+                    lock_path=self.lock_path,
+                    target_path=season_only,
+                    load_dotenv_file=False,
+                )
+            self.assertEqual(rc_1a, 0)
+            assert bot_1a.configured is not None
+            self.assertEqual(tuple(bot_1a.configured["tournaments"]), ("spring-futureeval-2027",))
+            self.assertFalse(bot_1a.configured["minibench_allowed"])
+            self.assertEqual(bot_1a.configured["pending"].root, ld_1a)
+
+            # 1b: season + minibench with minibench_allowed=true
+            ld_1b = root / "log_1b"
+            bot_1b = _WireBot({"spring-futureeval-2027": [], "minibench": []})
+            with (
+                patch.dict(os.environ, gh_env, clear=True),
+                patch("bot_runtime.bot.build_bot", return_value=bot_1b),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_1b = run_bot.main(
+                    ["--mode", "tournament", "--publish"],
+                    log_dir=ld_1b,
+                    lock_path=self.lock_path,
+                    target_path=season_and_mb,
+                    load_dotenv_file=False,
+                )
+            self.assertEqual(rc_1b, 0)
+            assert bot_1b.configured is not None
+            self.assertEqual(
+                tuple(bot_1b.configured["tournaments"]),
+                ("spring-futureeval-2027", "minibench"),
+            )
+            self.assertTrue(bot_1b.configured["minibench_allowed"])
+            self.assertEqual(bot_1b.configured["pending"].root, ld_1b)
+
+            # 1c: --mode test_questions --publish ignores season/minibench target file
+            ld_1c = root / "log_1c"
+            bot_1c = _WireBot({})
+            with (
+                patch.dict(os.environ, gh_env, clear=True),
+                patch("bot_runtime.bot.build_bot", return_value=bot_1c),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_1c = run_bot.main(
+                    ["--mode", "test_questions", "--publish"],
+                    log_dir=ld_1c,
+                    lock_path=self.lock_path,
+                    target_path=season_and_mb,
+                    load_dotenv_file=False,
+                )
+            self.assertEqual(rc_1c, 0)
+            assert bot_1c.configured is not None
+            self.assertEqual(tuple(bot_1c.configured["tournaments"]), ("bot-testing-area",))
+            self.assertFalse(bot_1c.configured["minibench_allowed"])
+            self.assertEqual(bot_1c.configured["pending"].root, ld_1c)
+
+            # 2: real settle_comments with fake HTTP: empty tournament, all unreadable, and dry run
+            now_dt = datetime.now(UTC)
+
+            def _fake_get(url: str, **kw: Any) -> _HttpResp:
+                if url.endswith("/users/me/"):
+                    return _HttpResp(200, {"id": 99})
+                if url.endswith("/posts/1901/"):
+                    return _HttpResp(
+                        200, {"question": {"id": 901, "my_forecasts": {"history": [{"x": 1}]}}}
+                    )
+                return _HttpResp(200, {"results": []})
+
+            def _fake_request(method: str, url: str, **kw: Any) -> _HttpResp:
+                if method.lower() == "get":
+                    return _fake_get(url, **kw)
+                if method.lower() == "post":
+                    return _HttpResp(200, {"id": 1})
+                raise AssertionError(f"unexpected HTTP {method} {url}")
+
+            for case_name, fetch_map, argv, expect_rc, expect_settled in (
+                (
+                    "no_open_questions",
+                    {"spring-futureeval-2027": []},
+                    ["--mode", "tournament", "--publish"],
+                    0,
+                    True,
+                ),
+                (
+                    "all_unreadable",
+                    {"spring-futureeval-2027": RuntimeError("api down")},
+                    ["--mode", "tournament", "--publish"],
+                    1,
+                    True,
+                ),
+                (
+                    "dry_run",
+                    {},
+                    ["--mode", "test_questions"],
+                    0,
+                    False,
+                ),
+            ):
+                with self.subTest(case=case_name):
+                    ld_s = root / f"log_settle_{case_name}"
+                    pend = PendingComments(ld_s)
+                    pend.save(
+                        PendingComment(901, 1901, "saved reasoning", now_dt - timedelta(minutes=5))
+                    )
+                    bot_s = _WireBot(fetch_map)
+                    with (
+                        patch.dict(os.environ, gh_env, clear=True),
+                        patch("bot_runtime.bot.build_bot", return_value=bot_s),
+                        patch("requests.api.request", side_effect=_fake_request),
+                        redirect_stdout(io.StringIO()),
+                        redirect_stderr(io.StringIO()),
+                    ):
+                        rc_s = run_bot.main(
+                            argv,
+                            log_dir=ld_s,
+                            lock_path=self.lock_path,
+                            target_path=season_only,
+                            load_dotenv_file=False,
+                        )
+                    self.assertEqual(rc_s, expect_rc)
+                    settled_evs = [
+                        e
+                        for e in ForecastLogStore(ld_s).read_events().records
+                        if e.event == "comment_settled"
+                    ]
+                    if expect_settled:
+                        self.assertEqual(pend.read(), ([], []))
+                        self.assertEqual(len(settled_evs), 1)
+                        self.assertEqual(settled_evs[0].question_id, 901)
+                        self.assertEqual(settled_evs[0].data["result"], "sent")
+                    else:
+                        self.assertEqual([c.question_id for c in pend.read()[0]], [901])
+                        self.assertEqual(settled_evs, [])
+
+            # 3: 6 attempts (last 10 min ago) -> queue_rank is 6 in season, None in testing area
+            def _seed_attempts(log_path: Path) -> None:
+                st = ForecastLogStore(log_path)
+                base = datetime.now(UTC)
+                for idx in range(6):
+                    at = base - timedelta(minutes=10 + (5 - idx) * 20)
+                    st.append_event(
+                        LogEvent(
+                            schema_version=SCHEMA_VERSION,
+                            event="run_started",
+                            run_id=f"r-{idx}",
+                            at=at.isoformat(),
+                            question_id=None,
+                            data={"publish": True, "question_ids": [555]},
+                        )
+                    )
+
+            ld_season_cd = root / "log_cd_season"
+            _seed_attempts(ld_season_cd)
+            bot_cd_season = _WireBot({"spring-futureeval-2027": []})
+            with (
+                patch.dict(os.environ, gh_env, clear=True),
+                patch("bot_runtime.bot.build_bot", return_value=bot_cd_season),
+                redirect_stdout(io.StringIO()),
+            ):
+                run_bot.main(
+                    ["--mode", "tournament", "--publish"],
+                    log_dir=ld_season_cd,
+                    lock_path=self.lock_path,
+                    target_path=season_only,
+                    load_dotenv_file=False,
+                )
+            self.assertEqual(bot_cd_season.queue_rank(555), 6)
+
+            ld_test_cd = root / "log_cd_test"
+            _seed_attempts(ld_test_cd)
+            bot_cd_test = _WireBot({"bot-testing-area": []})
+            with (
+                patch.dict(os.environ, gh_env, clear=True),
+                patch("bot_runtime.bot.build_bot", return_value=bot_cd_test),
+                redirect_stdout(io.StringIO()),
+            ):
+                run_bot.main(
+                    ["--mode", "tournament", "--publish"],
+                    log_dir=ld_test_cd,
+                    lock_path=self.lock_path,
+                    target_path=testing_only,
+                    load_dotenv_file=False,
+                )
+            self.assertIsNone(bot_cd_test.queue_rank(555))
+
 
 if __name__ == "__main__":
     unittest.main()
