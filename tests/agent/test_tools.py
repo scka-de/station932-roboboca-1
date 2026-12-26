@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import unittest
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 from agent.fred import FredClient, FredSeries
 from agent.limits import TOOL_NAMES, AgentLimits
+from agent.loop import load_texts
 from agent.search import SearchHit
 from agent.tools import Tool, Toolbox, ToolResult, build_toolbox
 from agent.web import Page, PageError, PageRefused
@@ -454,6 +456,98 @@ class TestTools(unittest.TestCase):
         self.assertEqual(u2.lookups_tried, 4)
         self.assertEqual(u2.lookups_useful, 1)
         self.assertTrue(u2.evidence)
+
+    def test_fred_series_hints_description_and_texts(self) -> None:
+        tb = build_toolbox(
+            TOOL_NAMES,
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: [],
+            fred=_FakeFred(),
+        )
+
+        # T7: describe() contains updated guidance and stays <= 4000 chars
+        desc = tb.describe()
+        self.assertIn("only then is the chance calculated", desc)
+        self.assertLessEqual(len(desc), 4000)
+
+        first_hint = (
+            "No range or chance was calculated, because target_date was left out. "
+            "If the question asks about this series on or before a date, call fred_series again "
+            "with target_date, and with threshold if it asks whether the series is above, below or "
+            "reaches a value. Do not copy the values into another tool."
+        )
+        second_hint = (
+            "No chance was calculated, because threshold was left out. "
+            "If the question asks whether the series is above, below or reaches a value, "
+            "call fred_series again with target_date and threshold. "
+            "If it asks for a number, the percentiles are enough."
+        )
+
+        # T1: only series_id, and with target_date=None
+        for args in ({"series_id": "DGS10"}, {"series_id": "DGS10", "target_date": None}):
+            res = asyncio.run(tb.call("fred_series", args, timeout_s=5.0))
+            self.assertEqual(res.status, "ok")
+            self.assertEqual(res.hint, first_hint)
+            self.assertNotIn(first_hint, res.text)
+            self.assertEqual(res.log, {"last_date": "2026-11-30", "steps": None})
+
+        # T2: threshold given without target_date -> first hint
+        r2 = asyncio.run(
+            tb.call("fred_series", {"series_id": "DGS10", "threshold": 4.2}, timeout_s=5.0)
+        )
+        self.assertEqual(r2.status, "ok")
+        self.assertEqual(r2.hint, first_hint)
+
+        # T3: target_date without threshold, and with threshold=None -> second hint
+        for args in (
+            {"series_id": "DGS10", "target_date": "2026-12-03"},
+            {"series_id": "DGS10", "target_date": "2026-12-03", "threshold": None},
+        ):
+            r3 = asyncio.run(tb.call("fred_series", args, timeout_s=5.0))
+            self.assertEqual(r3.status, "ok")
+            self.assertEqual(r3.hint, second_hint)
+            self.assertNotIn(second_hint, r3.text)
+            self.assertIn("Percentiles:", r3.text)
+            self.assertEqual(r3.log["steps"], 3)
+
+        # T4: target_date + threshold (4.2 and 0) -> hint None, prob_above= in text
+        for thresh in (4.2, 0):
+            r4 = asyncio.run(
+                tb.call(
+                    "fred_series",
+                    {"series_id": "DGS10", "target_date": "2026-12-03", "threshold": thresh},
+                    timeout_s=5.0,
+                )
+            )
+            self.assertEqual(r4.status, "ok")
+            self.assertIsNone(r4.hint)
+            self.assertIn("prob_above=", r4.text)
+
+        # T5: range failed (target_date == last_date) -> Range note, hint None
+        r5 = asyncio.run(
+            tb.call(
+                "fred_series", {"series_id": "DGS10", "target_date": "2026-11-30"}, timeout_s=5.0
+            )
+        )
+        self.assertEqual(r5.status, "ok")
+        self.assertIn("Range note:", r5.text)
+        self.assertIsNone(r5.hint)
+
+        # T6: invalid threshold string -> error, hint None
+        r6 = asyncio.run(
+            tb.call("fred_series", {"series_id": "DGS10", "threshold": "4.2"}, timeout_s=5.0)
+        )
+        self.assertEqual(r6.status, "error")
+        self.assertEqual(r6.log["error"], "invalid threshold")
+        self.assertIsNone(r6.hint)
+
+        # T8: loaded playbook and MARKET method start mention threshold
+        texts, _ = load_texts(Path("agent"), today=date(2026, 12, 26))
+        phrase = "with threshold if the question asks about passing a value"
+        self.assertIn(phrase, texts.playbook)
+        market_cls = next(c for c in texts.methods if c.name == "MARKET")
+        self.assertIn(phrase, market_cls.start)
 
 
 if __name__ == "__main__":

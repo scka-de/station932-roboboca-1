@@ -1,6 +1,6 @@
 PLAYBOOK: find the line that fits the question. Titles can mislead: the resolution text decides.
 
-- Price, rate or index on a date: the last value is the centre. Use its own past changes over the same number of steps (fred_series with target_date). "Reaches X before a date" is more likely than "is above X on the date": use the touch probability.
+- Price, rate or index on a date: the last value is the centre. Use its own past changes over the same number of steps (fred_series with target_date, and with threshold if the question asks about passing a value). "Reaches X before a date" is more likely than "is above X on the date": use the touch probability.
 - Published statistic (jobs, inflation, sales): last value and its past changes, then the consensus or an official nowcast if you find one. The date that matters is the month or quarter measured, not the day it is published. Mind revisions and whether it is seasonally adjusted.
 - Count in a period: count so far, plus the rest. Give count_range the counts of past equal periods. If the pace changed, give only the periods since the change, at least four. Counts come in bursts and some are reported late.
 - Rank or score on a site: current value, how fast it moved lately, and announced releases before the date. Often nothing changes.

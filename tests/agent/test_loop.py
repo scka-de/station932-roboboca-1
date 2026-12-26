@@ -13,7 +13,7 @@ from agent.fred import FredClient, FredSeries
 from agent.limits import TOOL_NAMES, AgentLimits
 from agent.loop import AgentFailed, AgentTexts, load_texts, run_agent
 from agent.search import SearchHit
-from agent.tools import build_toolbox
+from agent.tools import Tool, Toolbox, ToolResult, build_toolbox
 from agent.web import Page, PageError
 from bot_runtime.resilient_llm import AllModelsFailed
 
@@ -2908,6 +2908,64 @@ class TestLoop(unittest.TestCase):
         self.assertFalse(r_keep_fin.early)
         self.assertFalse(ev_kf[-1][1]["early_answer"])
         self.assertTrue(ev_kf[-1][1]["kept_answer"])
+
+    def test_tool_result_hint_placed_outside_tag_and_omitted_when_none(self) -> None:
+        async def _tool_with_hint(_args: dict[str, Any]) -> ToolResult:
+            return ToolResult(status="ok", text="BODY_TEXT", log={}, keep_text=False, hint="H1")
+
+        async def _tool_without_hint(_args: dict[str, Any]) -> ToolResult:
+            return ToolResult(status="ok", text="BODY_PLAIN", log={}, keep_text=False)
+
+        lim = self._limits(max_steps=6)
+        tb = Toolbox(
+            [
+                Tool(name="fred_series", usage="hint tool", run=_tool_with_hint),
+                Tool(name="open_page", usage="plain tool", run=_tool_without_hint),
+            ],
+            lim,
+        )
+        seen: list[list[dict[str, str]]] = []
+        replies = iter(
+            [
+                json.dumps({"tool": "fred_series", "args": {}}),
+                json.dumps({"tool": "open_page", "args": {}}),
+                _finish_reply(0.45),
+            ]
+        )
+
+        async def _ask(msgs: list[dict[str, str]], timeout_s: float) -> str:
+            seen.append([dict(m) for m in msgs])
+            return next(replies)
+
+        run = asyncio.run(
+            run_agent(
+                _binary_q(),
+                ask=_ask,
+                toolbox=tb,
+                limits=lim,
+                texts=_small_texts(),
+                now=datetime(2027, 1, 5, 12, 0, tzinfo=UTC),
+                clock=lambda: 0.0,
+                time_left=lambda: 1200.0,
+                record=lambda _e, _d: None,
+                clean=lambda s: s,
+                archive=lambda _s: None,
+            )
+        )
+
+        # T9: hint appears after </tool_result> and after Left:, not inside the tag, and not in notes
+        msg_hint = seen[1][-1]["content"]
+        tag_end = msg_hint.index("</tool_result>")
+        left_pos = msg_hint.index("Left:")
+        hint_pos = msg_hint.index("H1")
+        self.assertLess(tag_end, left_pos)
+        self.assertLess(left_pos, hint_pos)
+        self.assertNotIn("H1", msg_hint[:tag_end])
+        self.assertTrue(all("H1" not in note.text for note in run.notes))
+
+        # T10: tool without a hint ends with the Left: line
+        msg_plain = seen[2][-1]["content"]
+        self.assertTrue(msg_plain.splitlines()[-1].startswith("Left:"))
 
 
 if __name__ == "__main__":

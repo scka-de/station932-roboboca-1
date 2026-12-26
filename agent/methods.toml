@@ -18,7 +18,7 @@ check = "Open the page that decides the question and check which row, which vers
 [[class]]
 name = "MARKET"
 fits = "price, yield, currency, index or crypto"
-start = "the last value is the centre; the width comes from its own past moves over the same number of steps (fred_series with target_date, or range_from_values). If the threshold equals the value you just looked up, the chance is close to 50 percent. 'Reaches X before a date' is more likely than 'is above X on the date': use the touch probability."
+start = "the last value is the centre; the width comes from its own past moves over the same number of steps (fred_series with target_date, and with threshold if the question asks about passing a value; or range_from_values). If the threshold equals the value you just looked up, the chance is close to 50 percent. 'Reaches X before a date' is more likely than 'is above X on the date': use the touch probability."
 check = "Get the last value again with its day, and calculate the chance again with the calculation tool."
 
 [[class]]

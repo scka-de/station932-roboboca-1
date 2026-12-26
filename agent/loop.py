@@ -676,6 +676,8 @@ async def run_agent(
                 f"</tool_result>\n"
                 f"Left: {replies_left} replies, {usage_now.searches_left} searches, {usage_now.pages_left} pages."
             )
+            if res.hint:
+                result_content = f"{result_content}\n{res.hint}"
             if extra_note:
                 result_content = f"{result_content}\n{extra_note}"
             if early_answer and forced_by is None and usage_now.evidence:

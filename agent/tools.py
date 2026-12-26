@@ -28,16 +28,29 @@ _EVIDENCE_TOOLS = frozenset({"fred_series", "open_page", "web_search"})
 _MAX_FIND_PASSAGES = 6
 _FIND_PASSAGE_CHARS = 600
 _MAX_SERIES_TAIL = 1300
+_FRED_HINT_NO_TARGET_DATE = (
+    "No range or chance was calculated, because target_date was left out. "
+    "If the question asks about this series on or before a date, call fred_series again "
+    "with target_date, and with threshold if it asks whether the series is above, below or "
+    "reaches a value. Do not copy the values into another tool."
+)
+_FRED_HINT_NO_THRESHOLD = (
+    "No chance was calculated, because threshold was left out. "
+    "If the question asks whether the series is above, below or reaches a value, "
+    "call fred_series again with target_date and threshold. "
+    "If it asks for a number, the percentiles are enough."
+)
 
 
 @dataclass(frozen=True)
 class ToolResult:
-    """Outcome of one tool invocation: status, text for the model, safe log metadata, and archive flag."""
+    """Outcome of one tool invocation: status, text for the model, safe log metadata, archive flag, and optional next-call hint."""
 
     status: str
     text: str
     log: dict[str, Any]
     keep_text: bool
+    hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -242,6 +255,7 @@ class Toolbox:
                 text=_truncate_result(raw_res.text, self._limits.max_result_chars),
                 log=dict(raw_res.log),
                 keep_text=raw_res.keep_text,
+                hint=raw_res.hint,
             )
 
         self._record(name, res.status, res.log)
@@ -336,8 +350,11 @@ def _build_fred_tools(fred: FredClient) -> list[Tool]:
             f"Last {len(tail_vals)} values (oldest to newest): {obs_str}",
         ]
         log: dict[str, Any] = {"last_date": series.dates[-1].isoformat(), "steps": None}
+        hint: str | None = None
 
-        if target_dt is not None:
+        if target_dt is None:
+            hint = _FRED_HINT_NO_TARGET_DATE
+        else:
             try:
                 steps = steps_between(series.dates[-1], target_dt, series.frequency)
                 keep_trend = not series.frequency.strip().startswith(("Daily", "Weekly"))
@@ -365,13 +382,15 @@ def _build_fred_tools(fred: FredClient) -> list[Tool]:
                         f"Threshold {_fmt_num(threshold)}: prob_above={sr.prob_above:.4f}, "
                         f"prob_at_least={sr.prob_at_least:.4f}, prob_touch={sr.prob_touch:.4f}"
                     )
+                else:
+                    hint = _FRED_HINT_NO_THRESHOLD
                 if sr.independent_windows < 10:
                     lines.append("Few independent past windows: widen the range.")
                 lines.append(
                     "The range is already computed: do not copy the values into another tool."
                 )
 
-        return ToolResult(status="ok", text="\n".join(lines), log=log, keep_text=False)
+        return ToolResult(status="ok", text="\n".join(lines), log=log, keep_text=False, hint=hint)
 
     return [
         Tool(
@@ -382,9 +401,12 @@ def _build_fred_tools(fred: FredClient) -> list[Tool]:
         Tool(
             name="fred_series",
             usage=(
-                "Read a FRED series and optionally project a range to target_date (the period date FRED uses, "
-                'e.g. first of the month/quarter, not publication day). Args: {"series_id": "CPIAUCSL", '
-                '"target_date": "2027-02-01", "threshold": 320.0} (target_date and threshold optional).'
+                "Read a FRED series. If the question asks about it on or before a date, give target_date "
+                "(the period date FRED uses, e.g. first of the month/quarter, not publication day): only then "
+                "is a range calculated. If the question asks whether it is above, below or reaches a value, "
+                'also give that value as threshold: only then is the chance calculated. Args: {"series_id": '
+                '"CPIAUCSL", "target_date": "2027-02-01", "threshold": 320.0}. Leave both out only for '
+                "background. It knows only the past: adjust for fresher data or a consensus."
             ),
             run=run_fred_series,
         ),
