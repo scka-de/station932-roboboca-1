@@ -404,6 +404,61 @@ class TestScoreReport(unittest.TestCase):
         self.assertIn("r-valid", text)
         self.assertIn("67.8072", text)
 
+    def test_r5_r6_r7_withheld_and_postponed_in_score_report(self) -> None:
+        # R5: one submitted, one withheld, one only postponed
+        rec_sub = _make_forecast(
+            101,
+            submit_status="submitted",
+            payload={"probability_yes": 0.8},
+        )
+        rec_with = _make_forecast(
+            102,
+            submit_status="withheld",
+            submitted_at=None,
+            payload={"probability_yes": 0.2},
+        )
+        rec_post = _make_forecast(
+            103,
+            submit_status="postponed",
+            submitted_at=None,
+            payload={"probability_yes": 0.3},
+        )
+        latest = {
+            (101, "main"): _make_resolution(101, resolution="yes"),
+            (102, "main"): _make_resolution(102, resolution="yes"),
+            (103, "main"): _make_resolution(103, resolution="yes"),
+        }
+        text_r5 = score_report([rec_sub, rec_with, rec_post], latest, variant=None)
+        self.assertIn("Counts: attempted=3 scored=1 failed=1 withheld=1 unscorable=(none)", text_r5)
+        self.assertIn(
+            "Note: 1 withheld questions are left out; "
+            "do not compare these means with a profile that withheld another number.",
+            text_r5,
+        )
+        self.assertIn("binary: mean=67.8072 (n=1)", text_r5)
+
+        # R6: only a withheld record -> failed=0 withheld=1, note, then "no data" lines
+        text_r6 = score_report([rec_with], latest, variant=None)
+        lines_r6 = text_r6.splitlines()
+        self.assertIn(
+            "Counts: attempted=1 scored=0 failed=0 withheld=1 unscorable=(none)", lines_r6
+        )
+        note_line = (
+            "Note: 1 withheld questions are left out; "
+            "do not compare these means with a profile that withheld another number."
+        )
+        self.assertIn(note_line, lines_r6)
+        self.assertLess(
+            lines_r6.index(note_line),
+            lines_r6.index("Baseline means by type: no data"),
+        )
+
+        # R7: old log (no withheld) has neither withheld= nor Note:
+        text_r7 = score_report([rec_sub], latest, variant=None)
+        self.assertIn("Counts: attempted=1 scored=1 failed=0 unscorable=(none)", text_r7)
+        self.assertNotIn("withheld=", text_r7)
+        self.assertNotIn("Note:", text_r7)
+
 
 class TestCliStage1(unittest.TestCase):
     def setUp(self) -> None:

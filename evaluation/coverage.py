@@ -64,6 +64,7 @@ class CoverageReport:
     known: tuple[int, ...]
     conditional: tuple[int, ...]
     closing_soon: tuple[int, ...] = ()
+    withheld: tuple[int, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -271,17 +272,19 @@ def check_coverage(
     now: datetime,
     since: datetime,
     known: Collection[int] = (),
+    withheld: Collection[int] = (),
 ) -> CoverageReport:
-    """Sort `states` into coverage groups using `now`, `since`, and optional `known` ids.
+    """Sort `states` into coverage groups using `now`, `since`, `known`, and `withheld` ids.
 
     Pure function with no network or clock access. Applies the classification
-    rules in strict order so conditionals, answered questions, future openings,
-    owner-accepted ids, unreadable entries, closed questions, and open
-    questions land in disjoint groups.
+    rules in strict order: conditional, answered, opens later, known, withheld
+    (leaving out withheld questions closed at or before `since`, listing those
+    without a readable close time), unreadable, closed, and open.
     """
     now_utc = _to_utc(now)
     since_utc = _to_utc(since)
     known_set = set(known)
+    withheld_set = set(withheld)
 
     answered: list[int] = []
     fresh: list[int] = []
@@ -292,6 +295,7 @@ def check_coverage(
     unreadable: list[int] = []
     known_list: list[int] = []
     conditional: list[int] = []
+    withheld_list: list[int] = []
 
     for state in states:
         qid = state.question_id
@@ -308,6 +312,11 @@ def check_coverage(
             known_list.append(qid)
             continue
         close_utc = _to_utc(state.close_time) if state.close_time is not None else None
+        if qid in withheld_set:
+            if close_utc is not None and close_utc <= since_utc:
+                continue
+            withheld_list.append(qid)
+            continue
         if state.forecasts is None or open_utc is None or close_utc is None:
             unreadable.append(qid)
             continue
@@ -340,6 +349,7 @@ def check_coverage(
         known=tuple(known_list),
         conditional=tuple(conditional),
         closing_soon=tuple(closing_soon),
+        withheld=tuple(withheld_list),
     )
 
 
@@ -350,7 +360,7 @@ def format_coverage(report: CoverageReport) -> str:
         f"waiting={len(report.waiting)} closing_soon={len(report.closing_soon)} "
         f"missed={len(report.missed)} missed_earlier={len(report.missed_earlier)} "
         f"unreadable={len(report.unreadable)} known={len(report.known)} "
-        f"conditional={len(report.conditional)}"
+        f"withheld={len(report.withheld)} conditional={len(report.conditional)}"
     ]
     for name, ids in (
         ("fresh", report.fresh),
@@ -360,6 +370,7 @@ def format_coverage(report: CoverageReport) -> str:
         ("missed_earlier", report.missed_earlier),
         ("unreadable", report.unreadable),
         ("known", report.known),
+        ("withheld", report.withheld),
         ("conditional", report.conditional),
     ):
         if ids:

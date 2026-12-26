@@ -56,6 +56,30 @@ class TestQueue(unittest.TestCase):
         self.assertIsNone(queue_rank(4, recent, now=now, cool_down=True))
         self.assertEqual(queue_rank(4, recent, now=now, cool_down=False), 6)
 
+    def test_r3_postponed_and_withheld_history_in_queue_rank(self) -> None:
+        from forecast_log.releases import Postponed, ReleaseHistory
+
+        now = datetime(2027, 1, 10, 12, 0, tzinfo=UTC)
+        postponed_at = now - timedelta(minutes=25)
+        history = ReleaseHistory(
+            postponed={10: Postponed(at=postponed_at, price=0.40)},
+            withheld={20: now - timedelta(minutes=10)},
+        )
+
+        # Withheld returns None
+        self.assertIsNone(queue_rank(20, {}, now=now, history=history))
+
+        # Postponed with earlier attempt (run started 30 min ago, postponed 25 min ago) -> rank -1
+        attempts_before = {10: Attempts(count=1, last=now - timedelta(minutes=30))}
+        self.assertEqual(queue_rank(10, attempts_before, now=now, history=history), -1)
+        # Fresh questions get rank 0, so postponed goes ahead of both fresh questions
+        self.assertEqual(queue_rank(11, attempts_before, now=now, history=history), 0)
+        self.assertEqual(queue_rank(12, attempts_before, now=now, history=history), 0)
+
+        # After a later failed attempt (5 min ago > postponed_at), postponed loses priority -> rank 2
+        attempts_after = {10: Attempts(count=2, last=now - timedelta(minutes=5))}
+        self.assertEqual(queue_rank(10, attempts_after, now=now, history=history), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

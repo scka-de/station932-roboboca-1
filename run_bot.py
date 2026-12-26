@@ -219,6 +219,8 @@ def _print_profiles(book: ProfileBook, environ: Mapping[str, str]) -> None:
                 extras += f" | second_opinion: {so_label}"
             if profile.early_answer:
                 extras += " | early_answer: on"
+            if profile.low_confidence != "publish":
+                extras += f" | low_confidence: {profile.low_confidence}"
             print(
                 f"  engine: {profile.engine} | forecast: {forecast_chain} | "
                 f"tools: {tools_str} | members: {profile.members}{extras}{rounds_note}"
@@ -451,6 +453,7 @@ def _print_summary(
     deferred_ids = list(started.data.get("deferred_question_ids", [])) if started else []
     agent_finished_events = [e for e in events if e.event == "agent_finished"]
     confidence_events = [e for e in events if e.event == "forecast_confidence"]
+    release_events = [e for e in events if e.event == "release_decision"]
 
     event_alarm_strs = [_format_alarm(e.data) for e in events if e.event == "money_alarm"]
     bot_alarm_strs = [_format_alarm(a) for a in money_alarms]
@@ -509,8 +512,9 @@ def _print_summary(
                 )
                 conf_by_part[part_key] = ev.data
         q_conf_events = list(conf_by_part.values())
+        q_release_events = [ev.data for ev in release_events if ev.question_id == rec.question_id]
         try:
-            checks_lines = describe_checks(rec, q_agent_events, q_conf_events)
+            checks_lines = describe_checks(rec, q_agent_events, q_conf_events, q_release_events)
         except Exception as exc:  # noqa: BLE001 - display failures must never break a run report
             log.warning(
                 "Could not render checks for question %s (%s)",
@@ -741,15 +745,24 @@ def main(
                         pending=pending,
                     )
                 try:
+                    from forecast_log.releases import ReleaseHistory, read_release_history
                     from ops.queue import queue_rank, read_attempts
 
                     now_utc = datetime.now(UTC)
-                    attempts = read_attempts(store.read_events().records, now=now_utc)
+                    all_events = store.read_events().records
+                    attempts = read_attempts(all_events, now=now_utc)
+                    release_history: ReleaseHistory | None = None
+                    if profile.low_confidence == "withhold":
+                        release_history = read_release_history(all_events)
+                        if hasattr(bot, "set_release_history"):
+                            bot.set_release_history(release_history)
                     use_cool_down = (args.mode != "tournament") or (
                         target is not None and target.tournaments == (ALLOWED_TOURNAMENT_SLUG,)
                     )
-                    bot.queue_rank = lambda qid, _a=attempts, _n=now_utc, _cd=use_cool_down: (
-                        queue_rank(qid, _a, now=_n, cool_down=_cd)
+                    bot.queue_rank = (
+                        lambda qid, _a=attempts, _n=now_utc, _cd=use_cool_down, _h=release_history: (
+                            queue_rank(qid, _a, now=_n, cool_down=_cd, history=_h)
+                        )
                     )
                 except Exception as exc:  # noqa: BLE001 - fall back to default queue order
                     logging.getLogger("run_bot").warning(

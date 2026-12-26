@@ -25,6 +25,7 @@ _ALLOWED_ACCESS = frozenset({"free", "free_tier", "paid"})
 _ALLOWED_FUNDING = frozenset({"personal", "metaculus_credits"})
 _ALLOWED_ENGINES = frozenset({"template", "agent"})
 _ALLOWED_METHODS = frozenset({"playbook", "by_class"})
+_ALLOWED_LOW_CONFIDENCE = frozenset({"publish", "withhold"})
 _MAX_PRIOR_LINK_BUDGET_S = 600.0
 _MAX_MEMBERS = 10
 _MAX_TEMPERATURE = 2.0
@@ -78,6 +79,7 @@ _AGENT_PROFILE_KEYS = frozenset(
         "method",
         "second_opinion",
         "early_answer",
+        "low_confidence",
     }
 )
 _AGENT_LIMIT_BOUNDS: dict[str, tuple[int, int]] = {
@@ -129,6 +131,7 @@ class Profile:
     method: str = "playbook"
     second_opinion: ModelLink | None = None
     early_answer: bool = False
+    low_confidence: str = "publish"
 
 
 @dataclass(frozen=True)
@@ -536,6 +539,7 @@ def load_profiles(path: Path) -> ProfileBook:
             method_name = "playbook"
             second_opinion_link: ModelLink | None = None
             early_answer_flag = False
+            low_confidence_mode = "publish"
 
             if engine == "template":
                 p_temp = raw_prof.get("parser_temperature")
@@ -592,6 +596,29 @@ def load_profiles(path: Path) -> ProfileBook:
                     problems.append(f"{ctx}.early_answer: must be a boolean")
                 else:
                     early_answer_flag = raw_early
+
+                raw_lc = raw_prof.get("low_confidence", "publish")
+                if not isinstance(raw_lc, str) or raw_lc not in _ALLOWED_LOW_CONFIDENCE:
+                    problems.append(
+                        f"{ctx}.low_confidence: must be one of "
+                        f"{sorted(_ALLOWED_LOW_CONFIDENCE)}, got {raw_lc!r}"
+                    )
+                else:
+                    low_confidence_mode = raw_lc
+                    if low_confidence_mode == "withhold":
+                        if method_name != "by_class":
+                            problems.append(
+                                f"{ctx}.low_confidence: 'withhold' requires method = 'by_class'"
+                            )
+                        if _is_strict_int(members) and members != 1:
+                            problems.append(
+                                f"{ctx}.low_confidence: 'withhold' requires members = 1"
+                            )
+                        if early_answer_flag:
+                            problems.append(
+                                f"{ctx}.low_confidence: 'withhold' cannot be combined with "
+                                "early_answer = true"
+                            )
 
                 if "second_opinion" in raw_prof:
                     raw_so = raw_prof["second_opinion"]
@@ -654,6 +681,7 @@ def load_profiles(path: Path) -> ProfileBook:
                     method=method_name,
                     second_opinion=second_opinion_link,
                     early_answer=early_answer_flag,
+                    low_confidence=low_confidence_mode,
                 )
                 profiles[name] = profile
                 missing_approval: list[str] = []
@@ -783,6 +811,8 @@ def strategy_identity(profile: Profile) -> dict[str, Any]:
             }
         if profile.early_answer:
             out["early_answer"] = True
+        if profile.low_confidence != "publish":
+            out["low_confidence"] = profile.low_confidence
         return out
     return {
         "forecast": forecast_list,

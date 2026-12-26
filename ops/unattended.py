@@ -16,15 +16,17 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import dotenv
 import requests
 
 from bot_runtime.posting import PendingComments
+from bot_runtime.profiles import load_profiles
+from bot_runtime.release import MAX_WITHHELD_24H
 from evaluation.coverage import (
     NoPosts,
     QuestionState,
@@ -34,6 +36,7 @@ from evaluation.coverage import (
     read_known_questions,
 )
 from evaluation.records import parse_utc_datetime
+from forecast_log.releases import ReleaseHistory, read_release_history
 from forecast_log.store import ForecastLogStore, redact
 from ops.target import (
     DEFAULT_TARGET_PATH,
@@ -58,6 +61,21 @@ _GIT_NEUTRAL_IDENTITY = {
     "GIT_COMMITTER_EMAIL": "forecast-bot@users.noreply.github.com",
     "GIT_TERMINAL_PROMPT": "0",
 }
+_DEFAULT_PROFILES_PATH = Path(__file__).resolve().parents[1] / "bot_profiles.toml"
+
+
+def _withholding_off() -> bool:
+    return False
+
+
+def _default_profile_withholds(profiles_path: Path = _DEFAULT_PROFILES_PATH) -> bool:
+    """Return True if `default_profile` in `profiles_path` enables `low_confidence = 'withhold'`."""
+    try:
+        book = load_profiles(profiles_path)
+        profile = book.profiles.get(book.default_profile)
+        return profile is not None and profile.low_confidence == "withhold"
+    except Exception:  # noqa: BLE001 - unreadable profile file counts as withholding off
+        return False
 
 
 def _to_utc(dt: datetime) -> datetime:
@@ -264,6 +282,40 @@ def _read_cycle_events(
     return alarm_models, clean_finish
 
 
+def _read_release_events(
+    forecast_log_dir: Path,
+    cycle_start: datetime,
+) -> tuple[ReleaseHistory, tuple[int, ...], tuple[int, ...]]:
+    """Read release history and ids withheld or limit-reached during the current cycle."""
+    store = ForecastLogStore(forecast_log_dir)
+    try:
+        events = store.read_events().records
+    except OSError:
+        return ReleaseHistory(postponed={}, withheld={}), (), ()
+
+    history = read_release_history(events)
+    cycle_withheld: set[int] = set()
+    cycle_limit: set[int] = set()
+    for ev in events:
+        if ev.event != "release_decision" or ev.data.get("publish") is not True:
+            continue
+        qid = ev.question_id
+        if not isinstance(qid, int) or isinstance(qid, bool):
+            continue
+        try:
+            ev_dt = parse_utc_datetime(ev.at)
+        except ValueError:
+            continue
+        if ev_dt is None or ev_dt < cycle_start:
+            continue
+        if ev.data.get("action") == "withhold":
+            cycle_withheld.add(qid)
+        if ev.data.get("reason") == "limit_reached":
+            cycle_limit.add(qid)
+
+    return history, tuple(sorted(cycle_withheld)), tuple(sorted(cycle_limit))
+
+
 def run_cycle(
     log_repo: Path,
     *,
@@ -275,6 +327,7 @@ def run_cycle(
     check: Callable[[Target], TargetCheck],
     fetch: Callable[[str], Sequence[QuestionState]],
     signal: Callable[[str], bool],
+    withholding_on: Callable[[], bool] = _withholding_off,
     echo: Callable[[str], None] = print,
 ) -> int:
     """One cycle: target check, run bot, coverage across tournaments, save, signal. Returns exit code."""
@@ -375,6 +428,29 @@ def run_cycle(
         if refused_now:
             urgent_causes.append("comment refused in this cycle: " + ", ".join(refused_now))
 
+        try:
+            use_withholding = bool(withholding_on())
+        except Exception:  # noqa: BLE001 - unreadable profile status counts as off
+            use_withholding = False
+
+        withheld_for_coverage: Collection[int] = ()
+        if use_withholding:
+            rel_history, cycle_withheld, cycle_limit = _read_release_events(
+                forecast_log_dir, cycle_start
+            )
+            withheld_for_coverage = rel_history.withheld.keys()
+            recent_withheld = rel_history.withheld_since(cycle_start - timedelta(hours=24))
+            if len(recent_withheld) >= MAX_WITHHELD_24H and cycle_withheld:
+                ids_str = ", ".join(str(q) for q in recent_withheld)
+                urgent_causes.append(
+                    f"withheld too often: {len(recent_withheld)} in 24 hours ({ids_str})"
+                )
+            if cycle_limit:
+                ids_str = ", ".join(str(q) for q in cycle_limit)
+                urgent_causes.append(
+                    f"far from a price but sent, limit of withheld questions reached: {ids_str}"
+                )
+
         # 5. Check coverage across every configured tournament.
         step = "coverage"
         coverage_status = "unknown"
@@ -414,7 +490,11 @@ def run_cycle(
                             combined_states.append(st)
 
                 cov_report = check_coverage(
-                    combined_states, now=_to_utc(now()), since=since_dt, known=known_ids
+                    combined_states,
+                    now=_to_utc(now()),
+                    since=since_dt,
+                    known=known_ids,
+                    withheld=withheld_for_coverage,
                 )
                 if cov_report.closing_soon:
                     ids_str = ", ".join(str(q) for q in cov_report.closing_soon)
@@ -583,6 +663,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         check=_check,
         fetch=_fetch,
         signal=send_signal,
+        withholding_on=_default_profile_withholds,
     )
 
 

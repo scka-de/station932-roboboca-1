@@ -30,6 +30,8 @@ _DISPLAY_LEVELS: tuple[tuple[str, float], ...] = (
 _SUBMIT_LABELS: dict[str, str] = {
     "dry_run": "dry run, not sent",
     "submitted": "SENT",
+    "postponed": "NOT SENT, will be tried again",
+    "withheld": "NOT SENT, low confidence",
     "failed": "SENDING FAILED, check on Metaculus",
     "not_attempted": "not sent",
 }

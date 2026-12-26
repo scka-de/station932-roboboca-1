@@ -99,9 +99,11 @@ class TestRunBotCli(unittest.TestCase):
         self.assertIn("agent-nemotron-second:", text)
         self.assertIn("agent-free-early:", text)
         self.assertIn("agent-nemotron-early:", text)
+        self.assertIn("agent-free-careful:", text)
         self.assertIn(" | early_answer: on", text)
+        self.assertIn(" | low_confidence: withhold", text)
         self.assertEqual(text.count("status: ready"), 6)
-        self.assertEqual(text.count("status: not runnable:"), 12)
+        self.assertEqual(text.count("status: not runnable:"), 13)
 
         env_with_tools = {
             **env,
@@ -121,7 +123,7 @@ class TestRunBotCli(unittest.TestCase):
                 load_dotenv_file=False,
             )
         self.assertEqual(code2, 0)
-        self.assertEqual(out2.getvalue().count("status: ready"), 16)
+        self.assertEqual(out2.getvalue().count("status: ready"), 17)
         self.assertEqual(out2.getvalue().count("status: not runnable:"), 2)
 
     def test_unrunnable_and_invalid_profiles_exit_2_before_any_call(self) -> None:

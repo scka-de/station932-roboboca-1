@@ -188,7 +188,7 @@ class _RunContext:
     config_hash: str
     source_hash: str | None
     log_failures_start: int
-    emit_event: Callable[[LogEvent], None] | None = None
+    emit_event: Callable[[LogEvent], bool] | None = None
     record_failure: Callable[..., None] | None = None
     ok: int = 0
     failed: int = 0
@@ -199,7 +199,7 @@ class _RunContext:
 class _QuestionCapture:
     run_id: str
     question: MetaculusQuestion
-    emit_event: Callable[[LogEvent], None]
+    emit_event: Callable[[LogEvent], bool]
     record_failure: Callable[..., None]
     save_text_fn: Callable[[str], str | None]
     research: list[ResearchEntry] = field(default_factory=list)
@@ -213,6 +213,7 @@ class _QuestionCapture:
     submit_failed: bool = False
     submit_error: str | None = None
     submitted_at: str | None = None
+    held_status: str | None = None
     posted_payloads: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
     submitted_question_ids: list[int] = field(default_factory=list)
     comment_attempted: bool = False
@@ -301,24 +302,39 @@ def record_llm_call(call: LlmCall, reply_text: str | None = None) -> None:
         )
 
 
-def record_event(event: str, data: Mapping[str, Any]) -> None:
+def note_held(status: str) -> None:
+    """Mark the active question as `postponed` or `withheld` in `_current_question_capture`.
+
+    Raises `ValueError` for any value other than `"postponed"` or `"withheld"`.
+    Does nothing when no question capture is active.
+    """
+    if status not in ("postponed", "withheld"):
+        raise ValueError(f"status must be 'postponed' or 'withheld', got {status!r}")
+    q_capture = _current_question_capture.get()
+    if q_capture is not None:
+        q_capture.held_status = status
+
+
+def record_event(event: str, data: Mapping[str, Any]) -> bool:
     """Append a `LogEvent` to `events.jsonl` using the active question or run ContextVar.
 
-    Called by runtime guards (for example on a money alarm) to record events
-    without threading the log store through LLM layers. Does nothing when no
-    forecast log scope is active and swallows internal logging errors.
+    Called by runtime guards to record events without threading the log store
+    through LLM layers. Returns True only if the event was written; returns
+    False without an active capture or run, or after a write error.
     """
     q_capture = _current_question_capture.get()
     if q_capture is not None:
         try:
-            q_capture.emit_event(
-                LogEvent(
-                    schema_version=SCHEMA_VERSION,
-                    event=event,
-                    run_id=q_capture.run_id,
-                    at=_utc_now_iso(),
-                    question_id=q_capture.question.id_of_question,
-                    data=dict(data),
+            return bool(
+                q_capture.emit_event(
+                    LogEvent(
+                        schema_version=SCHEMA_VERSION,
+                        event=event,
+                        run_id=q_capture.run_id,
+                        at=_utc_now_iso(),
+                        question_id=q_capture.question.id_of_question,
+                        data=dict(data),
+                    )
                 )
             )
         except Exception as exc:
@@ -329,19 +345,21 @@ def record_event(event: str, data: Mapping[str, Any]) -> None:
                 payload=None,
                 error=exc,
             )
-        return
+            return False
 
     run_ctx = _current_run.get()
     if run_ctx is not None and run_ctx.emit_event is not None:
         try:
-            run_ctx.emit_event(
-                LogEvent(
-                    schema_version=SCHEMA_VERSION,
-                    event=event,
-                    run_id=run_ctx.run_id,
-                    at=_utc_now_iso(),
-                    question_id=None,
-                    data=dict(data),
+            return bool(
+                run_ctx.emit_event(
+                    LogEvent(
+                        schema_version=SCHEMA_VERSION,
+                        event=event,
+                        run_id=run_ctx.run_id,
+                        at=_utc_now_iso(),
+                        question_id=None,
+                        data=dict(data),
+                    )
                 )
             )
         except Exception as exc:
@@ -353,6 +371,9 @@ def record_event(event: str, data: Mapping[str, Any]) -> None:
                     payload=None,
                     error=exc,
                 )
+            return False
+
+    return False
 
 
 def note_member_retry(error: BaseException) -> None:
@@ -636,12 +657,14 @@ class ForecastLogMixin:
             err_str,
         )
 
-    def _safe_append_event(self, event: LogEvent) -> None:
+    def _safe_append_event(self, event: LogEvent) -> bool:
+        """Append `event` to the log store; return True if written, False otherwise."""
         store = self._forecast_log_store
         if store is None:
-            return
+            return False
         try:
             store.append_event(event)
+            return True
         except Exception as exc:
             payload = event.data.get("payload") if isinstance(event.data, dict) else None
             self._record_log_failure(
@@ -651,6 +674,7 @@ class ForecastLogMixin:
                 payload=payload,
                 error=exc,
             )
+            return False
 
     def _safe_save_text(self, text: str) -> str | None:
         store = self._forecast_log_store
@@ -1242,6 +1266,8 @@ class ForecastLogMixin:
             return "submitted", q_capture.submitted_at, None
         if q_capture.submit_failed:
             return "failed", None, q_capture.submit_error
+        if publish and q_capture.held_status in ("postponed", "withheld"):
+            return q_capture.held_status, None, None
         if publish and q_capture.aggregated_prediction is not None:
             return "failed", None, attempt_error
         if not publish and q_capture.aggregated_prediction is not None:

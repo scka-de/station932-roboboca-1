@@ -76,10 +76,11 @@ Create a fine-grained personal access token scoped to **only this bot repository
   - **Closing soon / missed / waiting:** an open question is closing in under 75 minutes without a forecast, or recently closed unanswered.
   - **Ended or unknown tournament:** remove an ended season from `bot_target.toml` the same day so the open incident clears and does not mask later alerts.
   - **Refused comment:** check `forecast_log/comments_refused/` to see why Metaculus rejected the rationale comment.
+  - **Withheld too often / withheld limit reached:** three or more forecasts were withheld in 24 hours, or a forecast far from a market price was sent because that limit was reached. Check the report and `events.jsonl` to see whether a defect is causing false mismatches.
   - **Money alarm:** read `STOPPED` and the report before resuming.
 - **What you may and may not do while questions are open:**
-  - **Allowed:** restart the bot, rotate or fix an API key, clear `STOPPED` after verifying billing, fix `bot_target.toml`, or accept a known question in `known_questions.txt`.
-  - **Not allowed:** preview forecasts on open or upcoming tournament questions and change the bot's prompts, logic, or parameters in response to them.
+  - **Allowed:** restart the bot, rotate or fix an API key, clear `STOPPED` after verifying billing, fix `bot_target.toml`, accept a known question in `known_questions.txt`, repair a defect, or switch the bot off.
+  - **Not allowed:** preview forecasts on open or upcoming tournament questions and change the bot's prompts, logic, or parameters in response to them; change the 20-point threshold or the low-confidence option because of what was withheld; release a withheld forecast; or enter one by hand. If the withholding rule looks too strict, review it only after those questions close.
 
 ## 10. Day-to-day operations
 

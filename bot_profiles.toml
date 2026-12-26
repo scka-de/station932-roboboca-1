@@ -325,3 +325,19 @@ max_pages = 6
 max_result_chars = 4000
 max_context_chars = 36000
 early_answer = true
+
+[profiles.agent-free-careful]
+description = "agent-free-methods that tries again, then withholds, when far from a price. Dry run only."
+engine = "agent"
+forecast = ["gemma-31b", "gemma-26b"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["fred", "open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+method = "by_class"
+low_confidence = "withhold"

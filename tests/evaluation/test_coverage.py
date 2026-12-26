@@ -165,6 +165,97 @@ class TestCoverageGroups(unittest.TestCase):
         )
         self.assertEqual(r5.closing_soon, (104,))
 
+    def test_r1_r2_r7_withheld_group_ordering_and_cli_log_dir(self) -> None:
+        from forecast_log.records import SCHEMA_VERSION, LogEvent
+        from forecast_log.store import ForecastLogStore
+
+        now = _dt("2027-01-10T12:00:00Z")
+        since = _dt("2027-01-09T00:00:00Z")
+
+        # R1: withheld question, open 2 hours, closes in 20 minutes
+        q_open = _state(
+            201,
+            open_time="2027-01-10T10:00:00Z",
+            close_time="2027-01-10T12:20:00Z",
+            forecasts=0,
+        )
+        rep1 = check_coverage([q_open], now=now, since=since, withheld={201})
+        self.assertEqual(rep1.withheld, (201,))
+        self.assertEqual(rep1.waiting, ())
+        self.assertEqual(rep1.closing_soon, ())
+        self.assertEqual(rep1.missed, ())
+        self.assertTrue(rep1.ok)
+        fmt1 = format_coverage(rep1)
+        self.assertIn("withheld=1", fmt1.splitlines()[0])
+        self.assertIn("withheld: 201", fmt1.splitlines())
+
+        # R2: same id answered on Metaculus -> answered; postponed (not in withheld) -> waiting + closing_soon
+        q_ans = _state(
+            201,
+            open_time="2027-01-10T10:00:00Z",
+            close_time="2027-01-10T12:20:00Z",
+            forecasts=1,
+        )
+        rep_ans = check_coverage([q_ans], now=now, since=since, withheld={201})
+        self.assertEqual(rep_ans.answered, (201,))
+        self.assertEqual(rep_ans.withheld, ())
+
+        rep_post = check_coverage([q_open], now=now, since=since, withheld=())
+        self.assertEqual(rep_post.waiting, (201,))
+        self.assertEqual(rep_post.closing_soon, (201,))
+        self.assertEqual(rep_post.withheld, ())
+        self.assertFalse(rep_post.ok)
+        # R7: old logs (no withheld) only add withheld=0 to the first line
+        fmt_zero = format_coverage(rep_post)
+        self.assertIn("withheld=0", fmt_zero.splitlines()[0])
+        self.assertFalse(any(ln.startswith("withheld:") for ln in fmt_zero.splitlines()))
+
+        # Withheld closed at or before since -> excluded; without readable close_time -> listed
+        q_old = _state(
+            202, open_time="2027-01-01T00:00:00Z", close_time="2027-01-09T00:00:00Z", forecasts=0
+        )
+        q_noclose = _state(203, open_time="2027-01-10T10:00:00Z", close_time=None, forecasts=0)
+        rep_edge = check_coverage([q_old, q_noclose], now=now, since=since, withheld={202, 203})
+        self.assertEqual(rep_edge.withheld, (203,))
+        self.assertEqual(rep_edge.unreadable, ())
+
+        # CLI coverage --log-dir always reads withheld ids from events.jsonl
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp) / "log"
+            store = ForecastLogStore(log_dir)
+            store.append_event(
+                LogEvent(
+                    schema_version=SCHEMA_VERSION,
+                    event="release_decision",
+                    run_id="run-w",
+                    at="2027-01-10T11:00:00+00:00",
+                    question_id=201,
+                    data={"publish": True, "action": "withhold", "reason": "price_far"},
+                )
+            )
+            out = io.StringIO()
+            err = io.StringIO()
+            with (
+                patch.dict(os.environ, {"METACULUS_TOKEN": "tok-12345678"}, clear=True),
+                patch.object(eval_cli, "fetch_states", return_value=[q_open]),
+                patch.object(eval_cli, "datetime") as dt_mock,
+                redirect_stdout(out),
+                redirect_stderr(err),
+            ):
+                dt_mock.now.return_value = now
+                code = eval_cli.main(
+                    [
+                        "coverage",
+                        "--since",
+                        "2027-01-09T00:00:00Z",
+                        "--log-dir",
+                        str(log_dir),
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertIn("withheld=1", out.getvalue())
+            self.assertIn("withheld: 201", out.getvalue())
+
 
 class TestFetchStatesAndCli(unittest.TestCase):
     def test_fetch_pagination_dedup_groups_unknown_type_close_min_and_null_history(self) -> None:

@@ -232,6 +232,7 @@ def _render_group(
 
     attempted = len(by_question)
     failed = 0
+    withheld = 0
     unscorable_counts: dict[str, int] = {}
     scored_rows: list[_ScoredRow] = []
 
@@ -243,7 +244,10 @@ def _render_group(
         dry_run_recs = [r for r in q_recs if r.submit_status == "dry_run"]
 
         if not submitted_recs and not dry_run_recs:
-            failed += 1
+            if any(r.submit_status == "withheld" for r in q_recs):
+                withheld += 1
+            else:
+                failed += 1
             continue
 
         intime_submitted = [r for r in submitted_recs if _is_before_cutoff(r, res)]
@@ -325,10 +329,16 @@ def _render_group(
         if unscorable_counts
         else "none"
     )
+    withheld_part = f" withheld={withheld}" if withheld > 0 else ""
     lines.append(
-        f"Counts: attempted={attempted} scored={len(scored_rows)} failed={failed} "
-        f"unscorable=({unscorable_str})"
+        f"Counts: attempted={attempted} scored={len(scored_rows)} failed={failed}"
+        f"{withheld_part} unscorable=({unscorable_str})"
     )
+    if withheld > 0:
+        lines.append(
+            f"Note: {withheld} withheld questions are left out; "
+            "do not compare these means with a profile that withheld another number."
+        )
 
     if not scored_rows:
         lines.append("Baseline means by type: no data")

@@ -541,6 +541,106 @@ class TestChecks(unittest.TestCase):
             lines3,
         )
 
+    def test_decision_rows_and_held_submit_labels(self) -> None:
+        from forecast_log import describe_forecast
+
+        rec_post = _make_record(submit_status="postponed", publish=True)
+        self.assertIn(
+            "FORECAST (NOT SENT, will be tried again)",
+            describe_forecast(rec_post),
+        )
+        rec_with = _make_record(submit_status="withheld", publish=True)
+        self.assertIn(
+            "FORECAST (NOT SENT, low confidence)",
+            describe_forecast(rec_with),
+        )
+
+        rec = _make_record()
+        cases = [
+            (
+                {
+                    "publish": True,
+                    "action": "postpone",
+                    "reason": "price_far",
+                    "try": 1,
+                    "distance": 0.30,
+                    "price": 0.40,
+                },
+                "not sent: 30 points from a price of 40%; one more try follows",
+            ),
+            (
+                {
+                    "publish": True,
+                    "action": "withhold",
+                    "reason": "price_far",
+                    "try": 2,
+                    "distance": 0.30,
+                    "price": 0.40,
+                },
+                "not sent: still 30 points from a price of 40%; final",
+            ),
+            (
+                {
+                    "publish": True,
+                    "action": "withhold",
+                    "reason": "price_far",
+                    "try": 1,
+                    "distance": 0.30,
+                    "price": 0.40,
+                },
+                "not sent: 30 points from a price of 40%, no time for another try; final",
+            ),
+            (
+                {
+                    "publish": False,
+                    "action": "postpone",
+                    "reason": "price_far",
+                    "try": 1,
+                    "distance": 0.30,
+                    "price": 0.40,
+                },
+                "would not be sent: 30 points from a price of 40%",
+            ),
+            (
+                {
+                    "publish": True,
+                    "action": "send",
+                    "reason": "limit_reached",
+                    "try": 2,
+                    "distance": 0.30,
+                    "price": 0.40,
+                },
+                "30 points from a price of 40%, but too many were withheld today",
+            ),
+            (
+                {"publish": True, "action": "send", "reason": "price_dropped", "try": 1},
+                "the agent dropped the price it was far from",
+            ),
+            (
+                {"publish": True, "action": "send", "reason": "price_lost", "try": 2},
+                "no price in the second try",
+            ),
+            (
+                {"publish": True, "action": "send", "reason": "not_judged", "try": 1},
+                "could not be judged",
+            ),
+            (
+                {"publish": True, "action": "send", "reason": "error", "try": 1},
+                "could not be judged",
+            ),
+        ]
+        for ev, expected in cases:
+            with self.subTest(ev=ev):
+                lines = describe_checks(rec, [], release_events=[ev])
+                self.assertIn(f"  Decision       {expected}", lines)
+
+        # reason=None emits no Decision row (R7)
+        lines_none = describe_checks(
+            rec, [], release_events=[{"publish": True, "action": "send", "reason": None, "try": 1}]
+        )
+        self.assertFalse(any("Decision" in ln for ln in lines_none))
+        self.assertEqual(describe_checks(rec, []), lines_none)
+
 
 if __name__ == "__main__":
     unittest.main()

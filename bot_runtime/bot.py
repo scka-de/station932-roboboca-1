@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -31,6 +32,14 @@ from forecasting_tools.data_models.questions import (
 
 from bot_runtime.posting import PendingComment, PendingComments
 from bot_runtime.profiles import Profile, required_members
+from bot_runtime.release import (
+    ReleaseDecision,
+    current_release_slot,
+    decide,
+    is_held,
+    release_scope,
+    score_deadline,
+)
 from bot_runtime.resilient_llm import (
     ModelPool,
     ResilientLlm,
@@ -54,12 +63,15 @@ from forecast_log import (
     ForecastLogMixin,
     ForecastLogStore,
     RecordingMetaculusClient,
+    ReleaseHistory,
     current_question,
+    note_held,
     note_member_retry,
     payload_problems,
     prediction_to_payload,
     question_snapshot,
     read_already_forecasted,
+    record_event,
 )
 from main import FallTemplateBot2026
 
@@ -168,7 +180,12 @@ class GuardedMetaculusClient(RecordingMetaculusClient):
         is_private: bool = True,
         included_forecast: bool = True,
     ) -> None:
-        """Post the comment via `super()`, then delete the active question's pending file."""
+        """Post the comment via `super()`, then delete the active question's pending file.
+
+        Returns early before `super()` when the active question's forecast is held.
+        """
+        if is_held():
+            return
         super().post_question_comment(
             post_id,
             comment_text,
@@ -184,10 +201,13 @@ class GuardedMetaculusClient(RecordingMetaculusClient):
     def _post_question_prediction(self, question_id: int, forecast_payload: dict) -> None:
         """Validate `forecast_payload` against the active question before posting.
 
+        Returns early before `super()` when the active question's forecast is held.
         Raises `InvalidForecast` if no question is active in context, if
         `question_id` does not match the active question (or one of its
         conditional sub-questions), or if `payload_problems` reports issues.
         """
+        if is_held():
+            return
         active = current_question()
         if active is None:
             raise InvalidForecast(
@@ -338,6 +358,20 @@ class MemberGuardMixin:
     _allowed_tournaments: frozenset[str] = frozenset({ALLOWED_TOURNAMENT_SLUG})
     _minibench_allowed: bool = False
     _pending_comments: PendingComments | None = None
+    _withholding_enabled: bool = False
+    _release_history: ReleaseHistory | None = None
+    _withheld_this_run: list[tuple[int, datetime]] | None = None
+
+    def enable_withholding(self) -> None:
+        """Switch the low-confidence withholding rule on for this bot."""
+        self._withholding_enabled = True
+        if self._withheld_this_run is None:
+            self._withheld_this_run = []
+
+    def set_release_history(self, history: ReleaseHistory) -> None:
+        """Attach earlier publishing release decisions so retries and daily caps carry over."""
+        self._release_history = history
+        self._withheld_this_run = []
 
     def configure_publishing(
         self,
@@ -354,6 +388,111 @@ class MemberGuardMixin:
         if isinstance(client, GuardedMetaculusClient):
             client.pending_comments = pending
 
+    @staticmethod
+    def _finite_or_none(value: Any) -> float | None:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+            return float(value)
+        return None
+
+    def _apply_release_decision(self, question: MetaculusQuestion) -> bool:
+        """Decide whether to hold `question`, log `release_decision`, and return True if held."""
+        now_utc = self._get_utc_now()
+        qid = question.id_of_question
+        valid_qid = isinstance(qid, int) and not isinstance(qid, bool)
+        slot = current_release_slot()
+        raw_facts = slot.facts if slot is not None else None
+        facts = raw_facts if (raw_facts is not None and raw_facts.question_id == qid) else None
+
+        history = self._release_history
+        earlier = history.postponed.get(qid) if (history is not None and valid_qid) else None
+
+        cutoff_24h = now_utc - timedelta(hours=24)
+        withheld_ids: set[int] = (
+            set(history.withheld_since(cutoff_24h)) if history is not None else set()
+        )
+        for w_qid, w_at in self._withheld_this_run or ():
+            if w_at > cutoff_24h:
+                withheld_ids.add(w_qid)
+        withheld_24h = len(withheld_ids)
+
+        problem: str | None = None
+        try:
+            deadline = score_deadline(question, now_utc)
+            minutes_left = (
+                (deadline - now_utc).total_seconds() / 60.0 if deadline is not None else None
+            )
+            decision = decide(
+                facts,
+                earlier=earlier,
+                minutes_left=minutes_left,
+                withheld_24h=withheld_24h,
+            )
+        except Exception as exc:  # noqa: BLE001 - decision errors never block or crash a forecast
+            logger.warning(
+                "Release decision failed for question %s (%s); sending forecast",
+                qid,
+                type(exc).__name__,
+            )
+            decision = ReleaseDecision(
+                action="send",
+                reason="error",
+                try_number=2 if earlier is not None else 1,
+                minutes_left=None,
+                distance=None,
+            )
+            problem = type(exc).__name__
+
+        if decision.reason == "not_judged":
+            if facts is None:
+                problem = "missing_facts"
+            elif facts.problem is not None:
+                problem = facts.problem
+            else:
+                problem = "non_finite"
+            logger.warning(
+                "Release decision could not judge question %s (%s); sending forecast",
+                qid,
+                problem,
+            )
+
+        publish = bool(self.publish_reports_to_metaculus)  # type: ignore[attr-defined]
+        mins_clean = self._finite_or_none(decision.minutes_left)
+        event_data: dict[str, Any] = {
+            "publish": publish,
+            "action": decision.action,
+            "reason": decision.reason,
+            "try": decision.try_number,
+            "minutes_left": round(mins_clean, 2) if mins_clean is not None else None,
+            "agent_run": facts.agent_run if facts is not None else None,
+            "final": self._finite_or_none(facts.final) if facts is not None else None,
+            "price": self._finite_or_none(facts.price) if facts is not None else None,
+            "price_age_days": facts.price_age_days if facts is not None else None,
+            "distance": self._finite_or_none(decision.distance),
+            "dropped_price": (
+                self._finite_or_none(facts.dropped_price) if facts is not None else None
+            ),
+            "first_price": (self._finite_or_none(earlier.price) if earlier is not None else None),
+            "problem": problem,
+        }
+
+        written = record_event("release_decision", event_data)
+        if publish and decision.action in ("postpone", "withhold"):
+            if not written:
+                logger.warning(
+                    "Could not write release_decision event for question %s; sending forecast",
+                    qid,
+                )
+                return False
+            if slot is not None:
+                slot.held = True
+            note_held("postponed" if decision.action == "postpone" else "withheld")
+            if decision.action == "withhold" and valid_qid:
+                if self._withheld_this_run is None:
+                    self._withheld_this_run = []
+                self._withheld_this_run.append((qid, now_utc))
+            return True
+        return False
+
     def _create_unified_explanation(
         self,
         question: MetaculusQuestion,
@@ -362,7 +501,7 @@ class MemberGuardMixin:
         final_cost: float,
         time_spent_in_minutes: float,
     ) -> str:
-        """Build the explanation text and save a redacted copy before forecast submission."""
+        """Build the explanation text, run the release decision, and save pending comment if not held."""
         explanation: str = super()._create_unified_explanation(  # type: ignore[misc]
             question,
             research_prediction_collections,
@@ -370,8 +509,12 @@ class MemberGuardMixin:
             final_cost,
             time_spent_in_minutes,
         )
+        held = False
+        if self._withholding_enabled and not isinstance(question, ConditionalQuestion):
+            held = self._apply_release_decision(question)
         if (
-            self.publish_reports_to_metaculus  # type: ignore[attr-defined]
+            not held
+            and self.publish_reports_to_metaculus  # type: ignore[attr-defined]
             and self._pending_comments is not None
             and isinstance(question.id_of_question, int)
             and not isinstance(question.id_of_question, bool)
@@ -458,11 +601,14 @@ class MemberGuardMixin:
                     f"refusing to publish while minibench_allowed is false"
                 )
 
-        with question_scope(
-            deadline,
-            self._max_calls_per_question,
-            members_to_stop_rounds=self._members_to_stop_rounds,
-            clock=self._get_clock(),
+        with (
+            question_scope(
+                deadline,
+                self._max_calls_per_question,
+                members_to_stop_rounds=self._members_to_stop_rounds,
+                clock=self._get_clock(),
+            ),
+            release_scope(),
         ):
             return await super()._run_individual_question(question)  # type: ignore[misc]
 

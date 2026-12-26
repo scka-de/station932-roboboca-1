@@ -8,6 +8,7 @@ redaction, and never claims a call without a cost report was free.
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -267,6 +268,53 @@ def _fmt_pct_short(prob: float) -> str:
     return f"{prob * 100.0:.1f}".rstrip("0").rstrip(".")
 
 
+def _fmt_points(distance: float) -> str:
+    pts = float(distance) * 100.0
+    if round(pts) == 20:
+        return f"{pts:.1f}"
+    return str(round(pts))
+
+
+def _format_distance_price(ev: Mapping[str, Any]) -> str:
+    dist = ev.get("distance")
+    price = ev.get("price")
+    if (
+        isinstance(dist, (int, float))
+        and not isinstance(dist, bool)
+        and math.isfinite(dist)
+        and isinstance(price, (int, float))
+        and not isinstance(price, bool)
+        and math.isfinite(price)
+    ):
+        return f"{_fmt_points(float(dist))} points from a price of {_fmt_pct_short(float(price))}%"
+    return "far from a price"
+
+
+def _format_release_text(ev: Mapping[str, Any]) -> str | None:
+    """Format one `release_decision` payload into the plain-English `Decision` row, or None."""
+    action = ev.get("action")
+    reason = ev.get("reason")
+    publish = ev.get("publish")
+
+    if publish is False and action in ("postpone", "withhold"):
+        return f"would not be sent: {_format_distance_price(ev)}"
+    if action == "postpone":
+        return f"not sent: {_format_distance_price(ev)}; one more try follows"
+    if action == "withhold":
+        if ev.get("try") == 2:
+            return f"not sent: still {_format_distance_price(ev)}; final"
+        return f"not sent: {_format_distance_price(ev)}, no time for another try; final"
+    if reason == "limit_reached":
+        return f"{_format_distance_price(ev)}, but too many were withheld today"
+    if reason == "price_dropped":
+        return "the agent dropped the price it was far from"
+    if reason == "price_lost":
+        return "no price in the second try"
+    if reason in ("not_judged", "error"):
+        return "could not be judged"
+    return None
+
+
 def _format_confidence_text(ev: Mapping[str, Any]) -> str:
     """Format one `forecast_confidence` payload into the plain-English `Confidence` row."""
     reason = ev.get("reason")
@@ -320,8 +368,9 @@ def describe_checks(
     record: ForecastRecord,
     agent_events: Sequence[Mapping[str, Any]],
     confidence_events: Sequence[Mapping[str, Any]] = (),
+    release_events: Sequence[Mapping[str, Any]] = (),
 ) -> list[str]:
-    """Return lines saying how far to trust one forecast: sources, confidence, model, calls, time, cost, problems."""
+    """Return lines saying how far to trust one forecast: sources, confidence, decision, model, calls, time, cost, problems."""
     lines: list[str] = ["CHECKS"]
 
     if agent_events:
@@ -337,6 +386,11 @@ def describe_checks(
 
     for cev in confidence_events:
         lines.append(_row("Confidence", _format_confidence_text(cev)))
+
+    for rev in release_events:
+        decision_text = _format_release_text(rev)
+        if decision_text is not None:
+            lines.append(_row("Decision", decision_text))
 
     lines.append(_row("Model", _format_models(record)))
 

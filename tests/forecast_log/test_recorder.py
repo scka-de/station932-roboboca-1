@@ -1211,6 +1211,42 @@ class TestLoggingFaultTolerance(_IsolatedTestCase):
         assert rec.llm_calls is not None
         self.assertEqual(rec.llm_calls[1].reasoning_tokens, 12)
 
+    def test_record_event_return_value_and_note_held_validation(self) -> None:
+        from forecast_log import note_held, record_event
+
+        # Outside scope: record_event returns False; note_held validates value even outside scope
+        self.assertFalse(record_event("release_decision", {"publish": True}))
+        with self.assertRaises(ValueError):
+            note_held("invalid_status")
+        note_held("postponed")  # no-op outside scope
+
+        write_results: list[bool] = []
+
+        class EventCheckBot(LoggedTemplateBot):
+            async def _run_forecast_on_binary(
+                self, question: BinaryQuestion, research: str
+            ) -> ReasonedPrediction[float]:
+                write_results.append(record_event("custom_ok", {"k": 1}))
+                with patch.object(self.store_ref, "append_event", side_effect=OSError("disk full")):
+                    write_results.append(record_event("custom_fail", {"k": 2}))
+                return ReasonedPrediction(prediction_value=0.5, reasoning="ok")
+
+        bot = EventCheckBot(
+            research_reports_per_question=1,
+            predictions_per_research_report=1,
+            publish_reports_to_metaculus=False,
+            enable_summarize_research=False,
+            llms=self._make_llms(),
+            metaculus_client=self._make_client(),
+        )
+        bot.store_ref = self.store  # type: ignore[attr-defined]
+        bot.enable_forecast_log(self.store, variant="variant-a", run_label="test")
+        with self.assertLogs("forecast_log.recorder", level=logging.ERROR):
+            asyncio.run(bot.forecast_questions([_make_binary_question(621, 721)]))
+
+        self.assertEqual(write_results, [True, False])
+        self.assertGreaterEqual(bot.log_failures, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

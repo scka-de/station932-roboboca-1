@@ -13,6 +13,7 @@ from datetime import UTC, datetime, timedelta
 
 from evaluation.records import parse_utc_datetime
 from forecast_log.records import LogEvent
+from forecast_log.releases import ReleaseHistory
 
 _ATTEMPT_WINDOW = timedelta(hours=24)
 _COOLDOWN_AFTER_ATTEMPTS = 6
@@ -78,15 +79,23 @@ def queue_rank(
     *,
     now: datetime,
     cool_down: bool = True,
+    history: ReleaseHistory | None = None,
 ) -> int | None:
     """Return the priority rank for `question_id` (lower goes first), or None to defer.
 
-    Unattempted questions have rank 0; attempted questions have rank equal to
-    their recent attempt count. When `cool_down` is True, once a question
-    reaches 6 attempts it returns None until at least 2 hours have passed since
-    its last attempt; when False, it returns the attempt count without deferring.
+    Withheld questions in `history` return None. Postponed questions with no
+    attempt strictly after their postponement time return -1 so they run first
+    in the next cycle. Otherwise, unattempted questions have rank 0 and
+    attempted questions have rank equal to their recent attempt count (with a
+    2-hour cooldown after 6 attempts when `cool_down` is True).
     """
     info = attempts.get(question_id)
+    if history is not None:
+        if question_id in history.withheld:
+            return None
+        postponed = history.postponed.get(question_id)
+        if postponed is not None and (info is None or _to_utc(info.last) <= _to_utc(postponed.at)):
+            return -1
     if info is None:
         return 0
     if cool_down:

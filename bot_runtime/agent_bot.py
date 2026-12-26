@@ -46,6 +46,7 @@ from bot_runtime.bot import (
     _bot_runtime_sources,
 )
 from bot_runtime.profiles import Profile, required_members
+from bot_runtime.release import ReleaseFacts, note_release_facts
 from bot_runtime.resilient_llm import (
     ModelPool,
     ResilientLlm,
@@ -232,6 +233,7 @@ class AgentForecaster(ForecastBot):
     _second_opinion_link: ModelLink | None = None
     _agent_forecast_temperature: float = 0.3
     _agent_early_answer: bool = False
+    _agent_low_confidence: str = "publish"
 
     def configure_agent(
         self,
@@ -245,8 +247,9 @@ class AgentForecaster(ForecastBot):
         second_opinion_link: ModelLink | None = None,
         forecast_temperature: float = 0.3,
         early_answer: bool = False,
+        low_confidence: str = "publish",
     ) -> None:
-        """Attach toolbox factory, prompt texts, limits, tools, method, early answer, and optional second opinion."""
+        """Attach toolbox factory, prompt texts, limits, tools, method, early answer, low confidence, and optional second opinion."""
         self._make_toolbox = make_toolbox
         self._agent_texts = texts
         self._agent_limits = limits
@@ -256,6 +259,7 @@ class AgentForecaster(ForecastBot):
         self._second_opinion_link = second_opinion_link
         self._agent_forecast_temperature = forecast_temperature
         self._agent_early_answer = early_answer
+        self._agent_low_confidence = low_confidence
 
     async def run_research(self, question: MetaculusQuestion) -> str:
         """Return an empty string because the agent gathers evidence via tools."""
@@ -339,7 +343,8 @@ class AgentForecaster(ForecastBot):
         prediction_value: Any = run.answer.prediction
         reasoning = run.answer.reasoning
         has_second = self._second_opinion_llm is not None and self._second_opinion_link is not None
-        if by_class or has_second or run.early:
+        withhold_on = self._agent_low_confidence == "withhold"
+        if by_class or has_second or run.early or withhold_on:
             try:
                 opinion: SecondOpinion | None = None
                 combined: str | None = None
@@ -412,6 +417,29 @@ class AgentForecaster(ForecastBot):
                     price_asked=by_class,
                 )
                 _record("forecast_confidence", conf_payload)
+                if (
+                    withhold_on
+                    and isinstance(question.id_of_question, int)
+                    and not isinstance(question.id_of_question, bool)
+                ):
+                    first_info = conf_payload.get("first")
+                    dropped_price = (
+                        first_info.get("price")
+                        if conf_payload.get("step_result") == "withdrew"
+                        and isinstance(first_info, Mapping)
+                        else None
+                    )
+                    note_release_facts(
+                        ReleaseFacts(
+                            question_id=question.id_of_question,
+                            agent_run=agent_run_id,
+                            final=conf_payload.get("final"),
+                            price=conf_payload.get("price"),
+                            price_age_days=conf_payload.get("price_age_days"),
+                            dropped_price=dropped_price,
+                            problem=None,
+                        )
+                    )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - never lose a forecast due to confidence/second opinion
@@ -451,6 +479,26 @@ class AgentForecaster(ForecastBot):
                         **({"early": True} if run.early else {}),
                     },
                 )
+                if (
+                    withhold_on
+                    and isinstance(question.id_of_question, int)
+                    and not isinstance(question.id_of_question, bool)
+                ):
+                    note_release_facts(
+                        ReleaseFacts(
+                            question_id=question.id_of_question,
+                            agent_run=agent_run_id,
+                            final=(
+                                float(run.answer.prediction)
+                                if isinstance(question, BinaryQuestion)
+                                else None
+                            ),
+                            price=None,
+                            price_age_days=None,
+                            dropped_price=None,
+                            problem="confidence_error",
+                        )
+                    )
 
         credits: list[str] = []
         fred_ok = any(
@@ -526,6 +574,8 @@ class AgentBot(QuestionGuardMixin, ForecastLogMixin, MemberGuardMixin, AgentFore
             }
         if self._agent_early_answer:
             config["early_answer"] = True
+        if self._agent_low_confidence != "publish":
+            config["low_confidence"] = self._agent_low_confidence
         return config
 
 
@@ -673,7 +723,10 @@ def build_agent_bot(
         second_opinion_link=profile.second_opinion,
         forecast_temperature=profile.forecast_temperature,
         early_answer=profile.early_answer,
+        low_confidence=profile.low_confidence,
     )
+    if profile.low_confidence == "withhold":
+        bot.enable_withholding()
     bot.run_metadata = dict(run_metadata)
     bot.enable_forecast_log(
         store,

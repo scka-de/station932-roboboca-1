@@ -204,7 +204,7 @@ class TestProfiles(unittest.TestCase):
 
     def test_shipped_profiles_load_and_check_runnable(self) -> None:
         book = load_profiles(REAL_PROFILES_PATH)
-        self.assertEqual(len(book.profiles), 18)
+        self.assertEqual(len(book.profiles), 19)
         runnable = [
             name for name in book.profiles if not check_runnable(book, name, self.fake_keys)
         ]
@@ -227,6 +227,7 @@ class TestProfiles(unittest.TestCase):
                 "agent-nemotron-second",
                 "agent-free-early",
                 "agent-nemotron-early",
+                "agent-free-careful",
             },
         )
 
@@ -819,6 +820,96 @@ max_context_chars = 36000
         )
         self.assertFalse(ok_false.profiles["ag"].early_answer)
         self.assertNotIn("early_answer", strategy_identity(ok_false.profiles["ag"]))
+
+    def test_r8_r9_low_confidence_option_profile_and_existing_hashes(self) -> None:
+        real_book = load_profiles(REAL_PROFILES_PATH)
+        self.assertEqual(real_book.default_profile, "baseline-noresearch")
+
+        # R9: existing profiles do not carry low_confidence in identity/metadata
+        for name, prof in real_book.profiles.items():
+            if name == "agent-free-careful":
+                continue
+            self.assertEqual(prof.low_confidence, "publish", name)
+            self.assertNotIn("low_confidence", strategy_identity(prof), name)
+            self.assertNotIn("low_confidence", run_metadata(real_book, prof)["identity"], name)
+
+        # New profile copies agent-free-methods plus low_confidence = "withhold"
+        careful = real_book.profiles["agent-free-careful"]
+        parent = real_book.profiles["agent-free-methods"]
+        self.assertEqual(
+            careful.description,
+            "agent-free-methods that tries again, then withholds, when far from a price. Dry run only.",
+        )
+        self.assertEqual(careful.forecast, parent.forecast)
+        self.assertEqual(careful.tools, parent.tools)
+        self.assertEqual(careful.limits, parent.limits)
+        self.assertEqual(careful.method, "by_class")
+        self.assertEqual(careful.low_confidence, "withhold")
+        self.assertEqual(strategy_identity(careful).get("low_confidence"), "withhold")
+        self.assertEqual(
+            run_metadata(real_book, careful)["identity"].get("low_confidence"), "withhold"
+        )
+        self.assertNotEqual(
+            short_hash(strategy_identity(careful)),
+            short_hash(strategy_identity(parent)),
+        )
+
+        # R8: each invalid combination raises ProfileError with one clear problem
+        agent_by_class = (
+            BASE_TOML
+            + """
+[profiles.ag]
+description = "Agent"
+engine = "agent"
+forecast = ["m1"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+method = "by_class"
+"""
+        )
+        r8_cases = [
+            (
+                "playbook",
+                agent_by_class.replace('method = "by_class"', 'method = "playbook"')
+                + 'low_confidence = "withhold"\n',
+            ),
+            (
+                "members_3",
+                agent_by_class.replace("members = 1", "members = 3")
+                + 'low_confidence = "withhold"\n',
+            ),
+            (
+                "template",
+                BASE_TOML + 'low_confidence = "withhold"\n',
+            ),
+            (
+                "early_answer",
+                agent_by_class + 'early_answer = true\nlow_confidence = "withhold"\n',
+            ),
+            (
+                "maybe",
+                agent_by_class + 'low_confidence = "maybe"\n',
+            ),
+        ]
+        for label, toml_text in r8_cases:
+            with self.subTest(case=label), self.assertRaises(ProfileError) as ctx:
+                load_profiles(self._write_toml(toml_text, f"lc_bad_{label}.toml"))
+            self.assertEqual(len(ctx.exception.problems), 1, ctx.exception.problems)
+            self.assertIn("low_confidence", ctx.exception.problems[0])
+
+        # Explicit low_confidence = "publish" is accepted and omitted from identity
+        ok_pub = load_profiles(
+            self._write_toml(agent_by_class + 'low_confidence = "publish"\n', "lc_pub.toml")
+        )
+        self.assertEqual(ok_pub.profiles["ag"].low_confidence, "publish")
+        self.assertNotIn("low_confidence", strategy_identity(ok_pub.profiles["ag"]))
 
 
 if __name__ == "__main__":

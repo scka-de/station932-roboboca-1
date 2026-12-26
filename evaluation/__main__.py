@@ -30,6 +30,7 @@ from evaluation.operations import pair_report, profile_report
 from evaluation.records import ResolutionRecord, parse_utc_datetime
 from evaluation.report import score_report
 from evaluation.resolutions import fetch_resolutions, load_latest
+from forecast_log.releases import read_release_history
 from forecast_log.store import ForecastLogStore, ReadResult, append_jsonl, read_jsonl, redact
 
 DEFAULT_LOG_DIR = Path("benchmarks/forecast_log")
@@ -81,6 +82,7 @@ def _build_parser() -> argparse.ArgumentParser:
     cov_p.add_argument("--since", type=str, required=True)
     cov_p.add_argument("--tournament", type=str, default="bot-testing-area")
     cov_p.add_argument("--known", type=Path, default=None)
+    cov_p.add_argument("--log-dir", type=Path, default=None)
 
     agents_p = subparsers.add_parser("agents", help="Summarize paired agent dry runs")
     agents_p.add_argument("--dir", type=Path, default=DEFAULT_DRY_RUNS_DIR)
@@ -252,6 +254,13 @@ def _run_coverage(args: argparse.Namespace) -> int:
         if args.known is not None:
             known_ids = read_known_questions(args.known)
 
+        withheld_ids: set[int] = set()
+        if args.log_dir is not None:
+            store = ForecastLogStore(args.log_dir)
+            events_res = store.read_events()
+            _warn_read_issues(store.events_path, events_res)
+            withheld_ids = set(read_release_history(events_res.records).withheld.keys())
+
         dotenv.load_dotenv()
         token = os.environ.get("METACULUS_TOKEN", "").strip()
         if not token:
@@ -259,7 +268,13 @@ def _run_coverage(args: argparse.Namespace) -> int:
             return 2
 
         states = fetch_states(args.tournament, token=token)
-        report = check_coverage(states, now=datetime.now(UTC), since=since_dt, known=known_ids)
+        report = check_coverage(
+            states,
+            now=datetime.now(UTC),
+            since=since_dt,
+            known=known_ids,
+            withheld=withheld_ids,
+        )
         print(format_coverage(report))
         return 0 if report.ok else 1
     except CoverageError as exc:
