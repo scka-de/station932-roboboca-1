@@ -1200,6 +1200,339 @@ class TestRoboBotRobustness(_IsolatedBotTest):
         self.assertEqual(len(reports), 1)
         self.assertEqual(seen, [(True, None), (False, "from-first-try")])
 
+    def test_g1_to_g7_tournament_labels_and_publish_guard(self) -> None:
+        from bot_runtime.bot import tournament_labels
+        from bot_runtime.posting import PendingComments
+
+        def _ok_acompletion(prob: float, *, reasoning: str = "Reasoned") -> Any:
+            async def _fn(*, model: str, messages: list[dict[str, str]], **kwargs: Any) -> Any:
+                if "data analyst" in messages[0]["content"]:
+                    return _make_response(f'{{"prediction_in_decimal": {prob}}}', model=model)
+                return _make_response(f"{reasoning}\nProbability: {int(prob * 100)}%", model=model)
+
+            return _fn
+
+        def _q(
+            qid: int,
+            *,
+            slugs: list[str] | None = None,
+            api_json: dict[str, Any] | None = None,
+            replace_api: bool = False,
+        ) -> BinaryQuestion:
+            q = _make_binary(qid, qid + 1000)
+            q.tournament_slugs = list(slugs) if slugs is not None else []
+            if replace_api:
+                q.api_json = dict(api_json or {})
+                q.api_json.setdefault("question", {"id": qid, "my_forecasts": {"history": []}})
+            elif api_json is not None:
+                q.api_json = {**q.api_json, **api_json}
+            return q
+
+        def _try_publish(
+            q: BinaryQuestion,
+            *,
+            configure: tuple[list[str], bool] | None,
+        ) -> bool:
+            bot, _ = self._make_bot(publish=True, predictions_per_question=1)
+            if configure is not None:
+                bot.configure_publishing(
+                    tournaments=configure[0],
+                    minibench_allowed=configure[1],
+                    pending=PendingComments(self.store.root),
+                )
+            with (
+                patch(
+                    "forecasting_tools.ai_models.general_llm.acompletion",
+                    side_effect=_ok_acompletion(0.45),
+                ),
+                patch("requests.post", return_value=_fake_http(200)),
+            ):
+                res = asyncio.run(bot.forecast_questions([q], return_exceptions=True))
+            return not isinstance(res[0], BaseException)
+
+        # G1: spring-futureeval-2027 allowed when configured
+        q_g1 = _q(
+            801,
+            slugs=["spring-futureeval-2027"],
+            api_json={"projects": {"tournament": [{"slug": "spring-futureeval-2027"}]}},
+        )
+        self.assertTrue(_try_publish(q_g1, configure=(["spring-futureeval-2027"], False)))
+
+        # G2: spring + hidden minibench series -> refused when switch off, allowed when on
+        q_g2 = _q(
+            802,
+            slugs=["spring-futureeval-2027"],
+            api_json={
+                "projects": {
+                    "tournament": [{"slug": "spring-futureeval-2027"}],
+                    "question_series": [{"slug": "minibench"}],
+                }
+            },
+        )
+        self.assertFalse(_try_publish(q_g2, configure=(["spring-futureeval-2027"], False)))
+        self.assertTrue(_try_publish(q_g2, configure=(["spring-futureeval-2027"], True)))
+
+        # G3: minibench in default_project or unknown key 'leagues' -> refused both
+        q_g3a = _q(
+            803,
+            slugs=["spring-futureeval-2027"],
+            api_json={
+                "projects": {
+                    "tournament": [{"slug": "spring-futureeval-2027"}],
+                    "default_project": {"slug": "minibench"},
+                }
+            },
+        )
+        q_g3b = _q(
+            804,
+            slugs=["spring-futureeval-2027"],
+            api_json={
+                "projects": {
+                    "tournament": [{"slug": "spring-futureeval-2027"}],
+                    "leagues": [{"slug": "minibench"}],
+                }
+            },
+        )
+        self.assertFalse(_try_publish(q_g3a, configure=(["spring-futureeval-2027"], False)))
+        self.assertFalse(_try_publish(q_g3b, configure=(["spring-futureeval-2027"], False)))
+
+        # G4: no configure_publishing -> default is testing area -> season question refused
+        self.assertFalse(_try_publish(q_g1, configure=None))
+
+        # G5: empty api_json, tournament_slugs=["bot-testing-area"], default list -> allowed
+        q_g5 = _q(805, slugs=["bot-testing-area"], api_json={}, replace_api=True)
+        labels5, readable5 = tournament_labels(q_g5)
+        self.assertEqual(labels5, frozenset({"bot-testing-area"}))
+        self.assertFalse(readable5)
+        self.assertTrue(_try_publish(q_g5, configure=None))
+
+        # G6: season in list, switch off, unreadable projects -> refused all three
+        for idx, bad_api in enumerate(
+            (
+                {},
+                {"projects": {"question_series": "x"}},
+                {"projects": {"tournament": [{"name": "missing slug"}]}},
+            )
+        ):
+            q_bad = _q(
+                810 + idx, slugs=["spring-futureeval-2027"], api_json=bad_api, replace_api=True
+            )
+            self.assertFalse(
+                _try_publish(q_bad, configure=(["spring-futureeval-2027"], False)),
+                msg=f"G6 case {idx}",
+            )
+
+        # G7: minibench label, switch on, but minibench not in allowed list -> refused
+        q_g7 = _q(
+            820,
+            slugs=["minibench"],
+            api_json={"projects": {"question_series": [{"slug": "minibench"}]}},
+        )
+        self.assertFalse(_try_publish(q_g7, configure=(["spring-futureeval-2027"], True)))
+
+    def test_p1_to_p5_pending_comments_real_build_bot_both_engines(self) -> None:
+        import os
+
+        import requests as _requests
+
+        from agent.answer import Answer
+        from agent.confidence import PriceCheck
+        from agent.loop import AgentRun, AnswerContext
+        from agent.tools import ToolUsage
+        from bot_runtime.bot import build_bot
+        from bot_runtime.posting import PendingComments
+        from bot_runtime.profiles import load_profiles, run_metadata
+        from run_bot import DEFAULT_PROFILES_PATH
+
+        book = load_profiles(DEFAULT_PROFILES_PATH)
+        secret = "tok-super-secret-pending-123"
+
+        def _ok_acompletion(prob: float, *, reasoning: str = "Reasoned") -> Any:
+            async def _fn(*, model: str, messages: list[dict[str, str]], **kwargs: Any) -> Any:
+                if "data analyst" in messages[0]["content"]:
+                    return _make_response(f'{{"prediction_in_decimal": {prob}}}', model=model)
+                return _make_response(f"{reasoning}\nProbability: {int(prob * 100)}%", model=model)
+
+            return _fn
+
+        fake_env = {
+            "METACULUS_TOKEN": secret,
+            "GEMINI_API_KEY": "g-key",
+            "OPENROUTER_API_KEY": "or-key",
+            "FRED_API_KEY": "f-key",
+            "TAVILY_API_KEY": "t-key",
+        }
+
+        async def _fake_run_agent(*args: Any, **kwargs: Any) -> AgentRun:
+            return AgentRun(
+                answer=Answer(
+                    prediction=0.45,
+                    reasoning=f"Evidence notes with secret {secret} and enough length for reasoning.",
+                ),
+                usage=ToolUsage(
+                    searches=1,
+                    pages=0,
+                    searches_left=3,
+                    pages_left=6,
+                    outcomes={},
+                    evidence=True,
+                    lookups_tried=1,
+                    lookups_useful=1,
+                ),
+                hosts=(),
+                notes=(),
+                context=AnswerContext(
+                    class_name=None,
+                    class_raw=None,
+                    start=None,
+                    check=PriceCheck(price=None, age_days=None, refused="no_start"),
+                    value=0.45,
+                ),
+                first_context=None,
+            )
+
+        def _make_real_bot(profile_name: str, *, publish: bool, root: Path) -> Any:
+            prof = book.profiles[profile_name]
+            store = ForecastLogStore(root)
+            fc = FakeClock()
+            fast_pool = ModelPool(clock=fc.now, sleep=fc.sleep)
+            with patch("bot_runtime.bot.ModelPool", return_value=fast_pool):
+                bot = build_bot(
+                    profile=prof,
+                    run_metadata=run_metadata(book, prof),
+                    publish=publish,
+                    reforecast=True,
+                    max_questions=None,
+                    store=store,
+                    run_label="test_questions",
+                )
+            bot.metaculus_client.sleep_time_between_requests_min = 0.0
+            bot.metaculus_client.sleep_jitter_seconds = 0.0
+            if publish:
+                bot.configure_publishing(
+                    tournaments=["bot-testing-area"],
+                    minibench_allowed=False,
+                    pending=PendingComments(root),
+                )
+            return bot
+
+        for profile_name in ("baseline-noresearch", "agent-free"):
+            with self.subTest(profile=profile_name):
+                # P1: comment fails -> pending file kept with redacted text, error raised
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    with patch.dict(os.environ, fake_env, clear=False):
+                        bot = _make_real_bot(profile_name, publish=True, root=root)
+                        q = _make_binary(701, 1701)
+
+                        def _fail_comment(url: str, *a: Any, **kw: Any) -> Any:
+                            if "/comments/create/" in url:
+                                return _fake_http(500)
+                            return _fake_http(200)
+
+                        with (
+                            patch(
+                                "forecasting_tools.ai_models.general_llm.acompletion",
+                                side_effect=_ok_acompletion(0.45, reasoning=f"Leak {secret}"),
+                            ),
+                            patch("bot_runtime.agent_bot.run_agent", side_effect=_fake_run_agent),
+                            patch(
+                                "forecasting_tools.helpers.metaculus_client.requests.post",
+                                side_effect=_fail_comment,
+                            ),
+                            patch("time.sleep", return_value=None),
+                        ):
+                            res = asyncio.run(bot.forecast_questions([q], return_exceptions=True))
+                    self.assertIsInstance(res[0], BaseException)
+                    saved_list, bad = PendingComments(root).read()
+                    self.assertEqual(bad, [])
+                    self.assertEqual(len(saved_list), 1)
+                    self.assertEqual(saved_list[0].question_id, 701)
+                    self.assertNotIn(secret, saved_list[0].text)
+
+                # P2: forecast post raises ConnectionError -> pending file exists
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    with patch.dict(os.environ, fake_env, clear=False):
+                        bot = _make_real_bot(profile_name, publish=True, root=root)
+                        q = _make_binary(702, 1702)
+                        with (
+                            patch(
+                                "forecasting_tools.ai_models.general_llm.acompletion",
+                                side_effect=_ok_acompletion(0.45),
+                            ),
+                            patch("bot_runtime.agent_bot.run_agent", side_effect=_fake_run_agent),
+                            patch(
+                                "forecasting_tools.helpers.metaculus_client.requests.post",
+                                side_effect=_requests.ConnectionError("lost reply"),
+                            ),
+                            patch("time.sleep", return_value=None),
+                        ):
+                            res = asyncio.run(bot.forecast_questions([q], return_exceptions=True))
+                    self.assertIsInstance(res[0], BaseException)
+                    saved_list, _ = PendingComments(root).read()
+                    self.assertEqual([c.question_id for c in saved_list], [702])
+
+                # P3: all works -> no pending file left
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    with patch.dict(os.environ, fake_env, clear=False):
+                        bot = _make_real_bot(profile_name, publish=True, root=root)
+                        q = _make_binary(703, 1703)
+                        with (
+                            patch(
+                                "forecasting_tools.ai_models.general_llm.acompletion",
+                                side_effect=_ok_acompletion(0.45),
+                            ),
+                            patch("bot_runtime.agent_bot.run_agent", side_effect=_fake_run_agent),
+                            patch(
+                                "forecasting_tools.helpers.metaculus_client.requests.post",
+                                return_value=_fake_http(200),
+                            ),
+                        ):
+                            res = asyncio.run(bot.forecast_questions([q], return_exceptions=True))
+                    self.assertFalse(isinstance(res[0], BaseException), res[0])
+                    self.assertEqual(PendingComments(root).read(), ([], []))
+
+                # P4: saving raises OSError -> forecast and comment are still sent
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    with patch.dict(os.environ, fake_env, clear=False):
+                        bot = _make_real_bot(profile_name, publish=True, root=root)
+                        q = _make_binary(704, 1704)
+                        with (
+                            patch(
+                                "forecasting_tools.ai_models.general_llm.acompletion",
+                                side_effect=_ok_acompletion(0.45),
+                            ),
+                            patch("bot_runtime.agent_bot.run_agent", side_effect=_fake_run_agent),
+                            patch.object(PendingComments, "save", side_effect=OSError("disk full")),
+                            patch(
+                                "forecasting_tools.helpers.metaculus_client.requests.post",
+                                return_value=_fake_http(200),
+                            ) as post_mock,
+                        ):
+                            res = asyncio.run(bot.forecast_questions([q], return_exceptions=True))
+                    self.assertFalse(isinstance(res[0], BaseException), res[0])
+                    self.assertEqual(post_mock.call_count, 2)
+
+                # P5: dry run -> no pending file
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    with patch.dict(os.environ, fake_env, clear=False):
+                        bot = _make_real_bot(profile_name, publish=False, root=root)
+                        q = _make_binary(705, 1705)
+                        with (
+                            patch(
+                                "forecasting_tools.ai_models.general_llm.acompletion",
+                                side_effect=_ok_acompletion(0.45),
+                            ),
+                            patch("bot_runtime.agent_bot.run_agent", side_effect=_fake_run_agent),
+                        ):
+                            res = asyncio.run(bot.forecast_questions([q], return_exceptions=True))
+                    self.assertFalse(isinstance(res[0], BaseException), res[0])
+                    self.assertFalse((root / "pending_comments").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

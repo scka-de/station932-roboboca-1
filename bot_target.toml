@@ -1,0 +1,3 @@
+# Where the unattended bot may publish. Only the owner changes this file.
+tournaments = ["bot-testing-area"]
+minibench_allowed = false   # only the first MiniBench entry counts for the credit bonus

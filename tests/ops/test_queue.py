@@ -51,6 +51,11 @@ class TestQueue(unittest.TestCase):
         self.assertIsNone(queue_rank(2, attempts, now=now))
         self.assertEqual(queue_rank(3, attempts, now=now), 6)
 
+        # Q1: 6 attempts 10 minutes ago -> None with cool_down=True, 6 with cool_down=False
+        recent = {4: Attempts(count=6, last=now - timedelta(minutes=10))}
+        self.assertIsNone(queue_rank(4, recent, now=now, cool_down=True))
+        self.assertEqual(queue_rank(4, recent, now=now, cool_down=False), 6)
+
 
 if __name__ == "__main__":
     unittest.main()

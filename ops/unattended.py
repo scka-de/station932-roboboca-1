@@ -24,8 +24,9 @@ from pathlib import Path
 import dotenv
 import requests
 
-from bot_runtime.settings import ALLOWED_TOURNAMENT_SLUG
+from bot_runtime.posting import PendingComments
 from evaluation.coverage import (
+    NoPosts,
     QuestionState,
     check_coverage,
     fetch_states,
@@ -34,6 +35,14 @@ from evaluation.coverage import (
 )
 from evaluation.records import parse_utc_datetime
 from forecast_log.store import ForecastLogStore, redact
+from ops.target import (
+    DEFAULT_TARGET_PATH,
+    Target,
+    TargetCheck,
+    TargetError,
+    check_target,
+    load_target,
+)
 
 _HEARTBEAT_CYCLE_ENV = "HEARTBEAT_CYCLE_SECRET"
 _HEARTBEAT_COVERAGE_ENV = "HEARTBEAT_COVERAGE_SECRET"
@@ -262,13 +271,17 @@ def run_cycle(
     environ: Mapping[str, str],
     now: Callable[[], datetime],
     run_bot: Callable[[Sequence[str], Path, Mapping[str, str]], int | None],
-    fetch: Callable[[], Sequence[QuestionState]],
+    load: Callable[[], Target],
+    check: Callable[[Target], TargetCheck],
+    fetch: Callable[[str], Sequence[QuestionState]],
     signal: Callable[[str], bool],
     echo: Callable[[str], None] = print,
 ) -> int:
-    """One cycle: check, run, check, save, signal. Returns the exit code."""
+    """One cycle: target check, run bot, coverage across tournaments, save, signal. Returns exit code."""
     step = "init"
     tmp_dir: Path | None = None
+    cycle_start: datetime | None = None
+    saved_log = False
     try:
         log_repo = Path(log_repo)
         cycle_start = _to_utc(now())
@@ -293,7 +306,24 @@ def run_cycle(
             except (OSError, ValueError):
                 since_dt = None
 
-        # 2. Check STOPPED, rehearse git push, and run the bot.
+        # 2. Load and check bot_target.toml.
+        step = "target"
+        target: Target | None = None
+        target_check = TargetCheck(problems=(), notes=(), not_started=frozenset())
+        target_error: str | None = None
+        urgent_causes: list[str] = []
+
+        try:
+            target = load()
+        except TargetError as exc:
+            target_error = str(exc)
+            urgent_causes.append(f"invalid target file: {target_error}")
+        else:
+            target_check = check(target)
+            for prob in target_check.problems:
+                urgent_causes.append(prob)
+
+        # 3. Check STOPPED, rehearse git push, and run the bot (only if target is valid).
         step = "bot"
         stopped_existed = stopped_path.exists()
         access_failed = False
@@ -301,7 +331,9 @@ def run_cycle(
         bot_ran = False
         raw_output_path: Path | None = None
 
-        if stopped_existed:
+        if target is None:
+            bot_status = "not started"
+        elif stopped_existed:
             bot_status = "stopped"
         else:
             if not _rehearse_push(log_repo, environ):
@@ -314,7 +346,7 @@ def run_cycle(
                     sys.executable,
                     str(code_dir / "run_bot.py"),
                     "--mode",
-                    "test_questions",
+                    "tournament",
                     "--publish",
                     "--limit",
                     str(limit),
@@ -325,7 +357,7 @@ def run_cycle(
                 bot_ran = True
                 bot_status = "timeout" if bot_rc is None else str(bot_rc)
 
-        # 3. Check for money_alarm and run_finished events written during this cycle.
+        # 4. Check for money_alarm, run_finished, and refused comments written during this cycle.
         step = "money_alarm"
         alarm_models, has_clean_finish = _read_cycle_events(forecast_log_dir, cycle_start)
         stopped_written_now = False
@@ -336,25 +368,72 @@ def run_cycle(
                 encoding="utf-8",
             )
             stopped_written_now = True
+        if alarm_models:
+            urgent_causes.append("money alarm: " + ", ".join(alarm_models))
 
-        # 4. Check tournament coverage.
+        refused_now = PendingComments(forecast_log_dir).refused_since(cycle_start)
+        if refused_now:
+            urgent_causes.append("comment refused in this cycle: " + ", ".join(refused_now))
+
+        # 5. Check coverage across every configured tournament.
         step = "coverage"
         coverage_status = "unknown"
         coverage_text = "coverage: unknown"
-        if since_dt is not None:
+        if target is not None and since_dt is not None:
             try:
                 known_ids = read_known_questions(known_path) if known_path.exists() else set()
-                states = fetch()
-                cov_report = check_coverage(
-                    states, now=_to_utc(now()), since=since_dt, known=known_ids
-                )
-                coverage_status = "ok" if cov_report.ok else "attention"
-                coverage_text = format_coverage(cov_report)
-            except Exception as exc:  # noqa: BLE001 - any coverage failure yields unknown
+            except Exception as exc:  # noqa: BLE001 - unreadable known file yields unknown
                 coverage_status = "unknown"
                 coverage_text = f"coverage: unknown ({type(exc).__name__})"
+            else:
+                combined_states: list[QuestionState] = []
+                seen_qids: set[int] = set()
+                per_tournament_lines: list[str] = []
+                any_unreadable_tournament = False
 
-        # 5. Write the redacted report into the private repository (nothing written after this).
+                for slug in target.tournaments:
+                    try:
+                        slug_states = list(fetch(slug))
+                    except NoPosts:
+                        if slug in target_check.not_started:
+                            per_tournament_lines.append(f"  {slug}: 0 posts (not started)")
+                            continue
+                        any_unreadable_tournament = True
+                        per_tournament_lines.append(f"  {slug}: error (NoPosts)")
+                        continue
+                    except Exception as exc:  # noqa: BLE001 - keep checking other tournaments
+                        any_unreadable_tournament = True
+                        per_tournament_lines.append(f"  {slug}: error ({type(exc).__name__})")
+                        continue
+
+                    post_count = len({s.post_id for s in slug_states})
+                    per_tournament_lines.append(f"  {slug}: {post_count} posts")
+                    for st in slug_states:
+                        if st.question_id not in seen_qids:
+                            seen_qids.add(st.question_id)
+                            combined_states.append(st)
+
+                cov_report = check_coverage(
+                    combined_states, now=_to_utc(now()), since=since_dt, known=known_ids
+                )
+                if cov_report.closing_soon:
+                    ids_str = ", ".join(str(q) for q in cov_report.closing_soon)
+                    urgent_causes.append(f"closing soon: {ids_str}")
+                if cov_report.missed:
+                    ids_str = ", ".join(str(q) for q in cov_report.missed)
+                    urgent_causes.append(f"missed: {ids_str}")
+
+                if any_unreadable_tournament:
+                    coverage_status = "unknown"
+                elif cov_report.ok:
+                    coverage_status = "ok"
+                else:
+                    coverage_status = "attention"
+
+                cov_parts = ["tournaments:", *per_tournament_lines, format_coverage(cov_report)]
+                coverage_text = "\n".join(cov_parts)
+
+        # 6. Write the redacted report into the private repository (nothing written after this).
         step = "report"
         raw_bot_text = ""
         if raw_output_path is not None and raw_output_path.exists():
@@ -362,48 +441,77 @@ def run_cycle(
 
         run_id_str = environ.get("GITHUB_RUN_ID", "local")
         commit_sha = _code_commit(code_dir, environ)
+
+        target_lines: list[str] = []
+        if target_error is not None:
+            target_lines.append(f"error: {target_error}")
+        elif target is not None:
+            target_lines.append(f"tournaments: {', '.join(target.tournaments)}")
+            target_lines.append(f"minibench_allowed: {target.minibench_allowed}")
+            for prob in target_check.problems:
+                target_lines.append(f"problem: {prob}")
+            for note in target_check.notes:
+                target_lines.append(f"note: {note}")
+
         report_parts = [
             f"github_run_id: {run_id_str}",
             f"code_commit: {commit_sha}",
             f"cycle_start: {cycle_start.isoformat()}",
             f"bot: {bot_status}",
             "",
-            "--- BOT OUTPUT ---",
-            raw_bot_text.rstrip(),
-            "",
-            "--- COVERAGE ---",
-            coverage_text,
-            "",
+            "--- TARGET ---",
+            *target_lines,
         ]
+        if urgent_causes:
+            report_parts.extend(["", "--- URGENT ---", *(f"- {cause}" for cause in urgent_causes)])
+        report_parts.extend(
+            [
+                "",
+                "--- BOT OUTPUT ---",
+                raw_bot_text.rstrip(),
+                "",
+                "--- COVERAGE ---",
+                coverage_text,
+                "",
+            ]
+        )
         redacted_report = redact("\n".join(report_parts), environ)
         report_path = _allocate_report_path(log_repo, cycle_start)
         report_path.write_text(redacted_report, encoding="utf-8")
 
-        # 6. Commit and push to the private repository.
+        # 7. Commit and push to the private repository.
         step = "save"
         if access_failed:
             log_status = "failed (access)"
         else:
             log_status = _save_log_repo(log_repo, cycle_start=cycle_start, environ=environ)
+        saved_log = True
 
-        # 7. Send Better Stack signals.
+        # 8. Send Better Stack signals.
         step = "signals"
-        cycle_due = log_status == "saved" and (
-            stopped_existed or (bot_ran and bot_rc in (0, 1) and has_clean_finish)
+        cycle_due = (
+            target is not None
+            and log_status == "saved"
+            and (stopped_existed or (bot_ran and bot_rc in (0, 1) and has_clean_finish))
         )
-        coverage_due = coverage_status == "ok" and not stopped_path.exists()
+        is_urgent = bool(urgent_causes)
+        coverage_ok_due = not is_urgent and coverage_status == "ok" and not stopped_path.exists()
 
         accepted_signals: list[str] = []
         if cycle_due:
             cycle_url = environ.get(_HEARTBEAT_CYCLE_ENV, "").strip()
             if cycle_url and signal(cycle_url):
                 accepted_signals.append("cycle")
-        if coverage_due:
-            cov_url = environ.get(_HEARTBEAT_COVERAGE_ENV, "").strip()
-            if cov_url and signal(cov_url):
+
+        cov_url = environ.get(_HEARTBEAT_COVERAGE_ENV, "").strip()
+        if cov_url:
+            if is_urgent:
+                if signal(cov_url.rstrip("/") + "/fail"):
+                    accepted_signals.append("coverage failed")
+            elif coverage_ok_due and signal(cov_url):
                 accepted_signals.append("coverage")
 
-        # 8. Print the single public summary line.
+        # 9. Print the single public summary line.
         step = "summary"
         signals_str = ", ".join(accepted_signals) if accepted_signals else "none"
         echo(
@@ -415,6 +523,13 @@ def run_cycle(
             return 1
         return 0
     except Exception as exc:  # noqa: BLE001 - never emit traceback or secrets on public stdout
+        if not saved_log:
+            with suppress(Exception):
+                _save_log_repo(
+                    Path(log_repo),
+                    cycle_start=cycle_start or datetime.now(UTC),
+                    environ=environ,
+                )
         echo(f"cycle failed: {step}, {type(exc).__name__}")
         return 1
     finally:
@@ -447,9 +562,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     dotenv.load_dotenv()
     environ = dict(os.environ)
 
-    def _fetch() -> list[QuestionState]:
+    def _load() -> Target:
+        return load_target(DEFAULT_TARGET_PATH)
+
+    def _check(target: Target) -> TargetCheck:
         token = environ.get("METACULUS_TOKEN", "").strip()
-        return fetch_states(ALLOWED_TOURNAMENT_SLUG, token=token)
+        return check_target(target, token=token, now=datetime.now(UTC))
+
+    def _fetch(slug: str) -> list[QuestionState]:
+        token = environ.get("METACULUS_TOKEN", "").strip()
+        return fetch_states(slug, token=token)
 
     return run_cycle(
         args.log_repo,
@@ -457,6 +579,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         environ=environ,
         now=lambda: datetime.now(UTC),
         run_bot=run_bot_process,
+        load=_load,
+        check=_check,
         fetch=_fetch,
         signal=send_signal,
     )

@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,6 +29,7 @@ from forecasting_tools.data_models.questions import (
     MetaculusQuestion,
 )
 
+from bot_runtime.posting import PendingComment, PendingComments
 from bot_runtime.profiles import Profile, required_members
 from bot_runtime.resilient_llm import (
     ModelPool,
@@ -69,6 +70,50 @@ logger = logging.getLogger(__name__)
 
 _MAX_UTC = datetime.max.replace(tzinfo=UTC)
 _in_member_guard: ContextVar[bool] = ContextVar("_in_member_guard", default=False)
+_REQUIRED_PROJECT_KEYS: tuple[str, ...] = ("tournament", "question_series", "default_project")
+
+
+def tournament_labels(question: MetaculusQuestion) -> tuple[frozenset[str], bool]:
+    """Return `(labels, readable)` from `tournament_slugs` and `api_json['projects']`.
+
+    Collects every slug in `question.tournament_slugs` and under any key of
+    `api_json['projects']` (each value being a dict or list of dicts). Marks
+    `readable=True` only when `projects` is a dict and every present entry under
+    `tournament`, `question_series`, and `default_project` has a text `slug`.
+    """
+    labels: set[str] = set()
+    for slug in question.tournament_slugs or ():
+        if isinstance(slug, str) and slug.strip():
+            labels.add(slug.strip())
+
+    api_json = getattr(question, "api_json", None)
+    projects = api_json.get("projects") if isinstance(api_json, Mapping) else None
+    if not isinstance(projects, Mapping):
+        return frozenset(labels), False
+
+    readable = True
+    for key, val in projects.items():
+        is_required = key in _REQUIRED_PROJECT_KEYS
+        if isinstance(val, Mapping):
+            raw_slug = val.get("slug")
+            if isinstance(raw_slug, str) and raw_slug.strip():
+                labels.add(raw_slug.strip())
+            elif is_required:
+                readable = False
+        elif isinstance(val, list):
+            for entry in val:
+                if isinstance(entry, Mapping):
+                    raw_slug = entry.get("slug")
+                    if isinstance(raw_slug, str) and raw_slug.strip():
+                        labels.add(raw_slug.strip())
+                    elif is_required:
+                        readable = False
+                elif is_required:
+                    readable = False
+        elif is_required:
+            readable = False
+
+    return frozenset(labels), readable
 
 
 class QuestionNotAttempted(RuntimeError):
@@ -110,8 +155,31 @@ class GuardedMetaculusClient(RecordingMetaculusClient):
     Acts as the final safety gate before posting to Metaculus. Reads the active
     question from `forecast_log.current_question()` (a `ContextVar`) and raises
     `InvalidForecast` if the target question does not match or the payload
-    fails structural validation.
+    fails structural validation. Deletes any saved pending comment file after
+    `post_question_comment` succeeds.
     """
+
+    pending_comments: PendingComments | None = None
+
+    def post_question_comment(
+        self,
+        post_id: int,
+        comment_text: str,
+        is_private: bool = True,
+        included_forecast: bool = True,
+    ) -> None:
+        """Post the comment via `super()`, then delete the active question's pending file."""
+        super().post_question_comment(
+            post_id,
+            comment_text,
+            is_private=is_private,
+            included_forecast=included_forecast,
+        )
+        if self.pending_comments is not None:
+            active = current_question()
+            qid = active.id_of_question if active is not None else None
+            if isinstance(qid, int) and not isinstance(qid, bool):
+                self.pending_comments.remove(qid)
 
     def _post_question_prediction(self, question_id: int, forecast_payload: dict) -> None:
         """Validate `forecast_payload` against the active question before posting.
@@ -267,6 +335,65 @@ class MemberGuardMixin:
     _question_budget_s: float = QUESTION_BUDGET_S
     _clock_fn: Callable[[], float] | None = None
     _utc_now_fn: Callable[[], datetime] | None = None
+    _allowed_tournaments: frozenset[str] = frozenset({ALLOWED_TOURNAMENT_SLUG})
+    _minibench_allowed: bool = False
+    _pending_comments: PendingComments | None = None
+
+    def configure_publishing(
+        self,
+        *,
+        tournaments: Collection[str],
+        minibench_allowed: bool,
+        pending: PendingComments,
+    ) -> None:
+        """Replace the defaults (testing area, no MiniBench, nothing saved), here and in the client."""
+        self._allowed_tournaments = frozenset(tournaments)
+        self._minibench_allowed = bool(minibench_allowed)
+        self._pending_comments = pending
+        client = getattr(self, "metaculus_client", None)
+        if isinstance(client, GuardedMetaculusClient):
+            client.pending_comments = pending
+
+    def _create_unified_explanation(
+        self,
+        question: MetaculusQuestion,
+        research_prediction_collections: Any,
+        aggregated_prediction: Any,
+        final_cost: float,
+        time_spent_in_minutes: float,
+    ) -> str:
+        """Build the explanation text and save a redacted copy before forecast submission."""
+        explanation: str = super()._create_unified_explanation(  # type: ignore[misc]
+            question,
+            research_prediction_collections,
+            aggregated_prediction,
+            final_cost,
+            time_spent_in_minutes,
+        )
+        if (
+            self.publish_reports_to_metaculus  # type: ignore[attr-defined]
+            and self._pending_comments is not None
+            and isinstance(question.id_of_question, int)
+            and not isinstance(question.id_of_question, bool)
+            and isinstance(question.id_of_post, int)
+            and not isinstance(question.id_of_post, bool)
+        ):
+            try:
+                self._pending_comments.save(
+                    PendingComment(
+                        question_id=question.id_of_question,
+                        post_id=question.id_of_post,
+                        text=explanation,
+                        saved_at=self._get_utc_now(),
+                    )
+                )
+            except OSError as exc:
+                logger.warning(
+                    "Could not save pending comment for question %s (%s); continuing to publish",
+                    question.id_of_question,
+                    type(exc).__name__,
+                )
+        return explanation
 
     def _get_clock(self) -> Callable[[], float]:
         if self._clock_fn is not None:
@@ -310,11 +437,25 @@ class MemberGuardMixin:
                 raise UnknownForecastState(
                     f"Cannot determine prior forecast state for question {question.id_of_question}"
                 )
-            slugs = question.tournament_slugs or []
-            if ALLOWED_TOURNAMENT_SLUG not in slugs:
+            labels, readable = tournament_labels(question)
+            if not (labels & self._allowed_tournaments):
                 raise PublishNotAllowed(
-                    f"Publishing is only allowed in {ALLOWED_TOURNAMENT_SLUG!r}; "
-                    f"question {question.id_of_question} has slugs {slugs!r}"
+                    f"Publishing is only allowed in {sorted(self._allowed_tournaments)!r}; "
+                    f"question {question.id_of_question} has labels {sorted(labels)!r}"
+                )
+            if not self._minibench_allowed and any(lbl.startswith("minibench") for lbl in labels):
+                raise PublishNotAllowed(
+                    f"Publishing to MiniBench is disabled; "
+                    f"question {question.id_of_question} has labels {sorted(labels)!r}"
+                )
+            if (
+                not self._minibench_allowed
+                and not readable
+                and ALLOWED_TOURNAMENT_SLUG not in labels
+            ):
+                raise PublishNotAllowed(
+                    f"Cannot verify MiniBench labels for question {question.id_of_question}; "
+                    f"refusing to publish while minibench_allowed is false"
                 )
 
         with question_scope(

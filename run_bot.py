@@ -20,8 +20,10 @@ import shutil
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +37,7 @@ from bot_runtime.profiles import (
     run_metadata,
 )
 from bot_runtime.settings import ALLOWED_TOURNAMENT_SLUG, QUESTION_BUDGET_S
+from ops.target import DEFAULT_TARGET_PATH, Target, TargetError, load_target
 
 DEFAULT_LOG_DIR = Path("benchmarks/forecast_log")
 DEFAULT_LOCK_PATH = Path("benchmarks/run_bot.lock")
@@ -115,8 +118,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--mode",
         required=True,
-        choices=["test_questions", "question", "profiles"],
-        help="Execution mode (no default; only testing modes and profile listing are supported).",
+        choices=["test_questions", "tournament", "question", "profiles"],
+        help="Execution mode (no default; only testing, configured tournament, and profile modes are supported).",
     )
     parser.add_argument(
         "--profile",
@@ -176,6 +179,13 @@ def _validate_args(args: argparse.Namespace) -> str | None:
             return "--url is required with --mode question"
     elif args.mode == "test_questions" and args.url is not None:
         return "--url cannot be used with --mode test_questions"
+    elif args.mode == "tournament":
+        if not args.publish:
+            return "--publish is required with --mode tournament"
+        if args.url is not None:
+            return "--url cannot be used with --mode tournament"
+        if args.reforecast:
+            return "--reforecast cannot be used with --mode tournament"
     return None
 
 
@@ -537,12 +547,48 @@ def _print_summary(
         )
 
 
+def _settle_and_log_comments(
+    *,
+    bot: Any,
+    pending: Any,
+    store: Any,
+) -> None:
+    """Settle any saved pending comments via `bot.metaculus_client` and log `comment_settled` events."""
+    from bot_runtime.posting import settle_comments
+    from forecast_log.records import SCHEMA_VERSION, LogEvent
+
+    client = getattr(bot, "metaculus_client", None)
+    if client is None:
+        return
+    settle_res = settle_comments(client, pending, now=lambda: datetime.now(UTC))
+    run_id = getattr(bot, "last_run_id", None) or uuid.uuid4().hex
+    for outcome, qids in (
+        ("sent", settle_res.sent),
+        ("already_there", settle_res.already_there),
+        ("dropped", settle_res.dropped),
+        ("refused", settle_res.refused),
+    ):
+        for qid in qids:
+            with suppress(OSError):
+                store.append_event(
+                    LogEvent(
+                        schema_version=SCHEMA_VERSION,
+                        event="comment_settled",
+                        run_id=run_id,
+                        at=datetime.now(UTC).isoformat(),
+                        question_id=qid,
+                        data={"result": outcome},
+                    )
+                )
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
     log_dir: Path = DEFAULT_LOG_DIR,
     lock_path: Path = DEFAULT_LOCK_PATH,
     profiles_path: Path = DEFAULT_PROFILES_PATH,
+    target_path: Path = DEFAULT_TARGET_PATH,
     load_dotenv_file: bool = True,
     heartbeat_interval_s: float = 60.0,
 ) -> int:
@@ -600,6 +646,24 @@ def main(
         print("Error: only the default profile may publish", file=sys.stderr)
         return 2
 
+    target: Target | None = None
+    if args.mode == "tournament":
+        try:
+            target = load_target(target_path)
+        except TargetError as exc:
+            print(f"Target error: {exc}", file=sys.stderr)
+            return 2
+        if (
+            target.tournaments != (ALLOWED_TOURNAMENT_SLUG,)
+            and os.environ.get("GITHUB_ACTIONS") != "true"
+        ):
+            print(
+                "Error: --mode tournament with non-testing tournaments may only run on "
+                "GitHub Actions (GITHUB_ACTIONS=true)",
+                file=sys.stderr,
+            )
+            return 2
+
     problems = check_runnable(book, profile_name, os.environ)
     if not os.environ.get("METACULUS_TOKEN", "").strip():
         problems.append("missing provider key METACULUS_TOKEN")
@@ -633,10 +697,13 @@ def main(
         bot: Any = None
         try:
             from bot_runtime.bot import build_bot
+            from bot_runtime.posting import PendingComments
             from forecast_log import ForecastLogStore
+            from forecast_log.records import SCHEMA_VERSION, LogEvent
 
             effective_log_dir = args.log_dir if args.log_dir is not None else log_dir
             store = ForecastLogStore(effective_log_dir)
+            pending = PendingComments(effective_log_dir)
             bot = build_bot(
                 profile=profile,
                 run_metadata=meta,
@@ -647,15 +714,32 @@ def main(
                 run_label=args.mode,
             )
             if args.publish:
+                pub_tournaments = (
+                    target.tournaments
+                    if (args.mode == "tournament" and target is not None)
+                    else (ALLOWED_TOURNAMENT_SLUG,)
+                )
+                pub_minibench = (
+                    target.minibench_allowed
+                    if (args.mode == "tournament" and target is not None)
+                    else False
+                )
+                if hasattr(bot, "configure_publishing"):
+                    bot.configure_publishing(
+                        tournaments=pub_tournaments,
+                        minibench_allowed=pub_minibench,
+                        pending=pending,
+                    )
                 try:
-                    from datetime import UTC, datetime
-
                     from ops.queue import queue_rank, read_attempts
 
                     now_utc = datetime.now(UTC)
                     attempts = read_attempts(store.read_events().records, now=now_utc)
-                    bot.queue_rank = lambda qid, _a=attempts, _n=now_utc: queue_rank(
-                        qid, _a, now=_n
+                    use_cool_down = (args.mode != "tournament") or (
+                        target is not None and target.tournaments == (ALLOWED_TOURNAMENT_SLUG,)
+                    )
+                    bot.queue_rank = lambda qid, _a=attempts, _n=now_utc, _cd=use_cool_down: (
+                        queue_rank(qid, _a, now=_n, cool_down=_cd)
                     )
                 except Exception as exc:  # noqa: BLE001 - fall back to default queue order
                     logging.getLogger("run_bot").warning(
@@ -667,12 +751,75 @@ def main(
             if "fred" in profile.tools:
                 print(FRED_API_NOTICE)
 
+            unreadable_tournaments: list[tuple[str, str]] = []
             stop_hb, hb_thread = _start_heartbeat(interval_s=heartbeat_interval_s)
             try:
                 if args.mode == "test_questions":
                     reports = asyncio.run(
                         bot.forecast_on_tournament(ALLOWED_TOURNAMENT_SLUG, return_exceptions=True)
                     )
+                elif args.mode == "tournament":
+                    assert target is not None
+                    seen_qids: set[int] = set()
+                    combined_questions: list[Any] = []
+                    for slug in target.tournaments:
+                        try:
+                            qs = bot.metaculus_client.get_all_open_questions_from_tournament(slug)
+                        except Exception as exc:  # noqa: BLE001 - keep forecasting other tournaments
+                            err_text = redact(f"{type(exc).__name__}: {exc}")
+                            unreadable_tournaments.append((slug, err_text))
+                            print(
+                                f"Error fetching tournament {slug!r}: {err_text}",
+                                file=sys.stderr,
+                            )
+                            continue
+                        for q in qs:
+                            qid = getattr(q, "id_of_question", None)
+                            if qid is not None and qid in seen_qids:
+                                continue
+                            if qid is not None:
+                                seen_qids.add(qid)
+                            combined_questions.append(q)
+
+                    run_meta = getattr(bot, "run_metadata", None)
+                    if isinstance(run_meta, dict):
+                        run_meta["tournaments"] = list(target.tournaments)
+                        run_meta["minibench_allowed"] = target.minibench_allowed
+                        run_meta["tournaments_unreadable"] = [s for s, _ in unreadable_tournaments]
+
+                    if len(unreadable_tournaments) == len(target.tournaments):
+                        fail_run_id = uuid.uuid4().hex
+                        for slug, err_text in unreadable_tournaments:
+                            with suppress(OSError):
+                                store.append_event(
+                                    LogEvent(
+                                        schema_version=SCHEMA_VERSION,
+                                        event="fetch_failed",
+                                        run_id=fail_run_id,
+                                        at=datetime.now(UTC).isoformat(),
+                                        question_id=None,
+                                        data={"tournament_id": slug, "error": err_text},
+                                    )
+                                )
+                        _settle_and_log_comments(bot=bot, pending=pending, store=store)
+                        return 1
+
+                    reports = asyncio.run(
+                        bot.forecast_questions(combined_questions, return_exceptions=True)
+                    )
+                    ev_run_id = bot.last_run_id or uuid.uuid4().hex
+                    for slug, err_text in unreadable_tournaments:
+                        with suppress(OSError):
+                            store.append_event(
+                                LogEvent(
+                                    schema_version=SCHEMA_VERSION,
+                                    event="fetch_failed",
+                                    run_id=ev_run_id,
+                                    at=datetime.now(UTC).isoformat(),
+                                    question_id=None,
+                                    data={"tournament_id": slug, "error": err_text},
+                                )
+                            )
                 else:
                     question = bot.metaculus_client.get_question_by_url(args.url)
                     if isinstance(question, list):
@@ -698,7 +845,11 @@ def main(
                 stop_hb.set()
                 hb_thread.join(timeout=1.0)
 
+            if args.publish:
+                _settle_and_log_comments(bot=bot, pending=pending, store=store)
+
             has_failure = any(isinstance(r, BaseException) for r in reports)
+            has_unreadable_tournament = bool(unreadable_tournaments)
             bot_alarms = tuple(getattr(bot, "money_alarms", ()))
             event_alarms: list[Mapping[str, Any]] = []
             with suppress(Exception):
@@ -710,7 +861,11 @@ def main(
                     and e.event == "money_alarm"
                 ]
             has_alarm = bool(bot_alarms) or bool(event_alarms)
-            exit_code = 1 if (has_failure or bot.log_failures > 0 or has_alarm) else 0
+            exit_code = (
+                1
+                if (has_failure or has_unreadable_tournament or bot.log_failures > 0 or has_alarm)
+                else 0
+            )
 
             try:
                 _print_summary(

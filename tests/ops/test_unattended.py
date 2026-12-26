@@ -11,9 +11,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from evaluation.coverage import QuestionState
+from bot_runtime.posting import PendingComment, PendingComments
+from evaluation.coverage import NoPosts, QuestionState
 from forecast_log.records import SCHEMA_VERSION, LogEvent
 from forecast_log.store import ForecastLogStore
+from ops.target import Target, TargetCheck, TargetError
 from ops.unattended import run_bot_process, run_cycle
 
 
@@ -37,12 +39,18 @@ def _dt(text: str) -> datetime:
     return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(UTC)
 
 
-def _ok_state(qid: int = 1, *, waiting: bool = False) -> QuestionState:
+def _ok_state(
+    qid: int = 1,
+    *,
+    waiting: bool = False,
+    open_time: str = "2027-01-10T10:00:00Z",
+    close_time: str = "2027-01-11T12:00:00Z",
+) -> QuestionState:
     return QuestionState(
         question_id=qid,
         post_id=qid + 1000,
-        open_time=_dt("2027-01-10T10:00:00Z"),
-        close_time=_dt("2027-01-11T12:00:00Z"),
+        open_time=_dt(open_time),
+        close_time=_dt(close_time),
         forecasts=0 if waiting else 1,
         conditional=False,
     )
@@ -60,6 +68,14 @@ def _write_event(log_repo: Path, event: str, at: datetime, data: dict[str, Any])
             data=data,
         )
     )
+
+
+def _default_target() -> Target:
+    return Target(("bot-testing-area",), False)
+
+
+def _empty_check(_t: Target) -> TargetCheck:
+    return TargetCheck(problems=(), notes=(), not_started=frozenset())
 
 
 class TestUnattendedCycle(unittest.TestCase):
@@ -112,11 +128,13 @@ class TestUnattendedCycle(unittest.TestCase):
     def test_case_1_2_3_4_outcomes_signals_and_public_line(self) -> None:
         t0 = _dt("2027-01-10T12:00:00Z")
 
-        # 1. All well -> neutral author, both signals, returns 0, exact public line
+        # 1 / U1: All well -> neutral author, tournament command, both signals, returns 0
         lines: list[str] = []
         signals: list[str] = []
+        seen_cmds: list[list[str]] = []
 
         def bot_ok(cmd: Sequence[str], out: Path, env: Mapping[str, str]) -> int:
+            seen_cmds.append(list(cmd))
             out.write_text("Forecast ok\n", encoding="utf-8")
             _write_event(self.work, "run_finished", t0 + timedelta(seconds=1), {"log_failures": 0})
             return 0
@@ -127,7 +145,9 @@ class TestUnattendedCycle(unittest.TestCase):
             environ=self.base_env,
             now=lambda: t0,
             run_bot=bot_ok,
-            fetch=lambda: [_ok_state(1)],
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _slug: [_ok_state(1)],
             signal=lambda url: (signals.append(url), True)[1],
             echo=lines.append,
         )
@@ -140,12 +160,16 @@ class TestUnattendedCycle(unittest.TestCase):
                 self.base_env["HEARTBEAT_COVERAGE_SECRET"],
             ],
         )
+        self.assertEqual(
+            seen_cmds[0][2:7],
+            ["--mode", "tournament", "--publish", "--limit", "2"],
+        )
         author = _git(
             ["log", "-1", "--format=%an <%ae>"], cwd=self.bare, env=self.base_env
         ).stdout.strip()
         self.assertEqual(author, "forecast-bot <forecast-bot@users.noreply.github.com>")
 
-        # 2. Bot 1 with run_finished, coverage attention -> only cycle, returns 0
+        # 2. Bot 1 with run_finished, coverage attention (waiting, not closing soon) -> only cycle, returns 0
         t1 = t0 + timedelta(minutes=70)
         lines2: list[str] = []
         signals2: list[str] = []
@@ -161,7 +185,9 @@ class TestUnattendedCycle(unittest.TestCase):
             environ=self.base_env,
             now=lambda: t1,
             run_bot=bot_exit1,
-            fetch=lambda: [_ok_state(2, waiting=True)],
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _slug: [_ok_state(2, waiting=True)],
             signal=lambda url: (signals2.append(url), True)[1],
             echo=lines2.append,
         )
@@ -190,7 +216,9 @@ class TestUnattendedCycle(unittest.TestCase):
                 environ=self.base_env,
                 now=lambda _t=ti: _t,
                 run_bot=_bot_bad,
-                fetch=lambda: [_ok_state(1)],
+                load=_default_target,
+                check=_empty_check,
+                fetch=lambda _slug: [_ok_state(1)],
                 signal=lambda url, _s=sigs: (_s.append(url), True)[1],
                 echo=out_lines.append,
             )
@@ -219,7 +247,9 @@ class TestUnattendedCycle(unittest.TestCase):
             environ=self.base_env,
             now=lambda: t4,
             run_bot=bot_ok4,
-            fetch=lambda: (_ for _ in ()).throw(RuntimeError("api down")),
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _slug: (_ for _ in ()).throw(RuntimeError("api down")),
             signal=lambda url: (sigs4.append(url), True)[1],
             echo=lines4.append,
         )
@@ -250,7 +280,9 @@ class TestUnattendedCycle(unittest.TestCase):
             environ=self.base_env,
             now=lambda: t0,
             run_bot=bot_a,
-            fetch=lambda: [_ok_state(1)],
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _slug: [_ok_state(1)],
             signal=lambda _u: True,
             echo=lines_a.append,
         )
@@ -274,7 +306,9 @@ class TestUnattendedCycle(unittest.TestCase):
             environ=self.base_env,
             now=lambda: t1,
             run_bot=lambda c, o, e: 0,
-            fetch=lambda: [_ok_state(1)],
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _slug: [_ok_state(1)],
             signal=lambda _u: True,
             echo=lines_b.append,
         )
@@ -295,7 +329,9 @@ class TestUnattendedCycle(unittest.TestCase):
             environ=self.base_env,
             now=lambda: t0,
             run_bot=lambda c, o, e: (bot_called.__setitem__("n", bot_called["n"] + 1), 0)[1],
-            fetch=lambda: [_ok_state(1)],
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _slug: [_ok_state(1)],
             signal=lambda url: (sigs_c.append(url), True)[1],
             echo=lines_c.append,
         )
@@ -321,7 +357,9 @@ class TestUnattendedCycle(unittest.TestCase):
             environ=self.base_env,
             now=lambda: t0,
             run_bot=bot_deletes_remote,
-            fetch=lambda: [_ok_state(1)],
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _slug: [_ok_state(1)],
             signal=lambda _u: True,
             echo=lines_d.append,
         )
@@ -360,17 +398,20 @@ class TestUnattendedCycle(unittest.TestCase):
             environ=self.base_env,
             now=lambda: t0,
             run_bot=bot_alarm_and_leak,
-            fetch=lambda: [_ok_state(1)],
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _slug: [_ok_state(1)],
             signal=lambda url: (sigs6.append(url), True)[1],
             echo=lines6.append,
         )
         self.assertEqual(rc6, 1)
         self.assertTrue((self.work / "STOPPED").exists())
         self.assertNotIn(self.base_env["HEARTBEAT_COVERAGE_SECRET"], sigs6)
+        self.assertIn(self.base_env["HEARTBEAT_COVERAGE_SECRET"] + "/fail", sigs6)
 
-        # Check 8: command & stripped env
+        # Check 8: command & stripped env (now --mode tournament)
         self.assertIn("--mode", seen_cmds[0])
-        self.assertIn("test_questions", seen_cmds[0])
+        self.assertIn("tournament", seen_cmds[0])
         self.assertIn("--log-dir", seen_cmds[0])
         self.assertIn(str(self.work / "forecast_log"), seen_cmds[0])
         self.assertFalse(any("main.py" in part for part in seen_cmds[0]))
@@ -411,7 +452,9 @@ class TestUnattendedCycle(unittest.TestCase):
             environ=self.base_env,
             now=lambda: t1,
             run_bot=lambda c, o, e: (bot_again.__setitem__("n", bot_again["n"] + 1), 0)[1],
-            fetch=lambda: [_ok_state(1)],
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _slug: [_ok_state(1)],
             signal=lambda url: (sigs6b.append(url), True)[1],
             echo=lines6b.append,
         )
@@ -433,7 +476,9 @@ class TestUnattendedCycle(unittest.TestCase):
             environ=self.base_env,
             now=lambda: t2,
             run_bot=lambda c, o, e: 0,
-            fetch=lambda: [_ok_state(1)],
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _slug: [_ok_state(1)],
             signal=lambda _u: True,
             echo=lines9.append,
         )
@@ -451,7 +496,9 @@ class TestUnattendedCycle(unittest.TestCase):
             environ=self.base_env,
             now=lambda: (_ for _ in ()).throw(RuntimeError("secret-crash")),
             run_bot=lambda c, o, e: 0,
-            fetch=lambda: [_ok_state(1)],
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _slug: [_ok_state(1)],
             signal=lambda _u: True,
             echo=lines10.append,
         )
@@ -461,6 +508,296 @@ class TestUnattendedCycle(unittest.TestCase):
         self.assertIn("RuntimeError", lines10[0])
         self.assertNotIn("secret-crash", lines10[0])
         self.assertNotIn("Traceback", lines10[0])
+
+    def test_u2_u3_u4_u5_u6_u7_u8_u9_u10_target_urgent_and_error_saving(self) -> None:
+        t0 = _dt("2027-01-10T12:00:00Z")
+        cov_url = self.base_env["HEARTBEAT_COVERAGE_SECRET"]
+        cov_fail = cov_url + "/fail"
+        cycle_url = self.base_env["HEARTBEAT_CYCLE_SECRET"]
+
+        def _bot_clean(work: Path, at: datetime) -> Any:
+            def _fn(cmd: Sequence[str], out: Path, env: Mapping[str, str]) -> int:
+                _write_event(work, "run_finished", at + timedelta(seconds=1), {"log_failures": 0})
+                return 0
+
+            return _fn
+
+        # U2: closing_soon not empty -> /fail called, plain cov_url not called, exit 0
+        _, work_u2 = self._make_repo("u2")
+        (work_u2 / "started_at.txt").write_text("2027-01-09T00:00:00+00:00\n", encoding="utf-8")
+        lines_u2: list[str] = []
+        sigs_u2: list[str] = []
+        rc_u2 = run_cycle(
+            work_u2,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t0,
+            run_bot=_bot_clean(work_u2, t0),
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _s: [
+                _ok_state(
+                    50,
+                    waiting=True,
+                    open_time="2027-01-10T11:25:00Z",
+                    close_time="2027-01-10T13:10:00Z",
+                )
+            ],
+            signal=lambda url: (sigs_u2.append(url), True)[1],
+            echo=lines_u2.append,
+        )
+        self.assertEqual(rc_u2, 0)
+        self.assertEqual(sigs_u2, [cycle_url, cov_fail])
+        self.assertNotIn(cov_url, sigs_u2)
+        self.assertEqual(
+            lines_u2, ["bot: 0 | log: saved | coverage: ok | signals: cycle, coverage failed"]
+        )
+
+        # U3: note only (between rounds) -> same as U1 (both normal signals, exit 0)
+        _, work_u3 = self._make_repo("u3")
+        sigs_u3: list[str] = []
+        rc_u3 = run_cycle(
+            work_u3,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t0,
+            run_bot=_bot_clean(work_u3, t0),
+            load=lambda: Target(("minibench",), True),
+            check=lambda _t: TargetCheck(
+                problems=(),
+                notes=("tournament 'minibench': between rounds",),
+                not_started=frozenset(),
+            ),
+            fetch=lambda _s: [_ok_state(1)],
+            signal=lambda url: (sigs_u3.append(url), True)[1],
+            echo=lambda _: None,
+        )
+        self.assertEqual(rc_u3, 0)
+        self.assertEqual(sigs_u3, [cycle_url, cov_url])
+
+        # U4: problem (ended season) -> bot still runs, /fail called, exit 0
+        _, work_u4 = self._make_repo("u4")
+        ran_u4 = {"n": 0}
+        sigs_u4: list[str] = []
+
+        def bot_u4(cmd: Sequence[str], out: Path, env: Mapping[str, str]) -> int:
+            ran_u4["n"] += 1
+            _write_event(work_u4, "run_finished", t0 + timedelta(seconds=1), {"log_failures": 0})
+            return 0
+
+        rc_u4 = run_cycle(
+            work_u4,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t0,
+            run_bot=bot_u4,
+            load=_default_target,
+            check=lambda _t: TargetCheck(
+                problems=("tournament 'fall-futureeval-2026': ended",),
+                notes=(),
+                not_started=frozenset(),
+            ),
+            fetch=lambda _s: [_ok_state(1)],
+            signal=lambda url: (sigs_u4.append(url), True)[1],
+            echo=lambda _: None,
+        )
+        self.assertEqual(rc_u4, 0)
+        self.assertEqual(ran_u4["n"], 1)
+        self.assertEqual(sigs_u4, [cycle_url, cov_fail])
+
+        # U5: invalid target file -> bot/check/fetch not called, /fail sent, exact line, exit 1
+        _, work_u5 = self._make_repo("u5")
+        lines_u5: list[str] = []
+        sigs_u5: list[str] = []
+        rc_u5 = run_cycle(
+            work_u5,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t0,
+            run_bot=lambda *a: (_ for _ in ()).throw(AssertionError("bot must not run")),
+            load=lambda: (_ for _ in ()).throw(TargetError("tournaments empty")),
+            check=lambda _t: (_ for _ in ()).throw(AssertionError("check must not run")),
+            fetch=lambda _s: (_ for _ in ()).throw(AssertionError("fetch must not run")),
+            signal=lambda url: (sigs_u5.append(url), True)[1],
+            echo=lines_u5.append,
+        )
+        self.assertEqual(rc_u5, 1)
+        self.assertEqual(sigs_u5, [cov_fail])
+        self.assertEqual(
+            lines_u5,
+            ["bot: not started | log: saved | coverage: unknown | signals: coverage failed"],
+        )
+
+        # U6: run_finished with log_failures = 1 -> no cycle signal, exit 1
+        _, work_u6 = self._make_repo("u6")
+        sigs_u6: list[str] = []
+
+        def bot_u6(cmd: Sequence[str], out: Path, env: Mapping[str, str]) -> int:
+            _write_event(work_u6, "run_finished", t0 + timedelta(seconds=1), {"log_failures": 1})
+            return 0
+
+        rc_u6 = run_cycle(
+            work_u6,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t0,
+            run_bot=bot_u6,
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _s: [_ok_state(1)],
+            signal=lambda url: (sigs_u6.append(url), True)[1],
+            echo=lambda _: None,
+        )
+        self.assertEqual(rc_u6, 1)
+        self.assertNotIn(cycle_url, sigs_u6)
+
+        # U7: comment refused in this cycle -> /fail; refused in earlier cycle -> normal signal
+        _, work_u7 = self._make_repo("u7")
+        pending_u7 = PendingComments(work_u7 / "forecast_log")
+
+        def bot_u7_refuses(cmd: Sequence[str], out: Path, env: Mapping[str, str]) -> int:
+            pending_u7.refuse(
+                PendingComment(901, 1901, "txt", t0), "HTTP 403", now=t0 + timedelta(seconds=2)
+            )
+            _write_event(work_u7, "run_finished", t0 + timedelta(seconds=3), {"log_failures": 0})
+            return 0
+
+        sigs_u7a: list[str] = []
+        rc_u7a = run_cycle(
+            work_u7,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t0,
+            run_bot=bot_u7_refuses,
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _s: [_ok_state(1)],
+            signal=lambda url: (sigs_u7a.append(url), True)[1],
+            echo=lambda _: None,
+        )
+        self.assertEqual(rc_u7a, 0)
+        self.assertEqual(sigs_u7a, [cycle_url, cov_fail])
+
+        # Next cycle 20 min later: earlier refusal does NOT re-trigger /fail
+        t_u7b = t0 + timedelta(minutes=20)
+        sigs_u7b: list[str] = []
+        rc_u7b = run_cycle(
+            work_u7,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t_u7b,
+            run_bot=_bot_clean(work_u7, t_u7b),
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _s: [_ok_state(1)],
+            signal=lambda url: (sigs_u7b.append(url), True)[1],
+            echo=lambda _: None,
+        )
+        self.assertEqual(rc_u7b, 0)
+        self.assertEqual(sigs_u7b, [cycle_url, cov_url])
+
+        # U8: run_bot raises RuntimeError -> log repo is still saved (commit in bare), exit 1
+        bare_u8, work_u8 = self._make_repo("u8")
+        commits_before = _git(
+            ["rev-list", "--count", "HEAD"], cwd=bare_u8, env=self.base_env
+        ).stdout.strip()
+
+        def bot_crashes(cmd: Sequence[str], out: Path, env: Mapping[str, str]) -> int:
+            _write_event(work_u8, "run_started", t0, {"question_ids": [1]})
+            raise RuntimeError("unexpected crash")
+
+        rc_u8 = run_cycle(
+            work_u8,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t0,
+            run_bot=bot_crashes,
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _s: [_ok_state(1)],
+            signal=lambda _u: True,
+            echo=lambda _: None,
+        )
+        self.assertEqual(rc_u8, 1)
+        commits_after = _git(
+            ["rev-list", "--count", "HEAD"], cwd=bare_u8, env=self.base_env
+        ).stdout.strip()
+        self.assertGreater(int(commits_after), int(commits_before))
+
+        # U9: second tournament raises NoPosts: in not_started -> ok; not in not_started -> unknown, exit 1
+        two_t = Target(("t-one", "t-two"), False)
+
+        def fetch_u9(slug: str) -> list[QuestionState]:
+            if slug == "t-two":
+                raise NoPosts("empty")
+            return [_ok_state(1)]
+
+        _, work_u9a = self._make_repo("u9a")
+        sigs_u9a: list[str] = []
+        rc_u9a = run_cycle(
+            work_u9a,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t0,
+            run_bot=_bot_clean(work_u9a, t0),
+            load=lambda: two_t,
+            check=lambda _t: TargetCheck(problems=(), notes=(), not_started=frozenset({"t-two"})),
+            fetch=fetch_u9,
+            signal=lambda url: (sigs_u9a.append(url), True)[1],
+            echo=lambda _: None,
+        )
+        self.assertEqual(rc_u9a, 0)
+        self.assertEqual(sigs_u9a, [cycle_url, cov_url])
+
+        _, work_u9b = self._make_repo("u9b")
+        lines_u9b: list[str] = []
+        rc_u9b = run_cycle(
+            work_u9b,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t0,
+            run_bot=_bot_clean(work_u9b, t0),
+            load=lambda: two_t,
+            check=_empty_check,
+            fetch=fetch_u9,
+            signal=lambda _u: True,
+            echo=lines_u9b.append,
+        )
+        self.assertEqual(rc_u9b, 1)
+        self.assertIn("coverage: unknown", lines_u9b[0])
+
+        # U10: second tournament raises RuntimeError, first has closing_soon -> /fail sent
+        _, work_u10 = self._make_repo("u10")
+        (work_u10 / "started_at.txt").write_text("2027-01-09T00:00:00+00:00\n", encoding="utf-8")
+        sigs_u10: list[str] = []
+
+        def fetch_u10(slug: str) -> list[QuestionState]:
+            if slug == "t-two":
+                raise RuntimeError("boom")
+            return [
+                _ok_state(
+                    77,
+                    waiting=True,
+                    open_time="2027-01-10T11:25:00Z",
+                    close_time="2027-01-10T13:10:00Z",
+                )
+            ]
+
+        rc_u10 = run_cycle(
+            work_u10,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t0,
+            run_bot=_bot_clean(work_u10, t0),
+            load=lambda: two_t,
+            check=_empty_check,
+            fetch=fetch_u10,
+            signal=lambda url: (sigs_u10.append(url), True)[1],
+            echo=lambda _: None,
+        )
+        self.assertIn(cov_fail, sigs_u10)
+        self.assertNotIn(cov_url, sigs_u10)
+        self.assertEqual(rc_u10, 1)
 
     def test_case_11_run_bot_process_interrupts_at_limit_and_keeps_last_line(self) -> None:
         child = (

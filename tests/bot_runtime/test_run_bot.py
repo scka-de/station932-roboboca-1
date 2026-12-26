@@ -1871,6 +1871,249 @@ class TestRunBotCli(unittest.TestCase):
             text2,
         )
 
+    def test_r1_to_r6_tournament_mode_validation_fetch_dedup_and_logging(self) -> None:
+        from types import SimpleNamespace
+
+        from forecast_log import ForecastLogStore
+        from forecast_log.records import SCHEMA_VERSION, LogEvent
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid_target = root / "bot_target.toml"
+            valid_target.write_text(
+                'tournaments = ["bot-testing-area"]\nminibench_allowed = false\n',
+                encoding="utf-8",
+            )
+            season_target = root / "season_target.toml"
+            season_target.write_text(
+                'tournaments = ["spring-futureeval-2027"]\nminibench_allowed = false\n',
+                encoding="utf-8",
+            )
+            bad_target = root / "bad_target.toml"
+            bad_target.write_text("tournaments = []\nminibench_allowed = false\n", encoding="utf-8")
+
+            # R1: bad flag combinations and invalid target file -> exit 2, no bot built
+            bad_invocations = [
+                (["--mode", "tournament"], valid_target),
+                (["--mode", "tournament", "--publish", "--reforecast"], valid_target),
+                (
+                    [
+                        "--mode",
+                        "tournament",
+                        "--publish",
+                        "--url",
+                        "https://www.metaculus.com/questions/1/",
+                    ],
+                    valid_target,
+                ),
+                (
+                    ["--mode", "tournament", "--publish", "--profile", "gemma-31b-only"],
+                    valid_target,
+                ),
+                (["--mode", "tournament", "--publish"], bad_target),
+            ]
+            for argv, tpath in bad_invocations:
+                with self.subTest(argv=argv, target=tpath.name):
+                    err = io.StringIO()
+                    with (
+                        patch.dict(os.environ, self.valid_env, clear=True),
+                        patch("bot_runtime.bot.build_bot") as mock_build,
+                        redirect_stderr(err),
+                    ):
+                        rc = run_bot.main(
+                            argv,
+                            log_dir=self.log_dir,
+                            lock_path=self.lock_path,
+                            target_path=tpath,
+                            load_dotenv_file=False,
+                        )
+                    self.assertEqual(rc, 2)
+                    mock_build.assert_not_called()
+
+            # R5: season in file and GITHUB_ACTIONS absent -> exit 2 (laptop guard)
+            err_laptop = io.StringIO()
+            with (
+                patch.dict(os.environ, self.valid_env, clear=True),
+                patch("bot_runtime.bot.build_bot") as mock_build,
+                redirect_stderr(err_laptop),
+            ):
+                rc_laptop = run_bot.main(
+                    ["--mode", "tournament", "--publish"],
+                    log_dir=self.log_dir,
+                    lock_path=self.lock_path,
+                    target_path=season_target,
+                    load_dotenv_file=False,
+                )
+            self.assertEqual(rc_laptop, 2)
+            mock_build.assert_not_called()
+
+            # Helper fake bot for R2, R3, R4, R5, R6
+            def _make_fake_bot(fetch_map: dict[str, Any], log_dir_path: Path) -> Any:
+                store = ForecastLogStore(log_dir_path)
+
+                class _FakeClient:
+                    def get_all_open_questions_from_tournament(self, slug: str) -> list[Any]:
+                        val = fetch_map[slug]
+                        if isinstance(val, Exception):
+                            raise val
+                        return val
+
+                class _FakeTourneyBot:
+                    log_failures = 0
+                    last_run_id: str | None = None
+                    money_alarms: tuple[Any, ...] = ()
+
+                    def __init__(self) -> None:
+                        self.metaculus_client = _FakeClient()
+                        self.run_metadata: dict[str, Any] = {}
+                        self.received_qids: list[int] = []
+                        self.configured: dict[str, Any] | None = None
+
+                    def configure_publishing(self, **kw: Any) -> None:
+                        self.configured = kw
+
+                    async def forecast_questions(
+                        self, questions: list[Any], return_exceptions: bool = False
+                    ) -> list[Any]:
+                        self.last_run_id = "run-tourney-1"
+                        self.received_qids = [q.id_of_question for q in questions]
+                        store.append_event(
+                            LogEvent(
+                                schema_version=SCHEMA_VERSION,
+                                event="run_started",
+                                run_id=self.last_run_id,
+                                at="2027-02-01T10:00:00+00:00",
+                                question_id=None,
+                                data={
+                                    "tournament_id": None,
+                                    "question_ids": list(self.received_qids),
+                                    "skipped_question_ids": [],
+                                    "deferred_question_ids": [],
+                                },
+                            )
+                        )
+                        store.append_event(
+                            LogEvent(
+                                schema_version=SCHEMA_VERSION,
+                                event="run_finished",
+                                run_id=self.last_run_id,
+                                at="2027-02-01T10:01:00+00:00",
+                                question_id=None,
+                                data={"log_failures": 0},
+                            )
+                        )
+                        return ["ok" for _ in questions]
+
+                return _FakeTourneyBot()
+
+            # R5 (testing area only on laptop) + R6 (no open questions -> run_started & run_finished, exit 0)
+            ld_r6 = root / "log_r6"
+            bot_r6 = _make_fake_bot({"bot-testing-area": []}, ld_r6)
+            out_r6 = io.StringIO()
+            with (
+                patch.dict(os.environ, self.valid_env, clear=True),
+                patch("bot_runtime.bot.build_bot", return_value=bot_r6),
+                redirect_stdout(out_r6),
+            ):
+                rc_r6 = run_bot.main(
+                    ["--mode", "tournament", "--publish"],
+                    log_dir=ld_r6,
+                    lock_path=self.lock_path,
+                    target_path=valid_target,
+                    load_dotenv_file=False,
+                )
+            self.assertEqual(rc_r6, 0)
+            ev_names = [e.event for e in ForecastLogStore(ld_r6).read_events().records]
+            self.assertIn("run_started", ev_names)
+            self.assertIn("run_finished", ev_names)
+            self.assertIsNotNone(bot_r6.configured)
+
+            # R2 + R5 (GITHUB_ACTIONS=true): two tournaments with {1, 2} and {2, 3} -> [1, 2, 3]
+            two_target = root / "two_target.toml"
+            two_target.write_text(
+                'tournaments = ["spring-futureeval-2027", "minibench"]\nminibench_allowed = true\n',
+                encoding="utf-8",
+            )
+            ld_r2 = root / "log_r2"
+            q1, q2, q3 = (
+                SimpleNamespace(id_of_question=1),
+                SimpleNamespace(id_of_question=2),
+                SimpleNamespace(id_of_question=3),
+            )
+            bot_r2 = _make_fake_bot(
+                {"spring-futureeval-2027": [q1, q2], "minibench": [q2, q3]}, ld_r2
+            )
+            gh_env = {**self.valid_env, "GITHUB_ACTIONS": "true"}
+            with (
+                patch.dict(os.environ, gh_env, clear=True),
+                patch("bot_runtime.bot.build_bot", return_value=bot_r2),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc_r2 = run_bot.main(
+                    ["--mode", "tournament", "--publish"],
+                    log_dir=ld_r2,
+                    lock_path=self.lock_path,
+                    target_path=two_target,
+                    load_dotenv_file=False,
+                )
+            self.assertEqual(rc_r2, 0)
+            self.assertEqual(bot_r2.received_qids, [1, 2, 3])
+
+            # R3: first tournament raises, second has q3 -> q3 forecast, exit 1, one fetch_failed
+            ld_r3 = root / "log_r3"
+            bot_r3 = _make_fake_bot(
+                {"spring-futureeval-2027": RuntimeError("api down"), "minibench": [q3]}, ld_r3
+            )
+            with (
+                patch.dict(os.environ, gh_env, clear=True),
+                patch("bot_runtime.bot.build_bot", return_value=bot_r3),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_r3 = run_bot.main(
+                    ["--mode", "tournament", "--publish"],
+                    log_dir=ld_r3,
+                    lock_path=self.lock_path,
+                    target_path=two_target,
+                    load_dotenv_file=False,
+                )
+            self.assertEqual(rc_r3, 1)
+            self.assertEqual(bot_r3.received_qids, [3])
+            ff_r3 = [
+                e
+                for e in ForecastLogStore(ld_r3).read_events().records
+                if e.event == "fetch_failed"
+            ]
+            self.assertEqual(len(ff_r3), 1)
+            self.assertEqual(ff_r3[0].data["tournament_id"], "spring-futureeval-2027")
+
+            # R4: both raise -> exit 1, no run_started
+            ld_r4 = root / "log_r4"
+            bot_r4 = _make_fake_bot(
+                {
+                    "spring-futureeval-2027": RuntimeError("down 1"),
+                    "minibench": RuntimeError("down 2"),
+                },
+                ld_r4,
+            )
+            with (
+                patch.dict(os.environ, gh_env, clear=True),
+                patch("bot_runtime.bot.build_bot", return_value=bot_r4),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc_r4 = run_bot.main(
+                    ["--mode", "tournament", "--publish"],
+                    log_dir=ld_r4,
+                    lock_path=self.lock_path,
+                    target_path=two_target,
+                    load_dotenv_file=False,
+                )
+            self.assertEqual(rc_r4, 1)
+            evs_r4 = ForecastLogStore(ld_r4).read_events().records
+            self.assertFalse(any(e.event == "run_started" for e in evs_r4))
+            self.assertEqual(sum(1 for e in evs_r4 if e.event == "fetch_failed"), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

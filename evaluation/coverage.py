@@ -25,12 +25,18 @@ _PAGE_TRIES = 3
 _REQUEST_TIMEOUT_S = 30.0
 _REQUEST_SLEEP_S = 1.0
 _WAITING_LIMIT = timedelta(minutes=60)
+_CLOSING_SOON_OPEN_MIN = timedelta(minutes=30)
+_CLOSING_SOON_LEFT_MAX = timedelta(minutes=75)
 _MISSED_WINDOW = timedelta(hours=3)
 _MISSED_EARLIER_WINDOW = timedelta(hours=48)
 
 
 class CoverageError(RuntimeError):
     """Raised when tournament posts cannot be fetched or zero posts are returned."""
+
+
+class NoPosts(CoverageError):
+    """Raised when Metaculus returns zero posts for a tournament."""
 
 
 @dataclass(frozen=True)
@@ -57,6 +63,7 @@ class CoverageReport:
     unreadable: tuple[int, ...]
     known: tuple[int, ...]
     conditional: tuple[int, ...]
+    closing_soon: tuple[int, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -94,11 +101,22 @@ def _extract_question_state(
     *,
     post_id: int,
     conditional: bool,
-) -> QuestionState | None:
-    """Extract only id, open/close times, and user forecast count from one question JSON dict."""
+) -> QuestionState:
+    """Extract only id, open/close times, and user forecast count from one question JSON dict.
+
+    When the question id is missing or unreadable, returns an unreadable state
+    keyed by `-post_id` so it cannot collide with a real question id.
+    """
     qid = raw_q.get("id")
     if not _is_strict_int(qid):
-        return None
+        return QuestionState(
+            question_id=-post_id,
+            post_id=post_id,
+            open_time=None,
+            close_time=None,
+            forecasts=None,
+            conditional=conditional,
+        )
 
     open_time = _safe_parse_time(raw_q.get("open_time"))
     actual_close = _safe_parse_time(raw_q.get("actual_close_time"))
@@ -242,7 +260,7 @@ def fetch_states(
         offset += _PAGE_LIMIT
 
     if total_posts == 0:
-        raise CoverageError(f"No posts returned for tournament {tournament!r}")
+        raise NoPosts(f"No posts returned for tournament {tournament!r}")
 
     return states
 
@@ -268,6 +286,7 @@ def check_coverage(
     answered: list[int] = []
     fresh: list[int] = []
     waiting: list[int] = []
+    closing_soon: list[int] = []
     missed: list[int] = []
     missed_earlier: list[int] = []
     unreadable: list[int] = []
@@ -303,10 +322,13 @@ def check_coverage(
             continue
 
         open_since = max(open_utc, since_utc)
-        if (now_utc - open_since) > _WAITING_LIMIT:
+        open_age = now_utc - open_since
+        if open_age > _WAITING_LIMIT:
             waiting.append(qid)
         else:
             fresh.append(qid)
+        if open_age > _CLOSING_SOON_OPEN_MIN and (close_utc - now_utc) < _CLOSING_SOON_LEFT_MAX:
+            closing_soon.append(qid)
 
     return CoverageReport(
         answered=tuple(answered),
@@ -317,6 +339,7 @@ def check_coverage(
         unreadable=tuple(unreadable),
         known=tuple(known_list),
         conditional=tuple(conditional),
+        closing_soon=tuple(closing_soon),
     )
 
 
@@ -324,13 +347,15 @@ def format_coverage(report: CoverageReport) -> str:
     """Format `report` as one count summary line plus one id line per non-empty group except `answered`."""
     lines = [
         f"answered={len(report.answered)} fresh={len(report.fresh)} "
-        f"waiting={len(report.waiting)} missed={len(report.missed)} "
-        f"missed_earlier={len(report.missed_earlier)} unreadable={len(report.unreadable)} "
-        f"known={len(report.known)} conditional={len(report.conditional)}"
+        f"waiting={len(report.waiting)} closing_soon={len(report.closing_soon)} "
+        f"missed={len(report.missed)} missed_earlier={len(report.missed_earlier)} "
+        f"unreadable={len(report.unreadable)} known={len(report.known)} "
+        f"conditional={len(report.conditional)}"
     ]
     for name, ids in (
         ("fresh", report.fresh),
         ("waiting", report.waiting),
+        ("closing_soon", report.closing_soon),
         ("missed", report.missed),
         ("missed_earlier", report.missed_earlier),
         ("unreadable", report.unreadable),

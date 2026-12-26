@@ -13,6 +13,7 @@ from unittest.mock import patch
 import evaluation.__main__ as eval_cli
 from evaluation.coverage import (
     CoverageError,
+    NoPosts,
     QuestionState,
     check_coverage,
     fetch_states,
@@ -130,6 +131,39 @@ class TestCoverageGroups(unittest.TestCase):
         self.assertIn("waiting: 1", lines)
         self.assertIn("missed: 5", lines)
         self.assertIn("unreadable: 9, 10, 11", lines)
+
+    def test_c1_c2_c5_closing_soon_boundaries_and_ok_unchanged(self) -> None:
+        now = _dt("2027-01-10T12:00:00Z")
+        since = _dt("2027-01-09T00:00:00Z")
+
+        # C1: open 31 min, closes in 74 min -> fresh and closing_soon; ok stays True
+        r1 = check_coverage(
+            [_state(101, open_time="2027-01-10T11:29:00Z", close_time="2027-01-10T13:14:00Z")],
+            now=now,
+            since=since,
+        )
+        self.assertEqual(r1.fresh, (101,))
+        self.assertEqual(r1.closing_soon, (101,))
+        self.assertTrue(r1.ok)
+
+        # C2: open 30 min + closes in 74 min, OR open 31 min + closes in 75 min -> not closing_soon
+        r2 = check_coverage(
+            [
+                _state(102, open_time="2027-01-10T11:30:00Z", close_time="2027-01-10T13:14:00Z"),
+                _state(103, open_time="2027-01-10T11:29:00Z", close_time="2027-01-10T13:15:00Z"),
+            ],
+            now=now,
+            since=since,
+        )
+        self.assertEqual(r2.closing_soon, ())
+
+        # C5: open 90 min in total, checked at minute 40 (50 min left) -> closing_soon
+        r5 = check_coverage(
+            [_state(104, open_time="2027-01-10T11:20:00Z", close_time="2027-01-10T12:50:00Z")],
+            now=now,
+            since=since,
+        )
+        self.assertEqual(r5.closing_soon, (104,))
 
 
 class TestFetchStatesAndCli(unittest.TestCase):
@@ -260,14 +294,43 @@ class TestFetchStatesAndCli(unittest.TestCase):
         self.assertEqual(attempts["n"], 3)
         self.assertNotIn(token, str(ctx.exception))
 
-        # Zero posts -> CoverageError
-        with self.assertRaises(CoverageError):
+        # Zero posts -> NoPosts (which is a CoverageError) (C4)
+        with self.assertRaises(NoPosts) as ctx_empty:
             fetch_states(
                 "bot-testing-area",
                 token=token,
                 get=lambda *a, **k: _FakeResponse(200, {"results": []}),
                 sleep=lambda _s: None,
             )
+        self.assertIsInstance(ctx_empty.exception, CoverageError)
+
+        # C3: question without an id in post 46224 -> unreadable = (-46224,)
+        states_noid = fetch_states(
+            "bot-testing-area",
+            token=token,
+            get=lambda *a, **k: _FakeResponse(
+                200,
+                {
+                    "results": [
+                        {
+                            "id": 46224,
+                            "question": {
+                                "open_time": "2027-01-10T10:00:00Z",
+                                "scheduled_close_time": "2027-01-11T12:00:00Z",
+                                "my_forecasts": {"history": []},
+                            },
+                        }
+                    ]
+                },
+            ),
+            sleep=lambda _s: None,
+        )
+        rep_noid = check_coverage(
+            states_noid,
+            now=_dt("2027-01-10T12:00:00Z"),
+            since=_dt("2027-01-09T00:00:00Z"),
+        )
+        self.assertEqual(rep_noid.unreadable, (-46224,))
 
     def test_read_known_questions_and_cli_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -77,20 +77,23 @@ def queue_rank(
     attempts: Mapping[int, Attempts],
     *,
     now: datetime,
+    cool_down: bool = True,
 ) -> int | None:
     """Return the priority rank for `question_id` (lower goes first), or None to defer.
 
     Unattempted questions have rank 0; attempted questions have rank equal to
-    their recent attempt count. Once a question reaches 6 attempts, returns
-    None until at least 2 hours have passed since its last attempt.
+    their recent attempt count. When `cool_down` is True, once a question
+    reaches 6 attempts it returns None until at least 2 hours have passed since
+    its last attempt; when False, it returns the attempt count without deferring.
     """
     info = attempts.get(question_id)
     if info is None:
         return 0
-    now_utc = _to_utc(now)
-    if (
-        info.count >= _COOLDOWN_AFTER_ATTEMPTS
-        and (now_utc - _to_utc(info.last)) < _COOLDOWN_DURATION
-    ):
-        return None
+    if cool_down:
+        now_utc = _to_utc(now)
+        if (
+            info.count >= _COOLDOWN_AFTER_ATTEMPTS
+            and (now_utc - _to_utc(info.last)) < _COOLDOWN_DURATION
+        ):
+            return None
     return info.count

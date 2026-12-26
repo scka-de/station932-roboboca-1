@@ -1,6 +1,6 @@
-# Unattended Runs Setup (Testing Area)
+# Unattended Runs Setup
 
-Follow these steps in order before turning on scheduled runs.
+Follow these steps in order before turning on scheduled runs, and read sections 11–12 before switching from the testing area to a live season or MiniBench.
 
 ## 1. Verify no billing account on Google AI Studio
 
@@ -39,8 +39,8 @@ In the public bot fork:
 
 In Better Stack, create two separate heartbeats:
 
-1. **`cycle`** — expected every **30 minutes**, grace period **90 minutes** (alert after 120 minutes without a signal).
-2. **`coverage`** — expected every **30 minutes**, grace period **90 minutes** (alert after 120 minutes without a signal).
+1. **`cycle`** — expected every **30 minutes**, grace period **60 minutes** (alert after **90 minutes** without a signal).
+2. **`coverage`** — expected every **30 minutes**, grace period **60 minutes** (alert after **90 minutes** without a signal).
 
 Copy each heartbeat URL into the `HEARTBEAT_CYCLE_SECRET` and `HEARTBEAT_COVERAGE_SECRET` environment secrets from step 3.
 
@@ -66,13 +66,20 @@ Create a fine-grained personal access token scoped to **only this bot repository
 
 1. Wait until **both** Better Stack heartbeats (`cycle` and `coverage`) show green.
 2. Set the repository variable `BOT_ENABLED` to `false`.
-3. Wait up to **3 hours** for both alert emails (expected 120 minutes after the last green signal).
+3. Wait up to **2 hours** for both alert emails (expected 90 minutes after the last green signal).
 4. Once both emails have arrived, set `BOT_ENABLED` back to `true`.
 
 ## 9. Responding to an alert email
 
-- **`cycle` email:** Open the latest **Bot Runs** workflow run on GitHub Actions and read its single public status line (`bot`, `log`, `coverage`, `signals`) to see whether the bot failed/timed out, git save failed (`access`, `commit`, `rebase`, `push`), or the scheduler stopped triggering runs.
-- **`coverage` email:** Open the newest report under `reports/YYYY-MM-DD/` in the private log repository and check the `--- COVERAGE ---` section (`waiting`, `missed`, `unreadable`). Then decide whether to wait for the next cycle, repair a bug/provider issue, or accept the question in `known_questions.txt`.
+- **`cycle` email (90 minutes without a green `cycle` signal):** Open the latest **Bot Runs** workflow run on GitHub Actions and read its single public status line (`bot`, `log`, `coverage`, `signals`) to see whether the bot failed/timed out, git save failed (`access`, `commit`, `rebase`, `push`), `bot_target.toml` was invalid, or the scheduler stopped triggering runs.
+- **`coverage` email (either 90 minutes silent or immediate `/fail`):** Open the newest report under `reports/YYYY-MM-DD/` in the private log repository and read `--- TARGET ---`, `--- URGENT ---`, and `--- COVERAGE ---`:
+  - **Closing soon / missed / waiting:** an open question is closing in under 75 minutes without a forecast, or recently closed unanswered.
+  - **Ended or unknown tournament:** remove an ended season from `bot_target.toml` the same day so the open incident clears and does not mask later alerts.
+  - **Refused comment:** check `forecast_log/comments_refused/` to see why Metaculus rejected the rationale comment.
+  - **Money alarm:** read `STOPPED` and the report before resuming.
+- **What you may and may not do while questions are open:**
+  - **Allowed:** restart the bot, rotate or fix an API key, clear `STOPPED` after verifying billing, fix `bot_target.toml`, or accept a known question in `known_questions.txt`.
+  - **Not allowed:** preview forecasts on open or upcoming tournament questions and change the bot's prompts, logic, or parameters in response to them.
 
 ## 10. Day-to-day operations
 
@@ -80,3 +87,31 @@ Create a fine-grained personal access token scoped to **only this bot repository
 - **Deploy new bot code:** Advance the `live` branch to the reviewed commit and push `live`. (Only update `main` if `.github/workflows/bot_runs.yaml` itself changed.)
 - **Accept a known question:** Add its integer question id on its own line in `known_questions.txt` in the private log repository (anything after `#` is ignored) and commit/push.
 - **Restart after a money alarm (`STOPPED`):** Read `STOPPED` and the matching report/events in the private log repository to see which model reported a charge, confirm billing and model config are safe, then delete `STOPPED` from the private log repository and push.
+
+## 11. Switching to a live tournament season
+
+Only the owner makes this edit. Before changing `bot_target.toml`:
+
+1. Confirm which profile competes (it must be `default_profile` in `bot_profiles.toml`), what happens when only free models are available or confidence is low, and that permission to publish in the season is recorded.
+2. Confirm `METACULUS_TOKEN` in the `bot` environment belongs to the **first bot** (the one eligible for prizes).
+
+Then:
+
+1. Copy the tournament slug from the Metaculus tournament page URL (for example `spring-futureeval-2027`).
+2. Edit `tournaments` in `bot_target.toml` (keep `minibench_allowed = false` unless you are also intentionally enabling MiniBench — see section 12).
+3. If the tournament has already been open for more than one hour, delete `started_at.txt` in the private log repository first so older questions are not flagged as missed.
+4. Commit the change, advance and push the `live` branch, and click **Run workflow** on GitHub Actions (**never** run `--mode tournament` with a season on the laptop).
+5. Read the new report in the private log repository and verify both signals turn green.
+
+## 12. Enabling MiniBench (separate decision)
+
+Only the first MiniBench entry counts for the credit bonus, so this decision is separate from the seasonal tournament and cannot be undone. Before enabling it:
+
+1. Confirm the exact same commit and profile have already run cleanly in the testing area.
+2. Open the MiniBench page on Metaculus and confirm **no round is currently open**.
+
+Then:
+
+1. Add `"minibench"` to `tournaments` and set `minibench_allowed = true` in `bot_target.toml`.
+2. Commit, advance `live`, and trigger one run on GitHub Actions.
+3. Read the new report in the private log repository and confirm `--- TARGET ---` shows the note `between rounds` for `minibench`.
