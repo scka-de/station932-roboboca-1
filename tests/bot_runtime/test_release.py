@@ -364,23 +364,11 @@ class TestReleaseWholePath(unittest.TestCase):
         )
 
     def _write_temp_careful_profiles(self) -> object:
-        from pathlib import Path
+        from tests.bot_runtime.test_profiles import write_profiles_with_default
 
-        raw = (Path(__file__).resolve().parents[2] / "bot_profiles.toml").read_text(
-            encoding="utf-8"
+        return write_profiles_with_default(
+            self.tmp / "careful_profiles.toml", "agent-free-careful", fast=True
         )
-        edited = (
-            raw.replace(
-                'default_profile = "baseline-noresearch"',
-                'default_profile = "agent-free-careful"',
-                1,
-            )
-            .replace("min_interval_s = 2.2", "min_interval_s = 0.0")
-            .replace("tokens_per_minute = 14400", "# tokens_per_minute removed for fast test")
-        )
-        p = self.tmp / "careful_profiles.toml"
-        p.write_text(edited, encoding="utf-8")
-        return p
 
     def _make_toolbox_factory(self, profile: object) -> object:
         from agent.search import SearchHit
@@ -1030,23 +1018,13 @@ class TestReleaseWholePath(unittest.TestCase):
         from bot_runtime.profiles import load_profiles
         from forecast_log import ForecastLogStore
         from forecast_log.records import SCHEMA_VERSION, LogEvent
+        from tests.bot_runtime.test_profiles import write_profiles_with_default
         from tests.bot_runtime.test_resilient_llm import _make_response
 
         # 3c: profile without low_confidence="withhold" ignores release history in run_bot.main
-        raw_profiles = (Path(__file__).resolve().parents[2] / "bot_profiles.toml").read_text(
-            encoding="utf-8"
+        methods_profiles_path = write_profiles_with_default(
+            self.tmp / "methods_profiles.toml", "agent-free-methods", fast=True
         )
-        methods_default = (
-            raw_profiles.replace(
-                'default_profile = "baseline-noresearch"',
-                'default_profile = "agent-free-methods"',
-                1,
-            )
-            .replace("min_interval_s = 2.2", "min_interval_s = 0.0")
-            .replace("tokens_per_minute = 14400", "# tokens_per_minute removed for fast test")
-        )
-        methods_profiles_path = self.tmp / "methods_profiles.toml"
-        methods_profiles_path.write_text(methods_default, encoding="utf-8")
 
         log_3c = self.tmp / "log_3c"
         store_3c = ForecastLogStore(log_3c)

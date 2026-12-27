@@ -61,15 +61,32 @@ class TestWorkflowFile(unittest.TestCase):
             if uses is not None:
                 self.assertRegex(str(uses), _PINNED_SHA_RE)
 
-        # Secrets live only on the last step's env, and cover everything check_runnable needs
+        # Secrets live only on the last step's env, and cover everything check_runnable needs (S2)
         for step in steps[:-1]:
             self.assertNotIn("env", step)
         last_env: dict[str, Any] = steps[-1]["env"]
-        self.assertIn("METACULUS_TOKEN", last_env)
+        expected_env_names = {
+            "METACULUS_TOKEN",
+            "GEMINI_API_KEY",
+            "OPENROUTER_API_KEY",
+            "TAVILY_API_KEY",
+            "FRED_API_KEY",
+            "HEARTBEAT_CYCLE_SECRET",
+            "HEARTBEAT_COVERAGE_SECRET",
+        }
+        self.assertEqual(set(last_env.keys()), expected_env_names)
 
         fake_env = dict.fromkeys(last_env, "fake-value-12345678")
         book = load_profiles(PROFILES_PATH)
         self.assertEqual(check_runnable(book, book.default_profile, fake_env), [])
+
+        for required_tool_key in ("TAVILY_API_KEY", "FRED_API_KEY"):
+            reduced_env = {k: v for k, v in fake_env.items() if k != required_tool_key}
+            reasons = check_runnable(book, book.default_profile, reduced_env)
+            self.assertTrue(
+                any(required_tool_key in r for r in reasons),
+                f"Expected missing {required_tool_key} error, got {reasons}",
+            )
 
 
 if __name__ == "__main__":

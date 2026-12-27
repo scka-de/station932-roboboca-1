@@ -128,6 +128,26 @@ def tournament_labels(question: MetaculusQuestion) -> tuple[frozenset[str], bool
     return frozenset(labels), readable
 
 
+def may_repeat(question: MetaculusQuestion) -> bool:
+    """Return True if `question` has readable labels containing the testing area and no `minibench` label."""
+    labels, readable = tournament_labels(question)
+    return (
+        readable
+        and ALLOWED_TOURNAMENT_SLUG in labels
+        and not any(lbl.startswith("minibench") for lbl in labels)
+    )
+
+
+def _read_last_forecast_time(question: MetaculusQuestion) -> datetime | None:
+    try:
+        raw = question.timestamp_of_my_last_forecast
+    except Exception:  # noqa: BLE001 - unreadable timestamp counts as unknown
+        return None
+    if isinstance(raw, datetime):
+        return _to_utc(raw)
+    return None
+
+
 class QuestionNotAttempted(RuntimeError):
     """Raised before any model call when a question fails a pre-flight safety check."""
 
@@ -249,6 +269,9 @@ class QuestionGuardMixin:
 
     max_questions: int | None = None
     queue_rank: Callable[[int], int | None] | None = None
+    repeat_rank: Callable[[int, datetime | None], int | None] | None = None
+    answered_question_ids: Sequence[int] = ()
+    unknown_time_ids: Sequence[int] = ()
     _question_lock: asyncio.Lock | None = None
     _question_lock_loop: asyncio.AbstractEventLoop | None = None
 
@@ -270,37 +293,74 @@ class QuestionGuardMixin:
         questions: Sequence[MetaculusQuestion],
         return_exceptions: bool = False,
     ) -> list[ForecastReport] | list[ForecastReport | BaseException]:
-        """Sort eligible questions by optional `queue_rank` and earliest close time, apply `max_questions`, and forecast.
+        """Sort eligible and optional repeatable questions by rank and close time, apply `max_questions`, and forecast.
 
-        When `self.queue_rank` is set, ranks each eligible question (lower
-        first, ties broken by close time) and moves questions ranked `None`
-        into `self.deferred_question_ids` alongside any sliced past
-        `max_questions`, then delegates asynchronously to
-        `super().forecast_questions`.
+        New questions are ranked with `self.queue_rank` (or rank 0 when unset).
+        Answered questions that satisfy `may_repeat()`, `read_already_forecasted() is True`,
+        and are not `ConditionalQuestion` are recorded in `self.answered_question_ids`
+        (and `self.unknown_time_ids` when their last forecast time cannot be read).
+        When `self.repeat_rank` is set, candidates with a non-None rank are copied
+        with `already_forecasted=False` and sorted alongside new questions; those
+        past `max_questions` go to `deferred_question_ids`, while candidates with
+        rank None stay in `skipped`.
         """
+        answered_ids: list[int] = []
+        unknown_ids: list[int] = []
+        skipped: list[MetaculusQuestion] = []
+        eligible_new: list[MetaculusQuestion] = []
+        ranked: list[tuple[int, tuple[int, datetime, int], MetaculusQuestion]] = []
+        held_back: list[MetaculusQuestion] = []
+
+        repeat_fn = self.repeat_rank
         if self.skip_previously_forecasted_questions:  # type: ignore[attr-defined]
-            skipped = [q for q in questions if q.already_forecasted]
-            eligible = [q for q in questions if not q.already_forecasted]
+            for q in questions:
+                if not q.already_forecasted:
+                    eligible_new.append(q)
+                    continue
+                is_candidate = (
+                    not isinstance(q, ConditionalQuestion)
+                    and read_already_forecasted(q) is True
+                    and may_repeat(q)
+                )
+                if not is_candidate:
+                    skipped.append(q)
+                    continue
+                qid = q.id_of_question
+                last_at = _read_last_forecast_time(q)
+                if qid is not None:
+                    answered_ids.append(qid)
+                    if last_at is None:
+                        unknown_ids.append(qid)
+                if repeat_fn is None or qid is None:
+                    skipped.append(q)
+                    continue
+                r_rank = repeat_fn(qid, last_at)
+                if r_rank is None:
+                    skipped.append(q)
+                else:
+                    q_copy = q.model_copy(update={"already_forecasted": False})
+                    ranked.append((r_rank, _queue_sort_key(q), q_copy))
         else:
-            skipped = []
-            eligible = list(questions)
+            eligible_new = list(questions)
+
+        self.answered_question_ids = tuple(answered_ids)
+        self.unknown_time_ids = tuple(unknown_ids)
 
         rank_fn = self.queue_rank
         if rank_fn is None:
-            ordered = sorted(eligible, key=_queue_sort_key)
-            held_back: list[MetaculusQuestion] = []
+            for q in eligible_new:
+                ranked.append((0, _queue_sort_key(q), q))
         else:
-            ranked: list[tuple[int, tuple[int, datetime, int], MetaculusQuestion]] = []
-            held_back = []
-            for q in eligible:
+            for q in eligible_new:
                 rank = 0 if q.id_of_question is None else rank_fn(q.id_of_question)
                 if rank is None:
                     held_back.append(q)
                 else:
                     ranked.append((rank, _queue_sort_key(q), q))
-            ranked.sort(key=lambda item: (item[0], item[1]))
-            ordered = [item[2] for item in ranked]
-            held_back.sort(key=_queue_sort_key)
+
+        ranked.sort(key=lambda item: (item[0], item[1]))
+        ordered = [item[2] for item in ranked]
+        held_back.sort(key=_queue_sort_key)
 
         if self.max_questions is not None:
             selected = ordered[: self.max_questions]
@@ -360,6 +420,7 @@ class MemberGuardMixin:
     _pending_comments: PendingComments | None = None
     _withholding_enabled: bool = False
     _release_history: ReleaseHistory | None = None
+    _limit_history: ReleaseHistory | None = None
     _withheld_this_run: list[tuple[int, datetime]] | None = None
 
     def enable_withholding(self) -> None:
@@ -368,9 +429,19 @@ class MemberGuardMixin:
         if self._withheld_this_run is None:
             self._withheld_this_run = []
 
-    def set_release_history(self, history: ReleaseHistory) -> None:
-        """Attach earlier publishing release decisions so retries and daily caps carry over."""
+    def set_release_history(
+        self,
+        history: ReleaseHistory | None,
+        *,
+        limit_history: ReleaseHistory | None = None,
+    ) -> None:
+        """Attach earlier publishing release decisions so retries and daily caps carry over.
+
+        `limit_history` (default: `history`) feeds only the count of withheld
+        questions in the last 24 hours.
+        """
         self._release_history = history
+        self._limit_history = limit_history if limit_history is not None else history
         self._withheld_this_run = []
 
     def configure_publishing(
@@ -407,8 +478,9 @@ class MemberGuardMixin:
         earlier = history.postponed.get(qid) if (history is not None and valid_qid) else None
 
         cutoff_24h = now_utc - timedelta(hours=24)
+        limit_hist = self._limit_history if self._limit_history is not None else history
         withheld_ids: set[int] = (
-            set(history.withheld_since(cutoff_24h)) if history is not None else set()
+            set(limit_hist.withheld_since(cutoff_24h)) if limit_hist is not None else set()
         )
         for w_qid, w_at in self._withheld_this_run or ():
             if w_at > cutoff_24h:
@@ -599,6 +671,14 @@ class MemberGuardMixin:
                 raise PublishNotAllowed(
                     f"Cannot verify MiniBench labels for question {question.id_of_question}; "
                     f"refusing to publish while minibench_allowed is false"
+                )
+            if (
+                self.skip_previously_forecasted_questions  # type: ignore[attr-defined]
+                and read_already_forecasted(question) is True
+                and not may_repeat(question)
+            ):
+                raise PublishNotAllowed(
+                    f"Question {question.id_of_question} already has our forecast"
                 )
 
         with (

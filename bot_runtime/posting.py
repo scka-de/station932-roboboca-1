@@ -12,10 +12,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import tempfile
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -58,6 +59,23 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _has_matching_forecast(history: Sequence[Any], saved_at: datetime) -> bool:
+    """Return True if any entry in `history` has numeric `start_time >= saved_at - 60s`."""
+    cutoff_ts = (_to_utc(saved_at) - _COMMENT_CLOCK_SKEW).timestamp()
+    for entry in history:
+        if not isinstance(entry, Mapping):
+            continue
+        raw_start = entry.get("start_time")
+        if (
+            isinstance(raw_start, (int, float))
+            and not isinstance(raw_start, bool)
+            and math.isfinite(raw_start)
+            and float(raw_start) >= cutoff_ts
+        ):
+            return True
+    return False
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
@@ -359,7 +377,7 @@ def settle_comments(
             waiting.append(comment.question_id)
             continue
 
-        if not history:
+        if not _has_matching_forecast(history, comment.saved_at):
             if age > _DROP_NO_FORECAST_AGE:
                 pending.remove(comment.question_id)
                 dropped.append(comment.question_id)

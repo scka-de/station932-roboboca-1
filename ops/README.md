@@ -23,11 +23,14 @@ In the public bot fork:
    - `METACULUS_TOKEN`
    - `GEMINI_API_KEY`
    - `OPENROUTER_API_KEY`
+   - `TAVILY_API_KEY`
+   - `FRED_API_KEY`
    - `HEARTBEAT_CYCLE_SECRET` (from step 5)
    - `HEARTBEAT_COVERAGE_SECRET` (from step 5)
    - `LOG_REPO` (`<owner>/<private-log-repo>`)
    - `LOG_REPO_KEY` (the private SSH deploy key from step 2)
 4. Open **Settings -> Secrets and variables -> Actions -> Secrets** and verify that the list of **repository** secrets is **empty**. Because secrets exist only in the `bot` environment, template workflows cannot read them even if enabled by mistake.
+5. Keep the log repository **private**, including after the season ends: with the tool-using agent enabled, it stores archived web pages, search snippets, and FRED figures.
 
 ## 4. Prepare branches and disable template workflows
 
@@ -77,6 +80,7 @@ Create a fine-grained personal access token scoped to **only this bot repository
   - **Ended or unknown tournament:** remove an ended season from `bot_target.toml` the same day so the open incident clears and does not mask later alerts.
   - **Refused comment:** check `forecast_log/comments_refused/` to see why Metaculus rejected the rationale comment.
   - **Withheld too often / withheld limit reached:** three or more forecasts were withheld in 24 hours, or a forecast far from a market price was sent because that limit was reached. Check the report and `events.jsonl` to see whether a defect is causing false mismatches.
+  - **Rehearsal given up after 3 tries:** a repeated testing-area question failed three times in the current rehearsal round. This is usually a model outage; inspect that question's errors in the report.
   - **Money alarm:** read `STOPPED` and the report before resuming.
 - **What you may and may not do while questions are open:**
   - **Allowed:** restart the bot, rotate or fix an API key, clear `STOPPED` after verifying billing, fix `bot_target.toml`, accept a known question in `known_questions.txt`, repair a defect, or switch the bot off.
@@ -85,7 +89,23 @@ Create a fine-grained personal access token scoped to **only this bot repository
 ## 10. Day-to-day operations
 
 - **Switch off:** Set repository variable `BOT_ENABLED` to `false`.
-- **Deploy new bot code:** Advance the `live` branch to the reviewed commit and push `live`. (Only update `main` if `.github/workflows/bot_runs.yaml` itself changed.)
+- **Order of a deployment that adds secrets or workflow edits:**
+  1. Add any new secrets to the GitHub environment `bot` (step 3).
+  2. Put the updated `.github/workflows/bot_runs.yaml` on `main` (the older code ignores extra environment variables).
+  3. Advance and push the `live` branch to the reviewed commit.
+  4. Click **Run workflow** once on `main` and check the single public status line.
+  - **Way back:** point `live` back to the previous commit and push; extra environment variables in the workflow do no harm.
+- **Deploy new bot code (no workflow/secret changes):** Advance the `live` branch to the reviewed commit and push `live`.
+- **Rehearsal rounds (testing area on GitHub Actions only):**
+  - When `bot_target.toml` lists only `bot-testing-area`, the bot automatically repeats answered testing-area questions whose newest Metaculus forecast is at least 12 hours old. A new round starts whenever the bot version (`variant`, `config_hash`, `source_hash`) changes, or 3 days after the previous round started. New unanswered questions still go first, and each repeated question gets at most 3 tries (the third waits 12 hours).
+  - Read the `REHEARSAL` block printed after the summary in the private report:
+    - `late` (not sent or withheld within 3 hours of the first try): limit **1**
+    - `first try failed` (first try ended without sent, withheld, or postponed): limit **3**
+    - `nothing read` (sent without reading any source): limit **1**
+    - `cut short` (stopped early by time or model timeout): informational, no limit
+    - `with a price`: how many questions had a usable market price (`0` means withholding was not exercised)
+  - A version passes rehearsal only after **two rounds marked `PASSED` on different days** (with no hidden failed runs in GitHub Actions, no money alarm, and no refused comments). **`PASSED` allows only continuing to run in the testing area**; it does not prove seasonal coverage or forecast quality, and Gemma results do not carry over to another model.
+  - Do **not** run `python -m evaluation score` to compare versions on repeated testing-area questions: official scores are attached per question rather than per version, and versions forecast on different days.
 - **Accept a known question:** Add its integer question id on its own line in `known_questions.txt` in the private log repository (anything after `#` is ignored) and commit/push.
 - **Restart after a money alarm (`STOPPED`):** Read `STOPPED` and the matching report/events in the private log repository to see which model reported a charge, confirm billing and model config are safe, then delete `STOPPED` from the private log repository and push.
 
@@ -108,7 +128,7 @@ Then:
 
 Only the first MiniBench entry counts for the credit bonus, so this decision is separate from the seasonal tournament and cannot be undone. Before enabling it:
 
-1. Confirm the exact same commit and profile have already run cleanly in the testing area.
+1. Confirm the exact same commit, version, and model that will compete have already passed **two rehearsal rounds on different days** in the testing area, with no later change in `run_bot.py`, `ops/`, `forecast_log/`, or the locked libraries without a new round.
 2. Open the MiniBench page on Metaculus and confirm **no round is currently open**.
 
 Then:

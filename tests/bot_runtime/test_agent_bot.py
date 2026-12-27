@@ -41,7 +41,7 @@ _AGENT_FREE_FAST: Profile = replace(
         replace(link, min_interval_s=0.0, tokens_per_minute=None) for link in _AGENT_FREE.forecast
     ),
 )
-_TEMPLATE_DEFAULT: Profile = _BOOK.profiles[_BOOK.default_profile]
+_TEMPLATE_DEFAULT: Profile = _BOOK.profiles["baseline-noresearch"]
 
 
 def _block_network(*args: Any, **kwargs: Any) -> Any:

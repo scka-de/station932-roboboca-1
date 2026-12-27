@@ -6,7 +6,7 @@
 # Never store API keys or secrets in this file.
 
 schema_version = 1
-default_profile = "baseline-noresearch"
+default_profile = "agent-free-careful"
 
 [spending]                  # USD; paid models never run while either is 0
 max_usd_per_run = 0.0
@@ -327,7 +327,7 @@ max_context_chars = 36000
 early_answer = true
 
 [profiles.agent-free-careful]
-description = "agent-free-methods that tries again, then withholds, when far from a price. Dry run only."
+description = "The bot that runs in the testing area: one method per kind of question; tries again, then withholds, when far from a price. Needs an account in the EEA, Switzerland or the UK for the fred tool."
 engine = "agent"
 forecast = ["gemma-31b", "gemma-26b"]
 researcher = "no_research"

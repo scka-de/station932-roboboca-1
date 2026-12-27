@@ -727,6 +727,7 @@ def main(
                 store=store,
                 run_label=args.mode,
             )
+            rehearsal_key: Any = None
             if args.publish:
                 pub_tournaments = (
                     target.tournaments
@@ -744,21 +745,23 @@ def main(
                         minibench_allowed=pub_minibench,
                         pending=pending,
                     )
+                all_events: list[Any] | None = None
+                attempts: Any = None
+                release_history: Any = None
+                use_cool_down = (args.mode != "tournament") or (
+                    target is not None and target.tournaments == (ALLOWED_TOURNAMENT_SLUG,)
+                )
                 try:
-                    from forecast_log.releases import ReleaseHistory, read_release_history
+                    from forecast_log.releases import read_release_history
                     from ops.queue import queue_rank, read_attempts
 
                     now_utc = datetime.now(UTC)
                     all_events = store.read_events().records
                     attempts = read_attempts(all_events, now=now_utc)
-                    release_history: ReleaseHistory | None = None
                     if profile.low_confidence == "withhold":
                         release_history = read_release_history(all_events)
                         if hasattr(bot, "set_release_history"):
                             bot.set_release_history(release_history)
-                    use_cool_down = (args.mode != "tournament") or (
-                        target is not None and target.tournaments == (ALLOWED_TOURNAMENT_SLUG,)
-                    )
                     bot.queue_rank = (
                         lambda qid, _a=attempts, _n=now_utc, _cd=use_cool_down, _h=release_history: (
                             queue_rank(qid, _a, now=_n, cool_down=_cd, history=_h)
@@ -769,6 +772,86 @@ def main(
                         "Could not read attempt history for queue order (%s); using default order",
                         type(exc).__name__,
                     )
+
+                if (
+                    args.mode == "tournament"
+                    and target is not None
+                    and target.tournaments == (ALLOWED_TOURNAMENT_SLUG,)
+                    and os.environ.get("GITHUB_ACTIONS") == "true"
+                ):
+                    try:
+                        from forecast_log.releases import read_release_history
+                        from ops.queue import queue_rank, read_attempts
+                        from ops.rehearsal import VersionKey, read_rounds, repeat_rank
+
+                        cfg_hash, src_hash = bot.log_identity()
+                        if not cfg_hash or cfg_hash == "unknown" or src_hash is None:
+                            logging.getLogger("run_bot").warning(
+                                "Rehearsal is off for this run "
+                                "(unusable log identity: config_hash=%s source_hash=%s)",
+                                cfg_hash,
+                                src_hash,
+                            )
+                        else:
+                            r_now = datetime.now(UTC)
+                            r_events = (
+                                all_events
+                                if all_events is not None
+                                else store.read_events().records
+                            )
+                            r_key = VersionKey(profile.name, cfg_hash, src_hash)
+                            r_rounds = read_rounds(r_events, r_key, now=r_now)
+                            current_round = r_rounds[-1]
+                            r_attempts = (
+                                attempts
+                                if attempts is not None
+                                else read_attempts(r_events, now=r_now)
+                            )
+                            r_round_hist = (
+                                current_round.history
+                                if profile.low_confidence == "withhold"
+                                else None
+                            )
+                            r_limit_hist = (
+                                release_history
+                                if release_history is not None
+                                else (
+                                    read_release_history(r_events)
+                                    if profile.low_confidence == "withhold"
+                                    else None
+                                )
+                            )
+
+                            def _rehearsal_queue_rank(
+                                qid: int,
+                                _a: Any = r_attempts,
+                                _n: datetime = r_now,
+                                _cd: bool = use_cool_down,
+                                _h: Any = r_round_hist,
+                            ) -> int | None:
+                                return queue_rank(qid, _a, now=_n, cool_down=_cd, history=_h)
+
+                            def _rehearsal_repeat_rank(
+                                qid: int,
+                                last_at: datetime | None,
+                                _rd: Any = current_round,
+                                _n: datetime = r_now,
+                            ) -> int | None:
+                                return repeat_rank(qid, last_at, _rd, now=_n)
+
+                            if profile.low_confidence == "withhold" and hasattr(
+                                bot, "set_release_history"
+                            ):
+                                bot.set_release_history(
+                                    current_round.history, limit_history=r_limit_hist
+                                )
+                            bot.queue_rank = _rehearsal_queue_rank
+                            bot.repeat_rank = _rehearsal_repeat_rank
+                            rehearsal_key = r_key
+                    except Exception as exc:  # noqa: BLE001 - fall back to step 1 on rehearsal error
+                        logging.getLogger("run_bot").warning(
+                            "Rehearsal is off for this run (%s)", type(exc).__name__
+                        )
 
             print(f"Forecasting with {profile_name}. This can take several minutes.")
             if "fred" in profile.tools:
@@ -915,6 +998,55 @@ def main(
                             f"MONEY ALARM: {_format_alarm(alarm)}. "
                             "This model should be free. Stop and check."
                         )
+                    )
+
+            if rehearsal_key is not None:
+                try:
+                    from ops.rehearsal import describe_rounds, given_up, read_rounds
+
+                    post_now = datetime.now(UTC)
+                    post_events = store.read_events().records
+                    post_rounds = read_rounds(post_events, rehearsal_key, now=post_now)
+                    post_current = post_rounds[-1]
+                    answered_ids = tuple(getattr(bot, "answered_question_ids", ()))
+                    unknown_ids = tuple(getattr(bot, "unknown_time_ids", ()))
+
+                    this_run_id = getattr(bot, "last_run_id", None)
+                    this_run_qids: set[int] = set()
+                    if this_run_id is not None:
+                        for ev in post_events:
+                            if ev.event == "run_started" and ev.run_id == this_run_id:
+                                for raw_qid in ev.data.get("question_ids") or ():
+                                    if isinstance(raw_qid, int) and not isinstance(raw_qid, bool):
+                                        this_run_qids.add(raw_qid)
+                    newly_given_up = [
+                        qid for qid in given_up(answered_ids, post_current) if qid in this_run_qids
+                    ]
+                    if newly_given_up:
+                        store.append_event(
+                            LogEvent(
+                                schema_version=SCHEMA_VERSION,
+                                event="rehearsal_given_up",
+                                run_id=this_run_id or uuid.uuid4().hex,
+                                at=post_now.isoformat(),
+                                question_id=None,
+                                data={"question_ids": newly_given_up},
+                            )
+                        )
+
+                    report_lines = describe_rounds(
+                        answered_ids,
+                        post_rounds,
+                        unknown_time=unknown_ids,
+                        now=post_now,
+                    )
+                    if report_lines:
+                        print()
+                        for line in report_lines:
+                            print(redact(line))
+                except Exception as exc:  # noqa: BLE001 - rehearsal reporting never changes exit_code
+                    logging.getLogger("run_bot").warning(
+                        "Could not finish rehearsal report (%s)", type(exc).__name__
                     )
 
             return exit_code

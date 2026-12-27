@@ -20,6 +20,31 @@ from bot_runtime.settings import ModelLink
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REAL_PROFILES_PATH = REPO_ROOT / "bot_profiles.toml"
 
+
+def write_profiles_with_default(dest: Path, default_name: str, *, fast: bool = False) -> Path:
+    """Copy `bot_profiles.toml` to `dest` with `default_profile = default_name`, failing if unreplaced."""
+    import re
+
+    raw = REAL_PROFILES_PATH.read_text(encoding="utf-8")
+    edited, count = re.subn(
+        r'^default_profile\s*=\s*"[^"]+"',
+        f'default_profile = "{default_name}"',
+        raw,
+        count=1,
+        flags=re.MULTILINE,
+    )
+    if count != 1:
+        raise AssertionError(
+            f"Expected 1 default_profile line in {REAL_PROFILES_PATH}, got {count}"
+        )
+    if fast:
+        edited = edited.replace("min_interval_s = 2.2", "min_interval_s = 0.0").replace(
+            "tokens_per_minute = 14400", "# tokens_per_minute removed for fast test"
+        )
+    dest.write_text(edited, encoding="utf-8")
+    return dest
+
+
 BASE_TOML = """
 schema_version = 1
 default_profile = "base"
@@ -92,7 +117,7 @@ class TestProfiles(unittest.TestCase):
 
     def test_default_profile_matches_baseline_settings(self) -> None:
         book = load_profiles(REAL_PROFILES_PATH)
-        self.assertEqual(book.default_profile, "baseline-noresearch")
+        self.assertEqual(book.default_profile, "agent-free-careful")
         prof = book.profiles["baseline-noresearch"]
 
         expected_forecast = (
@@ -823,9 +848,9 @@ max_context_chars = 36000
 
     def test_r8_r9_low_confidence_option_profile_and_existing_hashes(self) -> None:
         real_book = load_profiles(REAL_PROFILES_PATH)
-        self.assertEqual(real_book.default_profile, "baseline-noresearch")
+        self.assertEqual(real_book.default_profile, "agent-free-careful")
 
-        # R9: existing profiles do not carry low_confidence in identity/metadata
+        # R9 / S4: existing profiles do not carry low_confidence in identity/metadata
         for name, prof in real_book.profiles.items():
             if name == "agent-free-careful":
                 continue
@@ -833,12 +858,14 @@ max_context_chars = 36000
             self.assertNotIn("low_confidence", strategy_identity(prof), name)
             self.assertNotIn("low_confidence", run_metadata(real_book, prof)["identity"], name)
 
-        # New profile copies agent-free-methods plus low_confidence = "withhold"
+        # Careful profile copies agent-free-methods plus low_confidence = "withhold"
         careful = real_book.profiles["agent-free-careful"]
         parent = real_book.profiles["agent-free-methods"]
         self.assertEqual(
             careful.description,
-            "agent-free-methods that tries again, then withholds, when far from a price. Dry run only.",
+            "The bot that runs in the testing area: one method per kind of question; "
+            "tries again, then withholds, when far from a price. Needs an account in "
+            "the EEA, Switzerland or the UK for the fred tool.",
         )
         self.assertEqual(careful.forecast, parent.forecast)
         self.assertEqual(careful.tools, parent.tools)

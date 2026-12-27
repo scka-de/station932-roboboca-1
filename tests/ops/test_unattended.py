@@ -1037,15 +1037,17 @@ class TestUnattendedCycle(unittest.TestCase):
         repo_root = Path(__file__).resolve().parents[2]
         real_profiles = repo_root / "bot_profiles.toml"
 
-        # 3a: shipped default (baseline-noresearch) -> False; careful default -> True
-        self.assertFalse(_default_profile_withholds(real_profiles))
-        careful_toml = real_profiles.read_text(encoding="utf-8").replace(
-            'default_profile = "baseline-noresearch"',
-            'default_profile = "agent-free-careful"',
-            1,
+        from tests.bot_runtime.test_profiles import write_profiles_with_default
+
+        # S3 / 3a: real file (agent-free-careful default) -> True; baseline-noresearch copy -> False
+        self.assertTrue(_default_profile_withholds(real_profiles))
+        base_path = write_profiles_with_default(
+            self.tmp / "baseline_default.toml", "baseline-noresearch"
         )
-        careful_path = self.tmp / "careful_default.toml"
-        careful_path.write_text(careful_toml, encoding="utf-8")
+        self.assertFalse(_default_profile_withholds(base_path))
+        careful_path = write_profiles_with_default(
+            self.tmp / "careful_default.toml", "agent-free-careful"
+        )
         self.assertTrue(_default_profile_withholds(careful_path))
         self.assertFalse(_default_profile_withholds(self.tmp / "nonexistent.toml"))
 
@@ -1065,6 +1067,65 @@ class TestUnattendedCycle(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("withholding_on", captured["kwargs"])
         self.assertIs(captured["kwargs"]["withholding_on"], _default_profile_withholds)
+
+    def test_u1_rehearsal_given_up_triggers_urgent_only_in_same_cycle(self) -> None:
+        t0 = datetime(2027, 1, 10, 12, 0, tzinfo=UTC)
+        cycle_url = self.base_env["HEARTBEAT_CYCLE_SECRET"]
+        cov_url = self.base_env["HEARTBEAT_COVERAGE_SECRET"]
+        cov_fail = cov_url + "/fail"
+
+        _, work_u1 = self._make_repo("u1_rehearsal")
+        (work_u1 / "started_at.txt").write_text("2027-01-09T00:00:00+00:00\n", encoding="utf-8")
+
+        def bot_gives_up(_cmd: Sequence[str], _out: Path, _env: Mapping[str, str]) -> int:
+            _write_event(work_u1, "rehearsal_given_up", t0, {"question_ids": [43326]})
+            _write_event(work_u1, "run_finished", t0 + timedelta(seconds=1), {"log_failures": 0})
+            return 0
+
+        sigs_now: list[str] = []
+        rc_now = run_cycle(
+            work_u1,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t0,
+            run_bot=bot_gives_up,
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _s: [_ok_state(1)],
+            signal=lambda url: (sigs_now.append(url), True)[1],
+            echo=lambda _: None,
+        )
+        self.assertEqual(rc_now, 0)
+        self.assertEqual(sigs_now, [cycle_url, cov_fail])
+        rep_now = (
+            work_u1 / "reports" / t0.strftime("%Y-%m-%d") / f"{t0.strftime('%H%M%S')}.txt"
+        ).read_text(encoding="utf-8")
+        self.assertIn("rehearsal: given up after 3 tries: 43326", rep_now)
+
+        # Next cycle 20 min later: previous cycle's rehearsal_given_up does not trigger /fail
+        t_next = t0 + timedelta(minutes=20)
+
+        def bot_clean(_cmd: Sequence[str], _out: Path, _env: Mapping[str, str]) -> int:
+            _write_event(
+                work_u1, "run_finished", t_next + timedelta(seconds=1), {"log_failures": 0}
+            )
+            return 0
+
+        sigs_next: list[str] = []
+        rc_next = run_cycle(
+            work_u1,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t_next,
+            run_bot=bot_clean,
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _s: [_ok_state(1)],
+            signal=lambda url: (sigs_next.append(url), True)[1],
+            echo=lambda _: None,
+        )
+        self.assertEqual(rc_next, 0)
+        self.assertEqual(sigs_next, [cycle_url, cov_url])
 
     def test_case_11_run_bot_process_interrupts_at_limit_and_keeps_last_line(self) -> None:
         child = (

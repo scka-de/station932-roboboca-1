@@ -52,5 +52,7 @@ jobs:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+          FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
           HEARTBEAT_CYCLE_SECRET: ${{ secrets.HEARTBEAT_CYCLE_SECRET }}
           HEARTBEAT_COVERAGE_SECRET: ${{ secrets.HEARTBEAT_COVERAGE_SECRET }}

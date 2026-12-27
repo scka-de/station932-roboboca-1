@@ -253,16 +253,17 @@ def _allocate_report_path(log_repo: Path, cycle_start: datetime) -> Path:
 def _read_cycle_events(
     forecast_log_dir: Path,
     cycle_start: datetime,
-) -> tuple[list[str], bool]:
-    """Inspect log events written at or after `cycle_start` for money alarms and clean finish."""
+) -> tuple[list[str], bool, tuple[int, ...]]:
+    """Inspect log events written at or after `cycle_start` for alarms, clean finish, and rehearsal give-ups."""
     store = ForecastLogStore(forecast_log_dir)
     try:
         events = store.read_events().records
     except OSError:
-        return [], False
+        return [], False, ()
 
     alarm_models: list[str] = []
     clean_finish = False
+    given_up_ids: set[int] = set()
     for ev in events:
         try:
             ev_dt = parse_utc_datetime(ev.at)
@@ -278,8 +279,14 @@ def _read_cycle_events(
             lf = ev.data.get("log_failures")
             if isinstance(lf, int) and not isinstance(lf, bool) and lf == 0:
                 clean_finish = True
+        elif ev.event == "rehearsal_given_up":
+            raw_ids = ev.data.get("question_ids")
+            if isinstance(raw_ids, list):
+                for item in raw_ids:
+                    if isinstance(item, int) and not isinstance(item, bool):
+                        given_up_ids.add(item)
 
-    return alarm_models, clean_finish
+    return alarm_models, clean_finish, tuple(sorted(given_up_ids))
 
 
 def _read_release_events(
@@ -410,9 +417,11 @@ def run_cycle(
                 bot_ran = True
                 bot_status = "timeout" if bot_rc is None else str(bot_rc)
 
-        # 4. Check for money_alarm, run_finished, and refused comments written during this cycle.
+        # 4. Check for money_alarm, run_finished, rehearsal_given_up, and refused comments in this cycle.
         step = "money_alarm"
-        alarm_models, has_clean_finish = _read_cycle_events(forecast_log_dir, cycle_start)
+        alarm_models, has_clean_finish, rehearsal_given_up = _read_cycle_events(
+            forecast_log_dir, cycle_start
+        )
         stopped_written_now = False
         if alarm_models and not stopped_existed:
             models_text = redact(", ".join(alarm_models), environ)
@@ -423,6 +432,9 @@ def run_cycle(
             stopped_written_now = True
         if alarm_models:
             urgent_causes.append("money alarm: " + ", ".join(alarm_models))
+        if rehearsal_given_up:
+            ids_str = ", ".join(str(q) for q in rehearsal_given_up)
+            urgent_causes.append(f"rehearsal: given up after 3 tries: {ids_str}")
 
         refused_now = PendingComments(forecast_log_dir).refused_since(cycle_start)
         if refused_now:

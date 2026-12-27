@@ -41,6 +41,7 @@ def _client() -> GuardedMetaculusClient:
 class TestSettleComments(unittest.TestCase):
     def setUp(self) -> None:
         self.now = datetime(2027, 2, 1, 12, 0, 0, tzinfo=UTC)
+        self.recent_entry = {"start_time": (self.now - timedelta(minutes=5)).timestamp()}
 
     def test_s1_comment_60s_vs_61s_before_saved_at(self) -> None:
         saved_at = self.now - timedelta(minutes=10)
@@ -57,7 +58,12 @@ class TestSettleComments(unittest.TestCase):
                         if url.endswith("/posts/201/"):
                             return _Resp(
                                 200,
-                                {"question": {"id": 101, "my_forecasts": {"history": [{"x": 1}]}}},
+                                {
+                                    "question": {
+                                        "id": 101,
+                                        "my_forecasts": {"history": [self.recent_entry]},
+                                    }
+                                },
                             )
                         return _Resp(200, {"results": [{"on_post": 201, "created_at": _created}]})
 
@@ -101,7 +107,8 @@ class TestSettleComments(unittest.TestCase):
                     return _Resp(200, {"id": 99})
                 if url.endswith("/posts/201/"):
                     return _Resp(
-                        200, {"question": {"id": 101, "my_forecasts": {"history": [{"x": 1}]}}}
+                        200,
+                        {"question": {"id": 101, "my_forecasts": {"history": [self.recent_entry]}}},
                     )
                 return _Resp(503)
 
@@ -131,7 +138,12 @@ class TestSettleComments(unittest.TestCase):
                         if url.endswith("/posts/201/"):
                             return _Resp(
                                 200,
-                                {"question": {"id": 101, "my_forecasts": {"history": [{"x": 1}]}}},
+                                {
+                                    "question": {
+                                        "id": 101,
+                                        "my_forecasts": {"history": [self.recent_entry]},
+                                    }
+                                },
                             )
                         return _Resp(200, _payload)
 
@@ -181,7 +193,12 @@ class TestSettleComments(unittest.TestCase):
                         if url.endswith("/posts/201/"):
                             return _Resp(
                                 200,
-                                {"question": {"id": 101, "my_forecasts": {"history": [{"x": 1}]}}},
+                                {
+                                    "question": {
+                                        "id": 101,
+                                        "my_forecasts": {"history": [self.recent_entry]},
+                                    }
+                                },
                             )
                         return _Resp(200, {"results": []})
 
@@ -234,7 +251,12 @@ class TestSettleComments(unittest.TestCase):
                     pid = int(url.rstrip("/").rsplit("/", 1)[-1])
                     return _Resp(
                         200,
-                        {"question": {"id": pid - 100, "my_forecasts": {"history": [{"x": 1}]}}},
+                        {
+                            "question": {
+                                "id": pid - 100,
+                                "my_forecasts": {"history": [self.recent_entry]},
+                            }
+                        },
                     )
                 return _Resp(200, {"results": []})
 
@@ -283,7 +305,7 @@ class TestSettleComments(unittest.TestCase):
                             "group_of_questions": {
                                 "questions": [
                                     {"id": 301, "my_forecasts": {"history": []}},
-                                    {"id": 302, "my_forecasts": {"history": [{"x": 1}]}},
+                                    {"id": 302, "my_forecasts": {"history": [self.recent_entry]}},
                                 ]
                             }
                         },
@@ -310,7 +332,8 @@ class TestSettleComments(unittest.TestCase):
                     return _Resp(200, {"id": 99})
                 if url.endswith("/posts/201/"):
                     return _Resp(
-                        200, {"question": {"id": 101, "my_forecasts": {"history": [{"x": 1}]}}}
+                        200,
+                        {"question": {"id": 101, "my_forecasts": {"history": [self.recent_entry]}}},
                     )
                 return _Resp(200, {"results": []})
 
@@ -328,6 +351,83 @@ class TestSettleComments(unittest.TestCase):
             self.assertEqual(
                 pending.refused_since(self.now - timedelta(seconds=5)), ["999.json.reason.json"]
             )
+
+    def test_c1_c2_comment_requires_forecast_at_or_after_saved_at_minus_60s(self) -> None:
+        saved_at = datetime(2027, 2, 1, 10, 0, 0, tzinfo=UTC)
+        old_entry = {"start_time": (saved_at - timedelta(days=7)).timestamp()}
+
+        # C1: only last week's forecast -> waits at 30 min, dropped at 61 min; never sent
+        for age_min, expect_dropped in ((30, False), (61, True)):
+            with self.subTest(case="C1", age_min=age_min):
+                with tempfile.TemporaryDirectory() as tmp:
+                    pending = PendingComments(Path(tmp))
+                    pending.save(PendingComment(101, 201, "reasoning", saved_at))
+
+                    def fake_get_c1(url: str, **kw: Any) -> _Resp:
+                        if url.endswith("/users/me/"):
+                            return _Resp(200, {"id": 99})
+                        if url.endswith("/posts/201/"):
+                            return _Resp(
+                                200,
+                                {"question": {"id": 101, "my_forecasts": {"history": [old_entry]}}},
+                            )
+                        raise AssertionError(f"should not read comments or post: {url}")
+
+                    now_c1 = saved_at + timedelta(minutes=age_min)
+                    res = settle_comments(
+                        _client(), pending, now=lambda _n=now_c1: _n, get=fake_get_c1
+                    )
+                    self.assertEqual(res.sent, ())
+                    if expect_dropped:
+                        self.assertEqual(res.dropped, (101,))
+                        self.assertEqual(pending.read(), ([], []))
+                    else:
+                        self.assertEqual(res.waiting, (101,))
+                        self.assertEqual([c.question_id for c in pending.read()[0]], [101])
+
+        # C2: old forecast + one at 09:59:30 or 10:00:20 -> sent
+        for delta_s in (-30, 20):
+            with self.subTest(case="C2", delta_s=delta_s):
+                with tempfile.TemporaryDirectory() as tmp:
+                    pending = PendingComments(Path(tmp))
+                    pending.save(PendingComment(101, 201, "reasoning", saved_at))
+                    match_entry = {
+                        "start_time": (saved_at + timedelta(seconds=delta_s)).timestamp()
+                    }
+
+                    def fake_get_c2(
+                        url: str, *, _m: dict[str, float] = match_entry, **kw: Any
+                    ) -> _Resp:
+                        if url.endswith("/users/me/"):
+                            return _Resp(200, {"id": 99})
+                        if url.endswith("/posts/201/"):
+                            return _Resp(
+                                200,
+                                {
+                                    "question": {
+                                        "id": 101,
+                                        "my_forecasts": {"history": [old_entry, _m]},
+                                    }
+                                },
+                            )
+                        return _Resp(200, {"results": []})
+
+                    posted: list[Any] = []
+                    with patch(
+                        "forecasting_tools.helpers.metaculus_client.requests.post",
+                        side_effect=lambda *a, _p=posted, **k: (
+                            _p.append(a) or _Resp(200, {"id": 1})
+                        ),
+                    ):
+                        res = settle_comments(
+                            _client(),
+                            pending,
+                            now=lambda: saved_at + timedelta(minutes=5),
+                            get=fake_get_c2,
+                        )
+                    self.assertEqual(res.sent, (101,))
+                    self.assertEqual(len(posted), 1)
+                    self.assertEqual(pending.read(), ([], []))
 
 
 if __name__ == "__main__":

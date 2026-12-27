@@ -43,7 +43,7 @@ from tests.bot_runtime.test_resilient_llm import FakeClock, _make_response
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REAL_PROFILES_PATH = REPO_ROOT / "bot_profiles.toml"
 _DEFAULT_BOOK = load_profiles(REAL_PROFILES_PATH)
-_DEFAULT_PROFILE: Profile = _DEFAULT_BOOK.profiles[_DEFAULT_BOOK.default_profile]
+_DEFAULT_PROFILE: Profile = _DEFAULT_BOOK.profiles["baseline-noresearch"]
 
 
 def _block_network(*args: Any, **kwargs: Any) -> Any:

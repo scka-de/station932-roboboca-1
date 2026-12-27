@@ -39,6 +39,8 @@ class TestRunBotCli(unittest.TestCase):
             "METACULUS_TOKEN": "fake-metaculus-token-987654321",
             "GEMINI_API_KEY": "fake-gemini-secret-123456789",
             "OPENROUTER_API_KEY": "fake-openrouter-secret-111222333",
+            "FRED_API_KEY": "fake-fred-secret-111222333",
+            "TAVILY_API_KEY": "fake-tavily-secret-111222333",
         }
 
     def tearDown(self) -> None:
@@ -87,7 +89,8 @@ class TestRunBotCli(unittest.TestCase):
             )
         self.assertEqual(code, 0)
         text = out.getvalue()
-        self.assertIn("baseline-noresearch [default]", text)
+        self.assertIn("agent-free-careful [default]", text)
+        self.assertIn("baseline-noresearch:", text)
         self.assertIn("engine: template", text)
         self.assertIn("agent-free:", text)
         self.assertIn("engine: agent", text)
@@ -99,7 +102,6 @@ class TestRunBotCli(unittest.TestCase):
         self.assertIn("agent-nemotron-second:", text)
         self.assertIn("agent-free-early:", text)
         self.assertIn("agent-nemotron-early:", text)
-        self.assertIn("agent-free-careful:", text)
         self.assertIn(" | early_answer: on", text)
         self.assertIn(" | low_confidence: withhold", text)
         self.assertEqual(text.count("status: ready"), 6)
@@ -201,6 +203,22 @@ class TestRunBotCli(unittest.TestCase):
         self.assertEqual(code2, 2)
         self.assertIn("only the default profile may publish", err2.getvalue())
 
+        # S5: baseline-noresearch is no longer default, so --publish refuses with exit 2
+        out3, err3 = io.StringIO(), io.StringIO()
+        with (
+            patch.dict(os.environ, self.valid_env, clear=True),
+            redirect_stdout(out3),
+            redirect_stderr(err3),
+        ):
+            code3 = run_bot.main(
+                ["--mode", "test_questions", "--publish", "--profile", "baseline-noresearch"],
+                log_dir=self.log_dir,
+                lock_path=self.lock_path,
+                load_dotenv_file=False,
+            )
+        self.assertEqual(code3, 2)
+        self.assertIn("only the default profile may publish", err3.getvalue())
+
     def test_second_run_while_locked_exits_3(self) -> None:
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
         with open(self.lock_path, "a+", encoding="utf-8") as holder:
@@ -235,7 +253,7 @@ class TestRunBotCli(unittest.TestCase):
             redirect_stderr(err),
         ):
             code = run_bot.main(
-                ["--mode", "test_questions"],
+                ["--mode", "test_questions", "--profile", "baseline-noresearch"],
                 log_dir=self.log_dir,
                 lock_path=self.lock_path,
                 load_dotenv_file=False,
@@ -331,7 +349,7 @@ class TestRunBotCli(unittest.TestCase):
             redirect_stderr(err),
         ):
             code = run_bot.main(
-                ["--mode", "test_questions"],
+                ["--mode", "test_questions", "--profile", "baseline-noresearch"],
                 log_dir=self.log_dir,
                 lock_path=self.lock_path,
                 load_dotenv_file=False,
@@ -2270,7 +2288,13 @@ class TestRunBotCli(unittest.TestCase):
                     return _HttpResp(200, {"id": 99})
                 if url.endswith("/posts/1901/"):
                     return _HttpResp(
-                        200, {"question": {"id": 901, "my_forecasts": {"history": [{"x": 1}]}}}
+                        200,
+                        {
+                            "question": {
+                                "id": 901,
+                                "my_forecasts": {"history": [{"start_time": now_dt.timestamp()}]},
+                            }
+                        },
                     )
                 return _HttpResp(200, {"results": []})
 
