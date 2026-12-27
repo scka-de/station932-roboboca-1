@@ -7,7 +7,7 @@ import socket
 import tempfile
 import unittest
 from dataclasses import replace
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -21,7 +21,7 @@ from forecasting_tools.data_models.questions import (
 )
 from litellm.files.main import ModelResponse
 
-from agent.fred import FredSeries
+from agent.fred import FRED_API_NOTICE, FredSeries
 from agent.search import SearchHit
 from agent.tools import Toolbox, build_toolbox
 from agent.web import Page
@@ -1665,6 +1665,77 @@ class TestAgentBot(unittest.TestCase):
         self.assertIs(conf4.get("early"), True)
         self.assertEqual(conf4["reason"], "early_answer")
         self.assertEqual(conf4["level"], "unknown")
+
+    def test_build_agent_bot_passes_utc_today_to_toolbox_per_run(self) -> None:
+        # T22: utc_now on two days (second with negative offset crossing midnight) -> UTC date of each run
+        seen_todays: list[date | None] = []
+        current_now = [datetime(2026, 12, 24, 10, 0, tzinfo=UTC)]
+
+        def _record_toolbox(*args: Any, **kwargs: Any) -> Toolbox:
+            seen_todays.append(kwargs.get("today"))
+            return build_toolbox(*args, **kwargs)
+
+        with patch("bot_runtime.agent_bot.build_toolbox", side_effect=_record_toolbox):
+            bot = build_agent_bot(
+                profile=_AGENT_FREE_FAST,
+                run_metadata=run_metadata(_BOOK, _AGENT_FREE_FAST),
+                publish=False,
+                reforecast=True,
+                max_questions=2,
+                store=self.store,
+                run_label="test",
+                utc_now=lambda: current_now[0],
+            )
+            bot._make_toolbox()
+            current_now[0] = datetime(2026, 12, 25, 22, 30, tzinfo=timezone(timedelta(hours=-3)))
+            bot._make_toolbox()
+
+        self.assertEqual(seen_todays, [date(2026, 12, 24), date(2026, 12, 26)])
+
+    def test_fred_comment_includes_short_credit_and_full_notice(self) -> None:
+        # T23: comment of a run with FRED contains short credit and full notice on one line
+        bot = build_agent_bot(
+            profile=_AGENT_FREE_FAST,
+            run_metadata=run_metadata(_BOOK, _AGENT_FREE_FAST),
+            publish=False,
+            reforecast=True,
+            max_questions=1,
+            store=self.store,
+            run_label="test",
+            make_toolbox=_make_fake_toolbox_factory(_AGENT_FREE_FAST),
+        )
+        reasoning = (
+            "The latest FRED Treasury reading and empirical range support a moderate probability."
+        )
+        seq = iter(
+            [
+                json.dumps(
+                    {
+                        "tool": "fred_series",
+                        "args": {
+                            "series_id": "DGS10",
+                            "target_date": "2026-12-03",
+                            "threshold": 4.2,
+                        },
+                    }
+                ),
+                json.dumps(
+                    {"tool": "finish", "args": {"reasoning": reasoning, "probability": 0.45}}
+                ),
+            ]
+        )
+
+        async def _fred_model(
+            *, model: str, messages: list[dict[str, str]], **kwargs: Any
+        ) -> ModelResponse:
+            return _make_response(next(seq), model=model, cost=0.0)
+
+        with patch("forecasting_tools.ai_models.general_llm.acompletion", side_effect=_fred_model):
+            reports = asyncio.run(bot.forecast_questions([_make_binary(3401, 4401)]))
+
+        self.assertEqual(len(reports), 1)
+        expected_line = f"Data: FRED®, Federal Reserve Bank of St. Louis. {FRED_API_NOTICE}"
+        self.assertIn(expected_line, reports[0].explanation)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ blocked_domains = [
     "metaculus.com", "stlouisfed.org", "kalshi.com", "polymarket.com", "natesilver.net", "boxofficemojo.com", "mnd.gov.tw", "cmegroup.com", "espn.com", "votehub.com",
     "fiftyplusone.news", "db.nomics.world", "stockanalysis.com", "finance.yahoo.com", "ukmto.org", "understandingwar.org",
     "crisisgroup.org", "govtrack.us", "realclearpolitics.com", "realclearpolling.com",
+    "forecast.agenticlearning.ai",
 ]
 # Official documented APIs: their own terms apply, robots.txt is not consulted. Exact start of the address.
 api_prefixes = [

@@ -18,10 +18,14 @@ from typing import Any
 import requests
 
 _FRED_BASE = "https://api.stlouisfed.org/fred"
+FRED_API_NOTICE = (
+    "This product uses the FRED® API but is not endorsed or certified "
+    "by the Federal Reserve Bank of St. Louis."
+)
 _SERIES_ID_RE = re.compile(r"[A-Za-z0-9_]{1,60}")
 _TIMEOUT_S = 20.0
 _RETRY_DELAY_S = 2.0
-_RETRY_STATUSES = frozenset({502, 503})
+_RETRY_STATUSES = frozenset({500, 502, 503})
 _MAX_OBSERVATIONS = 1300
 _MAX_SEARCH_RESULTS = 8
 
@@ -59,7 +63,7 @@ class FredClient:
         self._sleep = sleep
 
     def _get_json(self, endpoint: str, params: dict[str, Any]) -> dict[str, Any]:
-        """Request one FRED JSON endpoint with one 2 s retry on connection/502/503 errors."""
+        """Request one FRED JSON endpoint with one 2 s retry on connection/500/502/503 errors."""
         url = f"{_FRED_BASE}/{endpoint}"
         full_params = {**params, "api_key": self._api_key, "file_type": "json"}
         get_fn = self._http_get if self._http_get is not None else requests.get

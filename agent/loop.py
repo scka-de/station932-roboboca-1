@@ -61,6 +61,7 @@ _MAX_TOOL_TIMEOUT_S = 45.0
 _MAX_LOG_ARG_CHARS = 300
 _MAX_LOG_ERROR_CHARS = 300
 _CHECK_TIME_MARGIN_S = 120.0
+_HINT_MIN_TIME_S = 300.0
 _MAX_AUTO_QUERY_CHARS = 300
 _MAX_CLASS_RAW_CHARS = 40
 _METHODS_TOP_KEYS = frozenset({"schema_version", "class"})
@@ -513,7 +514,10 @@ async def run_agent(
     price. When `early_answer=True`, asks for an `estimate` alongside tool
     calls after at least one result has been read, keeps the last valid
     estimate, and returns it (or a `held` estimate from an earlier try) if the
-    run breaks off on the final try. Emits one `agent_step` event per turn and
+    run breaks off on the final try. Gates tool hints by auto-search, remaining
+    replies, and remaining time based on the slowest model reply so far,
+    recording `hints` and `hint_withheld` on `agent_step` whenever a tool
+    produces a hint. Emits one `agent_step` event per turn and
     exactly one `agent_finished` event on every exit. Raises `AgentFailed` when
     no valid answer is produced, and lets non-timeout errors from `ask` pass
     through unchanged.
@@ -534,6 +538,7 @@ async def run_agent(
     notes: list[Note] = []
 
     step = 0
+    slowest_ask_s = 0.0
     bad_replies = 0
     bad_answers = 0
     cut_replies = 0
@@ -606,6 +611,8 @@ async def run_agent(
         text_sha256: str | None,
         log: dict[str, Any],
         cut_actions: int,
+        hints: tuple[str, ...] | None = None,
+        hint_withheld: str | None = None,
     ) -> None:
         payload: dict[str, Any] = {
             "step": step,
@@ -623,6 +630,9 @@ async def run_agent(
         }
         if early_answer:
             payload["estimate"] = step_estimate
+        if hints is not None:
+            payload["hints"] = list(hints)
+            payload["hint_withheld"] = hint_withheld
         record("agent_step", payload)
 
     def _build_this_try_early_run() -> AgentRun:
@@ -644,14 +654,28 @@ async def run_agent(
             early=True,
         )
 
+    def _hint_withheld_reason(*, is_auto_search: bool, replies_left: int) -> str | None:
+        """Return why a tool hint should be withheld, or None if the model should see it."""
+        if is_auto_search:
+            return "auto_search"
+        if replies_left < 2:
+            return "replies"
+        needed_s = FINISH_RESERVE_S + max(
+            _HINT_MIN_TIME_S, 2.0 * slowest_ask_s + _MAX_TOOL_TIMEOUT_S
+        )
+        if time_left() <= needed_s:
+            return "time"
+        return None
+
     def _process_tool_result(
         tool_name: str,
         res: ToolResult,
         *,
         extra_note: str | None = None,
         append_message: bool = True,
-    ) -> tuple[str, str | None]:
-        """Clean, archive, track hosts, and optionally append one wrapped `<tool_result>` message."""
+        is_auto_search: bool = False,
+    ) -> tuple[str, str | None, str | None]:
+        """Clean, archive, track hosts, gate any hint, and optionally append one wrapped `<tool_result>` message."""
         scrubbed_text = _break_closing_tags(clean(res.text))
         text_sha: str | None = None
         if res.keep_text and res.status == "ok" and scrubbed_text:
@@ -667,16 +691,22 @@ async def run_agent(
                 if host and host not in ok_hosts:
                     ok_hosts.append(host)
 
+        replies_left = max(0, limits.max_steps - step)
+        hint_withheld = (
+            _hint_withheld_reason(is_auto_search=is_auto_search, replies_left=replies_left)
+            if res.hint
+            else None
+        )
+
         if append_message:
             usage_now = toolbox.usage()
-            replies_left = max(0, limits.max_steps - step)
             result_content = (
                 f'<tool_result tool="{tool_name}" status="{res.status}">\n'
                 f"{scrubbed_text}\n"
                 f"</tool_result>\n"
                 f"Left: {replies_left} replies, {usage_now.searches_left} searches, {usage_now.pages_left} pages."
             )
-            if res.hint:
+            if res.hint and hint_withheld is None:
                 result_content = f"{result_content}\n{res.hint}"
             if extra_note:
                 result_content = f"{result_content}\n{extra_note}"
@@ -685,7 +715,7 @@ async def run_agent(
             messages.append({"role": "user", "content": result_content})
             result_msg_indices.append(len(messages) - 1)
 
-        return scrubbed_text, text_sha
+        return scrubbed_text, text_sha, hint_withheld
 
     try:
         while True:
@@ -715,6 +745,7 @@ async def run_agent(
             except TimeoutError:
                 in_ask = False
                 ask_seconds = max(0.0, clock() - ask_t0)
+                slowest_ask_s = max(slowest_ask_s, ask_seconds)
                 step += 1
                 _emit_step(
                     tool=None,
@@ -740,6 +771,7 @@ async def run_agent(
             in_ask = False
 
             ask_seconds = max(0.0, clock() - ask_t0)
+            slowest_ask_s = max(slowest_ask_s, ask_seconds)
             step += 1
             shown, cut_actions = cut_after_first_action(reply)
             if cut_actions > 0:
@@ -890,17 +922,21 @@ async def run_agent(
                         "query": clean(query),
                         "hits": res.log.get("hits", []),
                     }
+                    for key in ("excerpt_chars", "kept_chars", "hits_dropped"):
+                        if key in res.log:
+                            step_log[key] = res.log[key]
                     if "error" in res.log:
                         step_log["error"] = res.log["error"]
 
                     if brought_evidence:
                         auto_search_useful = useful_after - useful_before
                         unchecked += 1
-                        scrubbed_text, text_sha = _process_tool_result(
+                        scrubbed_text, text_sha, hint_withheld = _process_tool_result(
                             "web_search",
                             res,
                             extra_note=_AUTO_SEARCH_NOTE,
                             append_message=True,
+                            is_auto_search=True,
                         )
                         _emit_step(
                             tool="finish",
@@ -912,13 +948,16 @@ async def run_agent(
                             text_sha256=text_sha,
                             log=step_log,
                             cut_actions=cut_actions,
+                            hints=res.hint_names if res.hint else None,
+                            hint_withheld=hint_withheld,
                         )
                         continue
 
-                    scrubbed_text, text_sha = _process_tool_result(
+                    scrubbed_text, text_sha, hint_withheld = _process_tool_result(
                         "web_search",
                         res,
                         append_message=False,
+                        is_auto_search=True,
                     )
                     no_evidence_reason = "search_failed"
                     _emit_step(
@@ -931,6 +970,8 @@ async def run_agent(
                         text_sha256=text_sha,
                         log=step_log,
                         cut_actions=cut_actions,
+                        hints=res.hint_names if res.hint else None,
+                        hint_withheld=hint_withheld,
                     )
                     finished_ok = True
                     if not toolbox.usage().evidence and held is not None:
@@ -1095,7 +1136,7 @@ async def run_agent(
             res = await toolbox.call(action.tool, tool_args, timeout_s=tool_timeout)
             tool_seconds = max(0.0, clock() - tool_t0)
 
-            scrubbed_text, text_sha = _process_tool_result(
+            scrubbed_text, text_sha, hint_withheld = _process_tool_result(
                 action.tool,
                 res,
                 extra_note=_CUT_ACTIONS_NOTE if cut_actions > 0 else None,
@@ -1111,6 +1152,8 @@ async def run_agent(
                 text_sha256=text_sha,
                 log=res.log,
                 cut_actions=cut_actions,
+                hints=res.hint_names if res.hint else None,
+                hint_withheld=hint_withheld,
             )
     except Exception as exc:
         err_text = clean(f"{type(exc).__name__}: {exc}")

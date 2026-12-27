@@ -14,7 +14,7 @@ import math
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 from agent.calc import LEVELS, count_range, series_range, steps_between, summarize_values
@@ -28,6 +28,13 @@ _EVIDENCE_TOOLS = frozenset({"fred_series", "open_page", "web_search"})
 _MAX_FIND_PASSAGES = 6
 _FIND_PASSAGE_CHARS = 600
 _MAX_SERIES_TAIL = 1300
+_MAX_TITLE_CHARS = 200
+_OPEN_PAGE_HINT = (
+    "These are only excerpts. If none of them states the deciding fact together with its date, "
+    "your next step should be open_page, not another search: first the source that decides the "
+    "question, then an official or major news page, never a page with forecasts of this question. "
+    'Use "find" for the key word.'
+)
 _FRED_HINT_NO_TARGET_DATE = (
     "No range or chance was calculated, because target_date was left out. "
     "If the question asks about this series on or before a date, call fred_series again "
@@ -51,6 +58,7 @@ class ToolResult:
     log: dict[str, Any]
     keep_text: bool
     hint: str | None = None
+    hint_names: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -82,6 +90,65 @@ def _truncate_result(text: str, max_chars: int) -> str:
     marker = f"\n[cut: {len(text)} characters in total]"
     keep = max(0, max_chars - len(marker))
     return text[:keep] + marker
+
+
+def fit_snippets(
+    head_chars: Sequence[int],
+    snippet_chars: Sequence[int],
+    budget: int,
+    *,
+    floor: int = 300,
+) -> list[int]:
+    """Return how many characters of each search excerpt to keep within `budget`.
+
+    Drops trailing hits when their headers alone cannot fit, guarantees each
+    remaining excerpt up to `floor` characters (or an equal share of remaining
+    room), and distributes leftover space in hit order. Returns a list shorter
+    than the input when trailing hits are dropped. Pure. Raises `ValueError` if
+    `head_chars` and `snippet_chars` have different lengths.
+    """
+    if len(head_chars) != len(snippet_chars):
+        raise ValueError("head_chars and snippet_chars must have the same length")
+    n = len(head_chars)
+    if n == 0:
+        return []
+
+    heads = list(head_chars)
+    snippets = list(snippet_chars)
+    while sum(heads[:n]) + (n - 1) > budget and n > 1:
+        n -= 1
+
+    room = max(0, budget - sum(heads[:n]) - (n - 1))
+    base = min(floor, room // n)
+    kept = [min(snippets[i], base) for i in range(n)]
+    rem = room - sum(kept)
+    for i in range(n):
+        if rem <= 0:
+            break
+        add = min(snippets[i] - kept[i], rem)
+        kept[i] += add
+        rem -= add
+    return kept
+
+
+def is_old_value(last: date, today: date, frequency: str) -> bool:
+    """Return True when a daily FRED series lacks at least three weekdays before `today`.
+
+    Holidays count as weekdays so a newer figure may exist outside FRED.
+    Returns False for non-daily frequencies or when `today` is on or before
+    `last`. Pure.
+    """
+    if not frequency.strip().startswith("Daily") or today <= last:
+        return False
+    weekdays = 0
+    day = last + timedelta(days=1)
+    while day < today:
+        if day.weekday() < 5:
+            weekdays += 1
+            if weekdays >= 3:
+                return True
+        day += timedelta(days=1)
+    return False
 
 
 def _fmt_num(val: float | int) -> str:
@@ -256,13 +323,23 @@ class Toolbox:
                 log=dict(raw_res.log),
                 keep_text=raw_res.keep_text,
                 hint=raw_res.hint,
+                hint_names=raw_res.hint_names,
             )
 
         self._record(name, res.status, res.log)
         return res
 
 
-def _build_fred_tools(fred: FredClient) -> list[Tool]:
+def _build_fred_tools(
+    fred: FredClient,
+    *,
+    limits: AgentLimits,
+    counters: dict[str, int],
+    has_web_search: bool,
+    today: date | None,
+) -> list[Tool]:
+    old_value_hinted: set[str] = set()
+
     async def run_fred_search(args: Mapping[str, Any]) -> ToolResult:
         text = args.get("text")
         if not isinstance(text, str) or not text.strip():
@@ -350,10 +427,12 @@ def _build_fred_tools(fred: FredClient) -> list[Tool]:
             f"Last {len(tail_vals)} values (oldest to newest): {obs_str}",
         ]
         log: dict[str, Any] = {"last_date": series.dates[-1].isoformat(), "steps": None}
-        hint: str | None = None
+        hints: list[str] = []
+        hint_names: list[str] = []
 
         if target_dt is None:
-            hint = _FRED_HINT_NO_TARGET_DATE
+            hints.append(_FRED_HINT_NO_TARGET_DATE)
+            hint_names.append("no_target_date")
         else:
             try:
                 steps = steps_between(series.dates[-1], target_dt, series.frequency)
@@ -383,14 +462,40 @@ def _build_fred_tools(fred: FredClient) -> list[Tool]:
                         f"prob_at_least={sr.prob_at_least:.4f}, prob_touch={sr.prob_touch:.4f}"
                     )
                 else:
-                    hint = _FRED_HINT_NO_THRESHOLD
+                    hints.append(_FRED_HINT_NO_THRESHOLD)
+                    hint_names.append("no_threshold")
                 if sr.independent_windows < 10:
                     lines.append("Few independent past windows: widen the range.")
                 lines.append(
                     "The range is already computed: do not copy the values into another tool."
                 )
+                if (
+                    today is not None
+                    and is_old_value(series.dates[-1], today, series.frequency)
+                    and has_web_search
+                    and counters["searches"] < limits.max_searches
+                    and series.series_id not in old_value_hinted
+                ):
+                    old_value_hinted.add(series.series_id)
+                    hints.append(
+                        f"The last value is from {series.dates[-1].isoformat()}, and today is {today.isoformat()}. "
+                        "Unless you already have a newer figure of this same series, search the web once for it. "
+                        "If you find one, name both dates and correct the calculation: for a chance, call "
+                        "fred_series again with threshold = your threshold + (old value - newer value); "
+                        "for a number, add (newer value - old value) to every percentile. "
+                        "If nothing newer is published, keep this result."
+                    )
+                    hint_names.append("old_value")
 
-        return ToolResult(status="ok", text="\n".join(lines), log=log, keep_text=False, hint=hint)
+        hint = "\n".join(hints) if hints else None
+        return ToolResult(
+            status="ok",
+            text="\n".join(lines),
+            log=log,
+            keep_text=False,
+            hint=hint,
+            hint_names=tuple(hint_names),
+        )
 
     return [
         Tool(
@@ -476,8 +581,9 @@ def _build_open_page_tool(
             cache[url] = page
             cache[page.url] = page
 
+        find_matches: int | None = None
         if find is not None:
-            body, _ = _extract_passages(page.text, find.strip())
+            body, find_matches = _extract_passages(page.text, find.strip())
         else:
             total = len(page.text)
             offset = max(0, total + start) if start < 0 else min(total, start)
@@ -509,14 +615,20 @@ def _build_open_page_tool(
                     if not body:
                         body = f"[chars {offset}..{offset} of {total} total]"
 
+        counters["pages_ok"] = counters.get("pages_ok", 0) + 1
+        page_log: dict[str, Any] = {
+            "final_url": page.url,
+            "attempts": page.attempts,
+            "truncated": page.truncated,
+            "page_chars": len(page.text),
+        }
+        if find_matches is not None:
+            page_log["find_matches"] = find_matches
+
         return ToolResult(
             status="ok",
             text=body,
-            log={
-                "final_url": page.url,
-                "attempts": page.attempts,
-                "truncated": page.truncated,
-            },
+            log=page_log,
             keep_text=True,
         )
 
@@ -535,8 +647,13 @@ def _build_search_tool(
     search: Callable[..., list[SearchHit]],
     limits: AgentLimits,
     counters: dict[str, int],
+    *,
+    has_open_page: bool,
 ) -> Tool:
+    open_page_hints_given = 0
+
     async def run_web_search(args: Mapping[str, Any]) -> ToolResult:
+        nonlocal open_page_hints_given
         query = args.get("query")
         if not isinstance(query, str) or not query.strip():
             return ToolResult(
@@ -575,20 +692,70 @@ def _build_search_tool(
 
         if not hits:
             return ToolResult(
-                status="ok", text="No search results.", log={"hits": []}, keep_text=True
+                status="ok",
+                text="No search results.",
+                log={"hits": [], "excerpt_chars": [], "kept_chars": [], "hits_dropped": 0},
+                keep_text=True,
             )
+
+        heads: list[str] = []
+        for idx, hit in enumerate(hits, start=1):
+            title = (
+                hit.title
+                if len(hit.title) <= _MAX_TITLE_CHARS
+                else hit.title[: _MAX_TITLE_CHARS - 1] + "…"
+            )
+            pub = f" ({hit.published})" if hit.published else ""
+            heads.append(f"{idx}. {title}{pub}\n   {hit.url}\n   ")
+
+        kept = fit_snippets(
+            [len(h) for h in heads],
+            [len(hit.snippet) for hit in hits],
+            limits.max_result_chars,
+        )
+        shown_hits = hits[: len(kept)]
+        hits_dropped = len(hits) - len(shown_hits)
 
         lines: list[str] = []
         urls: list[str] = []
-        for idx, hit in enumerate(hits, start=1):
+        excerpt_chars: list[int] = []
+        kept_chars: list[int] = []
+        for head, hit, keep_len in zip(heads[: len(kept)], shown_hits, kept, strict=True):
             urls.append(hit.url)
-            pub = f" ({hit.published})" if hit.published else ""
-            lines.append(f"{idx}. {hit.title}{pub}\n   {hit.url}\n   {hit.snippet}")
+            excerpt_chars.append(len(hit.snippet))
+            if len(hit.snippet) <= keep_len:
+                excerpt = hit.snippet
+            elif keep_len <= 0:
+                excerpt = ""
+            else:
+                excerpt = hit.snippet[: keep_len - 1] + "…"
+            kept_chars.append(len(excerpt))
+            lines.append(f"{head}{excerpt}")
+
+        hint: str | None = None
+        hint_names: tuple[str, ...] = ()
+        if (
+            has_open_page
+            and counters["pages"] < limits.max_pages
+            and counters.get("pages_ok", 0) == 0
+            and open_page_hints_given < 2
+        ):
+            open_page_hints_given += 1
+            hint = _OPEN_PAGE_HINT
+            hint_names = ("open_page",)
+
         return ToolResult(
             status="ok",
             text="\n".join(lines),
-            log={"hits": urls},
+            log={
+                "hits": urls,
+                "excerpt_chars": excerpt_chars,
+                "kept_chars": kept_chars,
+                "hits_dropped": hits_dropped,
+            },
             keep_text=True,
+            hint=hint,
+            hint_names=hint_names,
         )
 
     return Tool(
@@ -739,13 +906,18 @@ def build_toolbox(
     read_page: Callable[[str], Page],
     search: Callable[..., list[SearchHit]] | None,
     fred: FredClient | None,
+    today: date | None = None,
 ) -> Toolbox:
     """Create a fresh per-run `Toolbox` containing the tools listed in `names`.
 
-    Raises `ValueError` if an unknown tool group name is passed or a requested
-    tool (`web_search` or `fred`) has no backend client.
+    When `today` is given, `fred_series` may attach an old-value hint for daily
+    series lacking at least three weekdays before `today`; without `today` no
+    old-value hint is ever given. Raises `ValueError` if an unknown tool group
+    name is passed or a requested tool (`web_search` or `fred`) has no backend
+    client.
     """
-    counters = {"searches": 0, "pages": 0}
+    counters = {"searches": 0, "pages": 0, "pages_ok": 0}
+    name_set = set(names)
     tools: list[Tool] = []
 
     for name in names:
@@ -754,13 +926,28 @@ def build_toolbox(
         if name == "fred":
             if fred is None:
                 raise ValueError("tool 'fred' requires a FredClient")
-            tools.extend(_build_fred_tools(fred))
+            tools.extend(
+                _build_fred_tools(
+                    fred,
+                    limits=limits,
+                    counters=counters,
+                    has_web_search="web_search" in name_set,
+                    today=today,
+                )
+            )
         elif name == "open_page":
             tools.append(_build_open_page_tool(read_page, limits, counters))
         elif name == "web_search":
             if search is None:
                 raise ValueError("tool 'web_search' requires a search backend")
-            tools.append(_build_search_tool(search, limits, counters))
+            tools.append(
+                _build_search_tool(
+                    search,
+                    limits,
+                    counters,
+                    has_open_page="open_page" in name_set,
+                )
+            )
         elif name == "calc":
             tools.extend(_build_calc_tools())
 

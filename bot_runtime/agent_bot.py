@@ -32,7 +32,7 @@ from forecasting_tools.data_models.questions import (
 from forecasting_tools.forecast_bots.forecast_bot import ForecastBot
 
 from agent.confidence import Note, Start, price_level
-from agent.fred import FredClient
+from agent.fred import FRED_API_NOTICE, FredClient
 from agent.limits import AgentLimits
 from agent.loop import AgentRun, AgentTexts, load_texts, run_agent
 from agent.search import TavilySearch
@@ -62,7 +62,7 @@ from forecast_log import ForecastLogMixin, ForecastLogStore, record_event, redac
 logger = logging.getLogger(__name__)
 
 AGENT_DIR = Path(__file__).resolve().parents[1] / "agent"
-_FRED_REASONING_CREDIT = "Data: FRED®, Federal Reserve Bank of St. Louis."
+_FRED_REASONING_CREDIT = f"Data: FRED®, Federal Reserve Bank of St. Louis. {FRED_API_NOTICE}"
 _AGENT_TEXT_FILES = ("prompt.md", "playbook.md", "sources.toml", "methods.toml")
 _SOURCE_NOTE_TOOLS = frozenset({"web_search", "open_page", "fred_search", "fred_series"})
 _SECOND_OPINION_MIN_TIME_S = 120.0
@@ -614,10 +614,10 @@ def build_agent_bot(
     `PageReader`, `TavilySearch`, and `FredClient` per bot (when `make_toolbox`
     is None) and a fresh `Toolbox` per agent run so per-run counters stay isolated.
     When `utc_now` is provided, its date supplies `today` for `load_texts` once
-    and the callable is passed to `configure_runtime` so every question reads
-    that clock. When `sources_text` is provided, it replaces `AgentTexts.sources`
-    and clears `AgentTexts.credits`. Raises `ValueError` if `profile` is not a
-    valid agent profile.
+    and the callable is passed to `configure_runtime` so every question and
+    default toolbox reads that clock's current UTC date. When `sources_text` is
+    provided, it replaces `AgentTexts.sources` and clears `AgentTexts.credits`.
+    Raises `ValueError` if `profile` is not a valid agent profile.
     """
     if profile.engine != "agent" or profile.limits is None:
         raise ValueError(f"Profile {profile.name!r} is not an agent profile")
@@ -707,6 +707,7 @@ def build_agent_bot(
                 read_page=reader.read,
                 search=searcher.search if searcher is not None else None,
                 fred=fred_client,
+                today=bot._get_utc_now().date(),
             )
 
         toolbox_factory = _default_make_toolbox

@@ -10,7 +10,7 @@ from agent.fred import FredClient, FredSeries
 from agent.limits import TOOL_NAMES, AgentLimits
 from agent.loop import load_texts
 from agent.search import SearchHit
-from agent.tools import Tool, Toolbox, ToolResult, build_toolbox
+from agent.tools import Tool, Toolbox, ToolResult, build_toolbox, fit_snippets, is_old_value
 from agent.web import Page, PageError, PageRefused
 
 
@@ -548,6 +548,397 @@ class TestTools(unittest.TestCase):
         self.assertIn(phrase, texts.playbook)
         market_cls = next(c for c in texts.methods if c.name == "MARKET")
         self.assertIn(phrase, market_cls.start)
+
+    def test_fit_snippets_cases_and_random_property(self) -> None:
+        import random
+
+        # T1
+        self.assertEqual(
+            fit_snippets([180] * 5, [1020] * 5, 4000),
+            [1020, 1020, 456, 300, 300],
+        )
+        # T2
+        self.assertEqual(fit_snippets([100] * 3, [100, 1000, 1000], 1302), [100, 600, 300])
+        # T3
+        self.assertEqual(fit_snippets([100] * 5, [900] * 5, 1004), [100] * 5)
+        # T4
+        self.assertEqual(fit_snippets([900] * 5, [10] * 5, 4000), [10] * 4)
+        # T5
+        self.assertEqual(fit_snippets([180] * 2, [500] * 2, 4000), [500, 500])
+        # T6
+        self.assertEqual(fit_snippets([], [], 4000), [])
+        with self.assertRaises(ValueError):
+            fit_snippets([100], [100, 200], 4000)
+        self.assertEqual(fit_snippets([5000], [10], 4000), [0])
+
+        # T7: 200 random inputs, fixed seed
+        rng = random.Random(20261227)
+        for _ in range(200):
+            count = rng.randint(1, 5)
+            heads = [rng.randint(50, 700) for _ in range(count)]
+            excerpts = [rng.randint(0, 1700) for _ in range(count)]
+            kept = fit_snippets(heads, excerpts, 4000)
+            n = len(kept)
+            self.assertGreaterEqual(n, 1)
+            self.assertLessEqual(n, count)
+            total = sum(heads[:n]) + sum(kept) + (n - 1)
+            self.assertLessEqual(total, 4000)
+            for k, orig in zip(kept, excerpts[:n], strict=True):
+                self.assertGreaterEqual(k, 0)
+                self.assertLessEqual(k, orig)
+            if sum(heads) + sum(excerpts) + (count - 1) <= 4000:
+                self.assertEqual(kept, excerpts)
+
+    def test_web_search_fitting_title_cap_and_open_page_log_keys(self) -> None:
+        # T8: 5 hits, excerpts of 1020, each head exactly 180 chars, budget 4000
+        hits_t8 = []
+        for idx in range(1, 6):
+            url = f"https://example.org/p{idx}"
+            pub = "2026-12-25"
+            title = "T" * 134
+            head = f"{idx}. {title} ({pub})\n   {url}\n   "
+            self.assertEqual(len(head), 180)
+            hits_t8.append(SearchHit(title=title, url=url, published=pub, snippet="x" * 1020))
+
+        tb_t8 = build_toolbox(
+            ("web_search",),
+            self._limits(max_result_chars=4000),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: hits_t8,
+            fred=None,
+        )
+        r_t8 = asyncio.run(tb_t8.call("web_search", {"query": "test"}, timeout_s=5.0))
+        self.assertEqual(r_t8.status, "ok")
+        self.assertLessEqual(len(r_t8.text), 4000)
+        self.assertNotIn("[cut:", r_t8.text)
+        for hit in hits_t8:
+            self.assertIn(hit.url, r_t8.text)
+        self.assertEqual(r_t8.log["excerpt_chars"], [1020] * 5)
+        self.assertEqual(r_t8.log["kept_chars"], [1020, 1020, 456, 300, 300])
+        self.assertEqual(r_t8.log["hits_dropped"], 0)
+
+        # T9: one hit with a title of 600 chars -> 200-char title ending in ellipsis, address whole
+        long_url = "https://example.org/articles/very-specific-slug-2026"
+        tb_t9 = build_toolbox(
+            ("web_search",),
+            self._limits(max_result_chars=4000),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: [
+                SearchHit(title="A" * 600, url=long_url, published=None, snippet="Short excerpt.")
+            ],
+            fred=None,
+        )
+        r_t9 = asyncio.run(tb_t9.call("web_search", {"query": "long"}, timeout_s=5.0))
+        first_line = r_t9.text.splitlines()[0]
+        self.assertTrue(first_line.startswith("1. "))
+        rendered_title = first_line[len("1. ") :]
+        self.assertEqual(len(rendered_title), 200)
+        self.assertTrue(rendered_title.endswith("…"))
+        self.assertIn(long_url, r_t9.text)
+
+        # T20: open_page with find (no match; two matches) and without find
+        page_text = "alpha needle beta middle needle omega"
+        tb_t20 = build_toolbox(
+            ("open_page",),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text=page_text, truncated=False, attempts=1),
+            search=None,
+            fred=None,
+        )
+        r_none = asyncio.run(
+            tb_t20.call(
+                "open_page", {"url": "https://a.example/doc", "find": "missing"}, timeout_s=5.0
+            )
+        )
+        self.assertEqual(r_none.log["find_matches"], 0)
+        self.assertEqual(r_none.log["page_chars"], len(page_text))
+
+        r_two = asyncio.run(
+            tb_t20.call(
+                "open_page", {"url": "https://a.example/doc", "find": "needle"}, timeout_s=5.0
+            )
+        )
+        self.assertEqual(r_two.log["find_matches"], 2)
+        self.assertEqual(r_two.log["page_chars"], len(page_text))
+
+        r_plain = asyncio.run(
+            tb_t20.call("open_page", {"url": "https://a.example/doc"}, timeout_s=5.0)
+        )
+        self.assertNotIn("find_matches", r_plain.log)
+        self.assertEqual(r_plain.log["page_chars"], len(page_text))
+
+    def test_open_page_hint_conditions_and_refused_page(self) -> None:
+        from agent.search import SearchError
+
+        one_hit = [SearchHit(title="T", url="https://e.org/1", published="2026-12-25", snippet="S")]
+
+        # T10: search with a hit, open_page available, three times -> hint in first two, none in third
+        tb_t10 = build_toolbox(
+            ("web_search", "open_page"),
+            self._limits(max_searches=4, max_pages=4),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: one_hit,
+            fred=None,
+        )
+        r1 = asyncio.run(tb_t10.call("web_search", {"query": "q1"}, timeout_s=5.0))
+        r2 = asyncio.run(tb_t10.call("web_search", {"query": "q2"}, timeout_s=5.0))
+        r3 = asyncio.run(tb_t10.call("web_search", {"query": "q3"}, timeout_s=5.0))
+        self.assertIsNotNone(r1.hint)
+        self.assertEqual(r1.hint_names, ("open_page",))
+        self.assertIn("These are only excerpts.", r1.hint or "")
+        self.assertIsNotNone(r2.hint)
+        self.assertEqual(r2.hint_names, ("open_page",))
+        self.assertIsNone(r3.hint)
+        self.assertEqual(r3.hint_names, ())
+
+        # T11a: without open_page
+        tb_no_op = build_toolbox(
+            ("web_search",),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: one_hit,
+            fred=None,
+        )
+        r_no_op = asyncio.run(tb_no_op.call("web_search", {"query": "q"}, timeout_s=5.0))
+        self.assertIsNone(r_no_op.hint)
+        self.assertEqual(r_no_op.hint_names, ())
+
+        # T11b: no hits
+        tb_empty = build_toolbox(
+            ("web_search", "open_page"),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: [],
+            fred=None,
+        )
+        r_empty = asyncio.run(tb_empty.call("web_search", {"query": "q"}, timeout_s=5.0))
+        self.assertIsNone(r_empty.hint)
+        self.assertEqual(r_empty.hint_names, ())
+
+        # T11c: search error
+        tb_err = build_toolbox(
+            ("web_search", "open_page"),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: (_ for _ in ()).throw(SearchError("down")),
+            fred=None,
+        )
+        r_err = asyncio.run(tb_err.call("web_search", {"query": "q"}, timeout_s=5.0))
+        self.assertIsNone(r_err.hint)
+        self.assertEqual(r_err.hint_names, ())
+
+        # T11d: after max_pages reached
+        tb_max_p = build_toolbox(
+            ("web_search", "open_page"),
+            self._limits(max_pages=1),
+            read_page=lambda u: (_ for _ in ()).throw(PageRefused("nope", reason="robots")),
+            search=lambda q, recent_days=None: one_hit,
+            fred=None,
+        )
+        asyncio.run(tb_max_p.call("open_page", {"url": "https://e.org/1"}, timeout_s=5.0))
+        r_max_p = asyncio.run(tb_max_p.call("web_search", {"query": "q"}, timeout_s=5.0))
+        self.assertIsNone(r_max_p.hint)
+        self.assertEqual(r_max_p.hint_names, ())
+
+        # T11e: after a page with status ok
+        tb_ok_p = build_toolbox(
+            ("web_search", "open_page"),
+            self._limits(max_pages=4),
+            read_page=lambda u: Page(url=u, text="page body", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: one_hit,
+            fred=None,
+        )
+        r_page = asyncio.run(tb_ok_p.call("open_page", {"url": "https://e.org/1"}, timeout_s=5.0))
+        self.assertEqual(r_page.status, "ok")
+        r_after_ok = asyncio.run(tb_ok_p.call("web_search", {"query": "q"}, timeout_s=5.0))
+        self.assertIsNone(r_after_ok.hint)
+        self.assertEqual(r_after_ok.hint_names, ())
+
+        # T12: after a page with status refused, pages left -> still gives hint
+        tb_ref = build_toolbox(
+            ("web_search", "open_page"),
+            self._limits(max_pages=2),
+            read_page=lambda u: (_ for _ in ()).throw(PageRefused("blocked", reason="robots")),
+            search=lambda q, recent_days=None: one_hit,
+            fred=None,
+        )
+        r_ref = asyncio.run(tb_ref.call("open_page", {"url": "https://e.org/1"}, timeout_s=5.0))
+        self.assertEqual(r_ref.status, "refused")
+        r_after_ref = asyncio.run(tb_ref.call("web_search", {"query": "q"}, timeout_s=5.0))
+        self.assertIsNotNone(r_after_ref.hint)
+        self.assertEqual(r_after_ref.hint_names, ("open_page",))
+
+    def test_is_old_value_and_fred_old_value_hint(self) -> None:
+        from datetime import timedelta
+
+        # T13
+        self.assertTrue(is_old_value(date(2026, 12, 18), date(2026, 12, 25), "Daily"))
+        self.assertTrue(is_old_value(date(2026, 12, 22), date(2026, 12, 26), "Daily"))
+        self.assertFalse(is_old_value(date(2026, 12, 23), date(2026, 12, 28), "Daily"))
+        self.assertFalse(is_old_value(date(2026, 12, 24), date(2026, 12, 28), "Daily"))
+
+        # T14
+        self.assertTrue(is_old_value(date(2026, 12, 18), date(2026, 12, 25), "Daily, 7-Day"))
+        self.assertFalse(
+            is_old_value(date(2026, 11, 25), date(2026, 12, 25), "Weekly, Ending Saturday")
+        )
+        self.assertFalse(is_old_value(date(2026, 9, 25), date(2026, 12, 25), "Monthly"))
+        self.assertFalse(is_old_value(date(2026, 12, 25), date(2026, 12, 20), "Daily"))
+
+        class _DailyFred(FredClient):
+            def __init__(self) -> None:
+                super().__init__("unused")
+
+            def series(self, series_id: str) -> FredSeries:
+                end = date(2026, 12, 18)
+                days: list[date] = []
+                cur = end
+                while len(days) < 100:
+                    if cur.weekday() < 5:
+                        days.append(cur)
+                    cur -= timedelta(days=1)
+                days.reverse()
+                values = tuple(4.0 + (i % 5) * 0.05 for i in range(len(days)))
+                return FredSeries(
+                    series_id=series_id,
+                    title="10-Year Treasury",
+                    units="Percent",
+                    frequency="Daily",
+                    seasonal_adjustment="NSA",
+                    last_updated="2026-12-18",
+                    dates=tuple(days),
+                    values=values,
+                )
+
+        # T15: daily, last 2026-12-18, today 2026-12-25, target_date + threshold; then same call again
+        tb_t15 = build_toolbox(
+            ("fred", "web_search"),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: [],
+            fred=_DailyFred(),
+            today=date(2026, 12, 25),
+        )
+        r_first = asyncio.run(
+            tb_t15.call(
+                "fred_series",
+                {"series_id": "DGS10", "target_date": "2026-12-30", "threshold": 4.2},
+                timeout_s=5.0,
+            )
+        )
+        self.assertEqual(r_first.hint_names, ("old_value",))
+        self.assertIn("2026-12-18", r_first.hint or "")
+        self.assertIn("2026-12-25", r_first.hint or "")
+        r_second = asyncio.run(
+            tb_t15.call(
+                "fred_series",
+                {"series_id": "DGS10", "target_date": "2026-12-30", "threshold": 4.2},
+                timeout_s=5.0,
+            )
+        )
+        self.assertIsNone(r_second.hint)
+        self.assertEqual(r_second.hint_names, ())
+
+        # T16a: without threshold -> ("no_threshold", "old_value") on two lines
+        tb_16a = build_toolbox(
+            ("fred", "web_search"),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: [],
+            fred=_DailyFred(),
+            today=date(2026, 12, 25),
+        )
+        r_16a = asyncio.run(
+            tb_16a.call(
+                "fred_series", {"series_id": "DGS10", "target_date": "2026-12-30"}, timeout_s=5.0
+            )
+        )
+        self.assertEqual(r_16a.hint_names, ("no_threshold", "old_value"))
+        lines_16a = (r_16a.hint or "").splitlines()
+        self.assertEqual(len(lines_16a), 2)
+        self.assertIn("threshold was left out", lines_16a[0])
+        self.assertIn("2026-12-18", lines_16a[1])
+
+        # T16b: without target_date -> ("no_target_date",)
+        tb_16b = build_toolbox(
+            ("fred", "web_search"),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: [],
+            fred=_DailyFred(),
+            today=date(2026, 12, 25),
+        )
+        r_16b = asyncio.run(tb_16b.call("fred_series", {"series_id": "DGS10"}, timeout_s=5.0))
+        self.assertEqual(r_16b.hint_names, ("no_target_date",))
+
+        # T16c: today=None -> ()
+        tb_16c = build_toolbox(
+            ("fred", "web_search"),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: [],
+            fred=_DailyFred(),
+            today=None,
+        )
+        r_16c = asyncio.run(
+            tb_16c.call(
+                "fred_series",
+                {"series_id": "DGS10", "target_date": "2026-12-30", "threshold": 4.2},
+                timeout_s=5.0,
+            )
+        )
+        self.assertIsNone(r_16c.hint)
+        self.assertEqual(r_16c.hint_names, ())
+
+        # T16d: without web_search -> ()
+        tb_16d = build_toolbox(
+            ("fred",),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=None,
+            fred=_DailyFred(),
+            today=date(2026, 12, 25),
+        )
+        r_16d = asyncio.run(
+            tb_16d.call(
+                "fred_series",
+                {"series_id": "DGS10", "target_date": "2026-12-30", "threshold": 4.2},
+                timeout_s=5.0,
+            )
+        )
+        self.assertIsNone(r_16d.hint)
+        self.assertEqual(r_16d.hint_names, ())
+
+        # T16e: no searches left -> ()
+        tb_16e = build_toolbox(
+            ("fred", "web_search"),
+            self._limits(max_searches=1),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: [],
+            fred=_DailyFred(),
+            today=date(2026, 12, 25),
+        )
+        asyncio.run(tb_16e.call("web_search", {"query": "use up budget"}, timeout_s=5.0))
+        r_16e = asyncio.run(
+            tb_16e.call(
+                "fred_series",
+                {"series_id": "DGS10", "target_date": "2026-12-30", "threshold": 4.2},
+                timeout_s=5.0,
+            )
+        )
+        self.assertIsNone(r_16e.hint)
+        self.assertEqual(r_16e.hint_names, ())
+
+    def test_sources_toml_blocks_forecast_agenticlearning(self) -> None:
+        from agent.web import PageReader
+
+        # T24: real agent/sources.toml blocks forecast.agenticlearning.ai
+        _, rules = load_texts(Path("agent"), today=date(2026, 12, 27))
+        self.assertIn("forecast.agenticlearning.ai", rules.blocked_domains)
+        reader = PageReader(rules)
+        with self.assertRaises(PageRefused) as ctx:
+            reader.read("https://forecast.agenticlearning.ai/metaculus/12345")
+        self.assertEqual(ctx.exception.reason, "blocked")
 
 
 if __name__ == "__main__":

@@ -29,6 +29,7 @@ from typing import Any
 
 import dotenv
 
+from agent.fred import FRED_API_NOTICE
 from bot_runtime.profiles import (
     ProfileBook,
     ProfileError,
@@ -42,10 +43,6 @@ from ops.target import DEFAULT_TARGET_PATH, Target, TargetError, load_target
 DEFAULT_LOG_DIR = Path("benchmarks/forecast_log")
 DEFAULT_LOCK_PATH = Path("benchmarks/run_bot.lock")
 DEFAULT_PROFILES_PATH = Path(__file__).resolve().parent / "bot_profiles.toml"
-FRED_API_NOTICE = (
-    "This product uses the FRED® API but is not endorsed or certified "
-    "by the Federal Reserve Bank of St. Louis."
-)
 _MIN_WIDTH = 60
 _MAX_WIDTH = 100
 

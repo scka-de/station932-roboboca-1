@@ -2967,6 +2967,186 @@ class TestLoop(unittest.TestCase):
         msg_plain = seen[2][-1]["content"]
         self.assertTrue(msg_plain.splitlines()[-1].startswith("Left:"))
 
+    def test_hint_gating_by_time_and_replies(self) -> None:
+        # T17: slowest answer 100 s -> 601 written / 600 withheld; slowest 200 s -> 746 / 745
+        for slowest_s, rem_s, expect_withheld in (
+            (100.0, 601.0, None),
+            (100.0, 600.0, "time"),
+            (200.0, 746.0, None),
+            (200.0, 745.0, "time"),
+        ):
+            with self.subTest(slowest_s=slowest_s, rem_s=rem_s):
+                now_t = [0.0]
+
+                async def _tool_hint(_args: dict[str, Any]) -> ToolResult:
+                    return ToolResult(
+                        status="ok",
+                        text="SEARCH_BODY",
+                        log={"hits": ["https://e.org/1"]},
+                        keep_text=True,
+                        hint="ADVICE_TIME",
+                        hint_names=("open_page",),
+                    )
+
+                lim = self._limits(max_steps=6)
+                tb = Toolbox([Tool(name="web_search", usage="s", run=_tool_hint)], lim)
+                seen: list[list[dict[str, str]]] = []
+                events: list[tuple[str, dict[str, Any]]] = []
+                replies = iter(
+                    [
+                        json.dumps({"tool": "web_search", "args": {"query": "q"}}),
+                        _finish_reply(0.45),
+                    ]
+                )
+
+                async def _ask(
+                    msgs: list[dict[str, str]],
+                    timeout_s: float,
+                    _t: list[float] = now_t,
+                    _slow: float = slowest_s,
+                    _seen: list[list[dict[str, str]]] = seen,
+                    _replies: Any = replies,
+                ) -> str:
+                    _seen.append([dict(m) for m in msgs])
+                    _t[0] += _slow if len(_seen) == 1 else 1.0
+                    return next(_replies)
+
+                asyncio.run(
+                    run_agent(
+                        _binary_q(),
+                        ask=_ask,
+                        toolbox=tb,
+                        limits=lim,
+                        texts=_small_texts(),
+                        now=datetime(2027, 1, 5, 12, 0, tzinfo=UTC),
+                        clock=lambda _t=now_t: _t[0],
+                        time_left=lambda _r=rem_s: _r,
+                        record=lambda ev, d, _ev=events: _ev.append((ev, d)),
+                        clean=lambda s: s,
+                        archive=lambda _s: "sha",
+                    )
+                )
+
+                tool_msg = seen[1][-1]["content"]
+                step1 = next(d for e, d in events if e == "agent_step" and d["step"] == 1)
+                self.assertEqual(step1["hints"], ["open_page"])
+                self.assertEqual(step1["hint_withheld"], expect_withheld)
+                if expect_withheld is None:
+                    self.assertIn("ADVICE_TIME", tool_msg)
+                else:
+                    self.assertNotIn("ADVICE_TIME", tool_msg)
+                step2 = next(d for e, d in events if e == "agent_step" and d["step"] == 2)
+                self.assertNotIn("hints", step2)
+                self.assertNotIn("hint_withheld", step2)
+
+        # T18: 2 replies left -> written; 1 reply left -> "replies" and only "last reply"
+        for max_steps, expect_withheld in ((3, None), (2, "replies")):
+            with self.subTest(max_steps=max_steps):
+
+                async def _tool_hint_rep(_args: dict[str, Any]) -> ToolResult:
+                    return ToolResult(
+                        status="ok",
+                        text="BODY_REP",
+                        log={"hits": ["https://e.org/1"]},
+                        keep_text=True,
+                        hint="ADVICE_REPLIES",
+                        hint_names=("open_page",),
+                    )
+
+                lim = self._limits(max_steps=max_steps)
+                tb = Toolbox([Tool(name="web_search", usage="s", run=_tool_hint_rep)], lim)
+                seen_r: list[list[dict[str, str]]] = []
+                events_r: list[tuple[str, dict[str, Any]]] = []
+                replies_r = iter(
+                    [
+                        json.dumps({"tool": "web_search", "args": {"query": "q"}}),
+                        _finish_reply(0.45),
+                    ]
+                )
+
+                async def _ask_r(
+                    msgs: list[dict[str, str]],
+                    timeout_s: float,
+                    _seen: list[list[dict[str, str]]] = seen_r,
+                    _replies: Any = replies_r,
+                ) -> str:
+                    _seen.append([dict(m) for m in msgs])
+                    return next(_replies)
+
+                asyncio.run(
+                    run_agent(
+                        _binary_q(),
+                        ask=_ask_r,
+                        toolbox=tb,
+                        limits=lim,
+                        texts=_small_texts(),
+                        now=datetime(2027, 1, 5, 12, 0, tzinfo=UTC),
+                        clock=lambda: 0.0,
+                        time_left=lambda: 1200.0,
+                        record=lambda ev, d, _ev=events_r: _ev.append((ev, d)),
+                        clean=lambda s: s,
+                        archive=lambda _s: "sha",
+                    )
+                )
+
+                msg_after_tool = seen_r[1][-1]["content"]
+                step1_r = next(d for e, d in events_r if e == "agent_step" and d["step"] == 1)
+                self.assertEqual(step1_r["hints"], ["open_page"])
+                self.assertEqual(step1_r["hint_withheld"], expect_withheld)
+                if expect_withheld is None:
+                    self.assertIn("ADVICE_REPLIES", msg_after_tool)
+                    self.assertNotIn("This is your last reply.", msg_after_tool)
+                else:
+                    self.assertNotIn("ADVICE_REPLIES", msg_after_tool)
+                    self.assertIn("This is your last reply.", msg_after_tool)
+
+    def test_auto_search_withholds_open_page_hint_and_logs_fitting(self) -> None:
+        # T19: search made by the code -> no hint in message; hints=["open_page"], "auto_search", kept_chars in log
+        tb = build_toolbox(
+            ("web_search", "open_page"),
+            self._limits(),
+            read_page=lambda u: Page(u, "full page", False, 1),
+            search=lambda q, recent_days=None: [
+                SearchHit("T", "https://e.org/1", "2027-01-01", "Short excerpt.")
+            ],
+            fred=None,
+        )
+        seen: list[list[dict[str, str]]] = []
+        events: list[tuple[str, dict[str, Any]]] = []
+        replies = iter([_finish_reply(0.4), _finish_reply(0.4), _finish_reply(0.42)])
+
+        async def _ask(msgs: list[dict[str, str]], timeout_s: float) -> str:
+            seen.append([dict(m) for m in msgs])
+            return next(replies)
+
+        asyncio.run(
+            run_agent(
+                _binary_q(),
+                ask=_ask,
+                toolbox=tb,
+                limits=self._limits(),
+                texts=_small_texts(),
+                now=datetime(2027, 1, 5, 12, 0, tzinfo=UTC),
+                clock=lambda: 0.0,
+                time_left=lambda: 1200.0,
+                record=lambda ev, d: events.append((ev, d)),
+                clean=lambda s: s,
+                archive=lambda _s: "sha",
+            )
+        )
+
+        auto_msg = seen[2][-1]["content"]
+        self.assertIn("this search was made for you", auto_msg)
+        self.assertNotIn("These are only excerpts.", auto_msg)
+        auto_step = next(
+            d for e, d in events if e == "agent_step" and "auto_search" in d.get("log", {})
+        )
+        self.assertEqual(auto_step["hints"], ["open_page"])
+        self.assertEqual(auto_step["hint_withheld"], "auto_search")
+        self.assertEqual(auto_step["log"]["kept_chars"], [len("Short excerpt.")])
+        self.assertEqual(auto_step["log"]["excerpt_chars"], [len("Short excerpt.")])
+        self.assertEqual(auto_step["log"]["hits_dropped"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
