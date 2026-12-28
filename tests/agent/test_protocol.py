@@ -127,6 +127,38 @@ class TestProtocol(unittest.TestCase):
         act_list = parse_action(raw_list_est)
         self.assertEqual(act_list.estimate, [1, 2])
 
+    def test_invalid_backslashes_are_read_instead_of_refused(self) -> None:
+        cases = (
+            (r"about \$10.4 billion", "about $10.4 billion"),
+            (r"$\ge 4$", r"$\ge 4$"),
+            (r"it\'s 5\%", "it's 5%"),
+            (r"\usd", r"\usd"),
+            # Valid escapes stay as they are, also right before a dollar sign.
+            (r"a \"b\" \\$ \u20ac \/ c\nd", 'a "b" \\$ € / c\nd'),
+        )
+        for written, read in cases:
+            with self.subTest(written=written):
+                body = (
+                    f'{{"thought":"{written}","tool":"web_search","args":{{"query":"{written}"}}}}'
+                )
+                expected = Action(thought=read, tool="web_search", args={"query": read})
+                self.assertEqual(parse_action(body), expected)
+                self.assertEqual(parse_action(f"```json\n{body}\n```"), expected)
+                self.assertEqual(parse_action(f"Next step: {body} done"), expected)
+                self.assertEqual(cut_after_first_action(body), (body, 0))
+
+    def test_invalid_backslash_does_not_hide_the_first_of_two_actions(self) -> None:
+        first = r'{"thought":"\$5","tool":"web_search","args":{"query":"a"}}'
+        reply = first + '\n{"tool":"finish","args":{"probability":0.5}}'
+        shown, cut = cut_after_first_action(reply)
+        self.assertEqual(shown, first.replace("\\$", "$"))
+        self.assertEqual(cut, 1)
+        self.assertEqual(parse_action(reply), parse_action(shown))
+
+        draft = r'{"tool":"finish","args":{"reasoning":"\$5","probability":0.5}}'
+        with self.assertRaises(BadAction):
+            parse_action(draft + "\n" + first)
+
 
 if __name__ == "__main__":
     unittest.main()

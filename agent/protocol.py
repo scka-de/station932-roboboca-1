@@ -2,8 +2,8 @@
 
 Called by `agent.loop` on every assistant turn. Accepts either a bare JSON
 object, a single fenced JSON block, or prose containing a JSON action object,
-rejects multi-action replies starting with `finish` or non-finite JSON numbers,
-and provides `cut_after_first_action` to trim replies that continue past their
+reads replies with invalid backslashes such as `\\$`, rejects multi-action
+replies starting with `finish` or non-finite JSON numbers, and provides `cut_after_first_action` to trim replies that continue past their
 first action.
 """
 
@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 _FENCE_RE = re.compile(r"^```[A-Za-z0-9_-]*\s*\n(.*?)\n```\s*$", re.DOTALL)
+_ESCAPE_RE = re.compile(r'\\(?:(?P<valid>["\\/bfnrt]|u[0-9a-fA-F]{4})|(?P<letter>[A-Za-z0-9])|)')
 
 
 class BadAction(ValueError):
@@ -37,6 +38,23 @@ class Action:
 
 def _reject_constant(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant {token!r} is not allowed")
+
+
+def _fix_escapes(text: str) -> str:
+    """Return `text` with backslashes that JSON does not allow made harmless.
+
+    Models write dollar amounts and formulas as `\\$` or `\\ge`, which would make
+    the whole reply unreadable. Before a letter or digit the backslash is doubled,
+    so it stays in the text; before anything else it is dropped. Valid escapes
+    never change.
+    """
+
+    def _fix(match: re.Match[str]) -> str:
+        if match["valid"]:
+            return match[0]
+        return "\\" + match[0] if match["letter"] else ""
+
+    return _ESCAPE_RE.sub(_fix, text)
 
 
 def _strip_one_fence(text: str) -> str:
@@ -70,13 +88,15 @@ def _scan_actions(text: str, decoder: json.JSONDecoder) -> list[tuple[dict[str, 
 def cut_after_first_action(reply: str) -> tuple[str, int]:
     """Return `reply` up to the end of its first action, and how many actions followed it.
 
-    With fewer than two actions the reply comes back unchanged, with 0. Never raises on a string.
+    With fewer than two actions the reply comes back unchanged, with 0. Otherwise invalid
+    backslashes are corrected in the returned text. Never raises on a string.
     """
     decoder = json.JSONDecoder(parse_constant=_reject_constant, strict=False)
-    candidates = _scan_actions(reply, decoder)
+    fixed = _fix_escapes(reply)
+    candidates = _scan_actions(fixed, decoder)
     if len(candidates) < 2:
         return reply, 0
-    return reply[: candidates[0][1]], len(candidates) - 1
+    return fixed[: candidates[0][1]], len(candidates) - 1
 
 
 def _validate_action_dict(obj: dict[str, Any]) -> Action:
@@ -107,8 +127,8 @@ def _validate_action_dict(obj: dict[str, Any]) -> Action:
 def parse_action(reply: str) -> Action:
     """Extract and validate one `Action` from `reply`, or raise `BadAction`.
 
-    Strips one surrounding code fence, tries decoding the full reply as a JSON
-    object first (allowing literal line breaks inside JSON strings), and
+    Strips one surrounding code fence, corrects invalid backslashes, tries
+    decoding the full reply as a JSON object first (allowing literal line breaks inside JSON strings), and
     otherwise scans left-to-right for JSON objects containing a string `tool`
     field. Rejects non-finite constants (`NaN`, `Infinity`) and refuses
     multi-object replies when the first object is `finish` so a draft can never
@@ -117,7 +137,7 @@ def parse_action(reply: str) -> Action:
     if not isinstance(reply, str) or not reply.strip():
         raise BadAction("empty reply; send exactly one JSON object")
 
-    text = _strip_one_fence(reply.strip())
+    text = _fix_escapes(_strip_one_fence(reply.strip()))
     decoder = json.JSONDecoder(parse_constant=_reject_constant, strict=False)
 
     try:
