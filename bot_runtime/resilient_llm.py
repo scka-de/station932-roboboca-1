@@ -55,6 +55,7 @@ from bot_runtime.settings import (
     TOKEN_WINDOW_S,
     ModelLink,
 )
+from bot_runtime.spending import Refusal, SpendingGate
 from forecast_log.recorder import RecordingLlm, record_event, record_llm_call
 from forecast_log.records import LlmCall
 
@@ -69,6 +70,14 @@ _BREAKER_KINDS = frozenset(
         FailureKind.IN_BAND_ERROR,
     }
 )
+
+
+# A server failure with one of these statuses gave no output, and OpenRouter does not charge for it.
+_UNCHARGED_SERVER_STATUS = frozenset({500, 502, 503, 529})
+_UNCHARGED_KINDS = frozenset(
+    {FailureKind.RATE_LIMIT, FailureKind.DAILY_QUOTA, FailureKind.REJECTED}
+)
+_ALARM_MARGIN_USD = 0.01
 
 
 class ChainFailed(RuntimeError):
@@ -98,6 +107,8 @@ class _QuestionScope:
     members_to_stop_rounds: int
     clock: Callable[[], float]
     calls_made: int = 0
+    spent_usd: float = 0.0
+    caps_reported: set[str] = field(default_factory=set)
     successful_members: int = 0
     _round_waiters: list[asyncio.Future[None]] = field(default_factory=list)
 
@@ -213,6 +224,12 @@ def time_left() -> float:
     if scope is None:
         return math.inf
     return max(0.0, scope.deadline_at - scope.clock())
+
+
+def question_spent_usd() -> float:
+    """Return what the active question has cost so far in USD; 0.0 outside a question."""
+    scope = _current_question_scope.get()
+    return scope.spent_usd if scope is not None else 0.0
 
 
 def _round_waits() -> Iterator[float]:
@@ -331,7 +348,8 @@ class ModelPool:
     in a run. It spaces out the start of requests in each `limit_group`: an
     `asyncio.Lock` makes callers take turns to get a start slot, but once started,
     several requests can wait for their replies at the same time. It also tracks
-    per-model and per-group cooldowns after outages or daily-quota hits.
+    per-model and per-group cooldowns after outages or daily-quota hits. When
+    the run may use paid models it also carries their `SpendingGate`.
     """
 
     def __init__(
@@ -340,7 +358,10 @@ class ModelPool:
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         random: Callable[[], float] = _random.random,
+        gate: SpendingGate | None = None,
     ) -> None:
+        self.gate = gate
+        self.paid_refusal_logged = False
         self.clock = clock
         self.sleep = sleep
         self.random = random
@@ -682,12 +703,17 @@ class ResilientLlm(RecordingLlm):
         temperature: float,
         take_turns: bool = False,
     ) -> None:
-        """Build a chain for `role` over `links`; raises `ValueError` if empty or paid."""
+        """Build a chain for `role` over `links`.
+
+        Raises `ValueError` for an empty chain and for a paid link without a
+        `SpendingGate` that holds a key: LiteLLM would otherwise silently pay
+        with `OPENROUTER_API_KEY`, which none of our caps watches.
+        """
         if not links:
             raise ValueError("ResilientLlm requires at least one ModelLink")
         for link in links:
-            if link.access == "paid":
-                raise ValueError(f"Paid model link {link.model!r} is not supported yet")
+            if link.access == "paid" and (pool.gate is None or not pool.gate.api_key):
+                raise ValueError(f"Paid model link {link.model!r} needs a spending gate with a key")
         self.role = role
         self.links = tuple(links)
         self.pool = pool
@@ -695,9 +721,7 @@ class ResilientLlm(RecordingLlm):
         self.take_turns = take_turns
         chain_links: list[ChainLink] = []
         for link in self.links:
-            link_kwargs: dict[str, Any] = {}
-            if link.max_output_tokens is not None:
-                link_kwargs["max_tokens"] = link.max_output_tokens
+            link_kwargs = self._request_options(link)
             eff_temp = temperature if link.send_temperature else None
             cl = ChainLink(
                 model=link.model,
@@ -718,12 +742,41 @@ class ResilientLlm(RecordingLlm):
             allowed_tries=1,
         )
 
+    def _request_options(self, link: ModelLink) -> dict[str, Any]:
+        """Return the request fields of `link` beyond model, temperature and timeout.
+
+        A paid request always carries the gate's own key, the highest prices we
+        accept, and the wish for services that do not keep or train on the data.
+        """
+        options: dict[str, Any] = {}
+        extra_body: dict[str, Any] = {}
+        if link.max_output_tokens is not None:
+            options["max_tokens"] = link.max_output_tokens
+        if link.access == "paid":
+            assert self.pool.gate is not None
+            options["api_key"] = self.pool.gate.api_key
+            extra_body["provider"] = {
+                "max_price": {
+                    "prompt": link.max_input_usd_per_m,
+                    "completion": link.max_output_usd_per_m,
+                },
+                "data_collection": "deny",
+            }
+        if link.reasoning_effort is not None:
+            extra_body["reasoning"] = {"effort": link.reasoning_effort}
+        if extra_body:
+            options["extra_body"] = extra_body
+        return options
+
     def _link_to_dict(self, link: ModelLink) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "original_model": link.model,
             "temperature": self.temperature if link.send_temperature else None,
             "max_tokens": link.max_output_tokens,
         }
+        if link.reasoning_effort is not None:
+            out["reasoning_effort"] = link.reasoning_effort
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize strategy-only fields of the primary link and all fallbacks for config hashing."""
@@ -731,7 +784,9 @@ class ResilientLlm(RecordingLlm):
         primary["fallbacks"] = [self._link_to_dict(link) for link in self.links[1:]]
         return primary
 
-    def _log_skip(self, link_idx: int, link: ModelLink, outcome: str) -> None:
+    def _log_skip(
+        self, link_idx: int, link: ModelLink, outcome: str, *, error: str | None = None
+    ) -> None:
         record_llm_call(
             LlmCall(
                 role=self.role,
@@ -750,10 +805,106 @@ class ResilientLlm(RecordingLlm):
                 prompt_tokens=None,
                 completion_tokens=None,
                 reply_sha256=None,
-                error=None,
+                error=error,
             ),
             reply_text=None,
         )
+
+    def _reserve_money(self, link: ModelLink, prompt: ModelInputType) -> float | Refusal:
+        """Ask the gate for the highest price of this call; free links need nothing.
+
+        A refusal is written once per question and cap as `spending_stopped`.
+        """
+        gate = self.pool.gate
+        if link.access != "paid" or gate is None:
+            return 0.0
+        result = gate.reserve(link, prompt, question_usd=question_spent_usd())
+        if isinstance(result, Refusal):
+            self._record_spending_stop(result, result.describe())
+        return result
+
+    def _record_spending_stop(self, refusal: Refusal, text: str) -> None:
+        scope = _current_question_scope.get()
+        if scope is not None:
+            if refusal.cap in scope.caps_reported:
+                return
+            scope.caps_reported.add(refusal.cap)
+        logger.warning("Paid call stopped: %s", text)
+        record_event(
+            "spending_stopped",
+            {
+                "stage": "call",
+                "cap": refusal.cap,
+                "needed_usd": refusal.needed_usd,
+                "left_usd": refusal.left_usd,
+                "text": text,
+            },
+        )
+
+    def _log_refusal(
+        self,
+        link_idx: int,
+        link: ModelLink,
+        refusal: Refusal,
+        link_failures: list[str],
+        observed_kinds: set[FailureKind],
+    ) -> None:
+        """Log a paid call that the gate stopped, and make sure no outage round waits for it."""
+        self._log_skip(
+            link_idx,
+            link,
+            "skipped_budget",
+            error=(
+                f"{refusal.describe()}: needed ${refusal.needed_usd:.6f}, "
+                f"left ${refusal.left_usd:.6f}"
+            ),
+        )
+        link_failures.append(f"{link.model}:skipped_budget")
+        observed_kinds.clear()
+
+    def _settle_paid_cost(
+        self,
+        link: ModelLink,
+        meta: _AttemptMeta,
+        reservation: float,
+        error: BaseException | None,
+    ) -> tuple[float, str]:
+        """Charge one finished paid call to the run and the question; returns `(usd, cost_source)`.
+
+        Without a reported cost the whole reservation counts, except for
+        failures that OpenRouter does not charge. Also handles its two special
+        answers: 402 closes the gate for the run, and any other refusal of the
+        request is written once per run as `paid_model_refused`.
+        """
+        gate = self.pool.gate
+        assert gate is not None
+        kind = classify(error) if isinstance(error, Exception) else None
+        status = extract_http_status(error) if error is not None else None
+        usd, source = gate.settle(
+            reservation,
+            reported_usd=meta.reported_cost_usd,
+            not_charged=kind in _UNCHARGED_KINDS
+            or (kind == FailureKind.SERVER and status in _UNCHARGED_SERVER_STATUS),
+        )
+        scope = _current_question_scope.get()
+        if scope is not None:
+            scope.spent_usd += usd
+
+        if source == "reported" and usd > reservation + _ALARM_MARGIN_USD:
+            reason = f"cost above the reservation of {reservation:.6f} USD"
+            logger.error("MONEY_ALARM model=%s usd=%.6f reason=%s", link.model, usd, reason)
+            self.pool.record_money_alarm(link.model, usd=usd, reason=reason)
+            record_event("money_alarm", {"model": link.model, "usd": usd, "reason": reason})
+        if status == 402:
+            gate.key_refused()
+            self._record_spending_stop(
+                Refusal("key", reservation, 0.0),
+                "OpenRouter answered 402: key limit or account balance",
+            )
+        elif kind == FailureKind.REJECTED and not self.pool.paid_refusal_logged:
+            self.pool.paid_refusal_logged = True
+            record_event("paid_model_refused", {"model": link.model, "http_status": status})
+        return usd, source
 
     def _consume_call_budget(self) -> None:
         """Increment the question's call count or raise `CallBudgetExceeded` at the cap."""
@@ -796,14 +947,17 @@ class ResilientLlm(RecordingLlm):
         attempt: int,
         prompt: ModelInputType,
         attempt_timeout: float,
+        reservation: float,
     ) -> TextTokenCostResponse:
         """Execute one timed model attempt, capturing metadata and logging the call.
 
         Sets a fresh `_AttemptMeta` in a `ContextVar` for this attempt so
         concurrent coroutines never mix response metadata, resets it in
         `finally`, logs the call as `ok` or a `FailureKind`, and re-raises any
-        error (including `asyncio.CancelledError`).
+        error. A paid call is charged on every exit; one that is cancelled, as
+        the agent's own time limit does, is logged as `cancelled` first.
         """
+        paid = link.access == "paid"
         meta = _AttemptMeta()
         token = _current_attempt_meta.set(meta)
         started_at = datetime.now(UTC).isoformat()
@@ -813,15 +967,45 @@ class ResilientLlm(RecordingLlm):
                 attempt_timeout,
                 chain_link._mockable_direct_call_to_model(prompt),
             )
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
+            if paid:
+                cost_usd, cost_source = self._settle_paid_cost(link, meta, reservation, exc)
+                record_llm_call(
+                    LlmCall(
+                        role=self.role,
+                        member=None,
+                        member_try=None,
+                        model=link.model,
+                        response_model=meta.response_model,
+                        provider=meta.provider,
+                        link=link_idx,
+                        attempt=attempt,
+                        started_at=started_at,
+                        seconds=max(0.0, self.pool.clock() - t0),
+                        outcome="cancelled",
+                        finish_reason=meta.finish_reason,
+                        http_status=None,
+                        prompt_tokens=meta.prompt_tokens,
+                        completion_tokens=meta.completion_tokens,
+                        reply_sha256=None,
+                        error="cancelled before the reply was used",
+                        cost_usd=cost_usd,
+                        cost_source=cost_source,
+                        reasoning_tokens=meta.reasoning_tokens,
+                    ),
+                    reply_text=meta.reply_text,
+                )
             raise
         except Exception as exc:
             elapsed = max(0.0, self.pool.clock() - t0)
             kind = classify(exc)
             http_status = extract_http_status(exc)
-            cost_usd, cost_source = self._resolve_non_paid_cost(
-                link, meta, answered_or_http200=isinstance(exc, BadReply)
-            )
+            if paid:
+                cost_usd, cost_source = self._settle_paid_cost(link, meta, reservation, exc)
+            else:
+                cost_usd, cost_source = self._resolve_non_paid_cost(
+                    link, meta, answered_or_http200=isinstance(exc, BadReply)
+                )
             record_llm_call(
                 LlmCall(
                     role=self.role,
@@ -850,9 +1034,12 @@ class ResilientLlm(RecordingLlm):
             raise
         else:
             elapsed = max(0.0, self.pool.clock() - t0)
-            cost_usd, cost_source = self._resolve_non_paid_cost(
-                link, meta, answered_or_http200=True
-            )
+            if paid:
+                cost_usd, cost_source = self._settle_paid_cost(link, meta, reservation, None)
+            else:
+                cost_usd, cost_source = self._resolve_non_paid_cost(
+                    link, meta, answered_or_http200=True
+                )
             record_llm_call(
                 LlmCall(
                     role=self.role,
@@ -934,8 +1121,8 @@ class ResilientLlm(RecordingLlm):
         """Run one attempt turn for `state` inside `_walk_links`.
 
         Shared by solo links and turn-taking groups. Handles backoff sleep,
-        pacing, circuit-breaker probe tracking, call budget, attempt timeout,
-        and failure accounting. Returns `(response, keep, deferred_deadline)`.
+        pacing, circuit-breaker probe tracking, call budget, the money
+        reservation of paid links, attempt timeout, and failure accounting. Returns `(response, keep, deferred_deadline)`.
         """
         link_idx = state.link_idx
         link = state.link
@@ -993,6 +1180,12 @@ class ResilientLlm(RecordingLlm):
                 self.pool.release_probe(link, model_probe=model_probe, group_probe=group_probe)
                 raise
 
+            reservation = self._reserve_money(link, prompt)
+            if isinstance(reservation, Refusal):
+                self.pool.release_probe(link, model_probe=model_probe, group_probe=group_probe)
+                self._log_refusal(link_idx, link, reservation, link_failures, observed_kinds)
+                return None, False, None
+
             attempt_timeout = min(link.timeout_s, link_left, q_left)
             cut_by_deadline = q_left <= link.timeout_s and q_left <= link_left
 
@@ -1005,6 +1198,7 @@ class ResilientLlm(RecordingLlm):
                     attempt=state.attempt,
                     prompt=prompt,
                     attempt_timeout=attempt_timeout,
+                    reservation=reservation,
                 )
             finally:
                 state.link_used += max(0.0, self.pool.clock() - call_t0)
@@ -1163,6 +1357,10 @@ class ResilientLlm(RecordingLlm):
                 raise _record_terminal(DeadlineExceeded("Question deadline exhausted"))
 
             self._consume_call_budget()
+            reservation = self._reserve_money(link, prompt)
+            if isinstance(reservation, Refusal):
+                self._log_refusal(link_idx, link, reservation, link_failures, observed_kinds)
+                continue
             attempt_timeout = min(link.timeout_s, LINK_BUDGET_S, q_left)
             cut_by_deadline = q_left <= link.timeout_s and q_left <= LINK_BUDGET_S
             try:
@@ -1173,6 +1371,7 @@ class ResilientLlm(RecordingLlm):
                     attempt=1,
                     prompt=prompt,
                     attempt_timeout=attempt_timeout,
+                    reservation=reservation,
                 )
             except asyncio.CancelledError:
                 raise

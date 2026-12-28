@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from bot_runtime.profiles import (
@@ -10,6 +12,7 @@ from bot_runtime.profiles import (
     differences,
     load_profiles,
     operation_settings,
+    paid_key_name,
     required_members,
     run_metadata,
     short_hash,
@@ -42,6 +45,62 @@ def write_profiles_with_default(dest: Path, default_name: str, *, fast: bool = F
             "tokens_per_minute = 14400", "# tokens_per_minute removed for fast test"
         )
     dest.write_text(edited, encoding="utf-8")
+    return dest
+
+
+_CAP_NAMES = ("max_usd_per_question", "max_usd_per_run", "max_usd_per_day", "max_key_limit_usd")
+
+
+def _with_paid_state(text: str, *, approved: bool, caps: tuple[str, str, str, str]) -> str:
+    """Return the profiles text with the four caps and the approval of `glm-53` set to known values.
+
+    Works whatever the shipped file holds, so tests stay valid after the owner
+    unlocks the paid model or changes a cap.
+    """
+    import re
+
+    edits = [
+        (rf"^{name}\s*=\s*[0-9.]+", f"{name} = {usd}")
+        for name, usd in zip(_CAP_NAMES, caps, strict=True)
+    ]
+    edits.append(
+        (
+            r"(^\[models\.glm-53\]\n(?:(?!\[).*\n)*?approved\s*=\s*)(?:true|false)",
+            rf"\g<1>{str(approved).lower()}",
+        )
+    )
+    for pattern, new in edits:
+        text, count = re.subn(pattern, new, text, flags=re.MULTILINE)
+        if count != 1:
+            raise AssertionError(f"Expected 1 match of {pattern!r} in the profiles, got {count}")
+    return text
+
+
+def write_locked_profiles(dest: Path) -> Path:
+    """Copy `bot_profiles.toml` with `glm-53` not approved and all four caps at 0."""
+    text = REAL_PROFILES_PATH.read_text(encoding="utf-8")
+    locked = _with_paid_state(text, approved=False, caps=("0.0", "0.0", "0.0", "0.0"))
+    dest.write_text(locked, encoding="utf-8")
+    return dest
+
+
+def write_paid_profiles(
+    dest: Path, *, replacements: tuple[tuple[str, str], ...] = (), fast: bool = False
+) -> Path:
+    """Copy `bot_profiles.toml` with the paid profile switched on, as the owner would do it.
+
+    Approves `glm-53`, sets caps of 0.50 / 1.50 / 4.00 / 10.00 and makes
+    `agent-glm-53-careful` the default, then applies `replacements`.
+    """
+    text = write_profiles_with_default(dest, "agent-glm-53-careful", fast=fast).read_text(
+        encoding="utf-8"
+    )
+    text = _with_paid_state(text, approved=True, caps=("0.50", "1.50", "4.00", "10.00"))
+    for old, new in replacements:
+        if text.count(old) < 1:
+            raise AssertionError(f"Text not found in the profiles: {old!r}")
+        text = text.replace(old, new)
+    dest.write_text(text, encoding="utf-8")
     return dest
 
 
@@ -228,8 +287,9 @@ class TestProfiles(unittest.TestCase):
         self.assertEqual(prof.parser_temperature, 0.0)
 
     def test_shipped_profiles_load_and_check_runnable(self) -> None:
-        book = load_profiles(REAL_PROFILES_PATH)
-        self.assertEqual(len(book.profiles), 19)
+        load_profiles(REAL_PROFILES_PATH)
+        book = load_profiles(write_locked_profiles(self.tmp_path / "locked.toml"))
+        self.assertEqual(len(book.profiles), 20)
         runnable = [
             name for name in book.profiles if not check_runnable(book, name, self.fake_keys)
         ]
@@ -256,10 +316,10 @@ class TestProfiles(unittest.TestCase):
             },
         )
 
-        for paid_name in ("glm-53-flash-only", "free-then-paid"):
+        for paid_name in ("glm-53-flash-only", "free-then-paid", "agent-glm-53-careful"):
             reasons = check_runnable(book, paid_name, self.fake_keys)
             self.assertTrue(any("not approved" in r for r in reasons))
-            self.assertTrue(any("paid models are not supported yet" in r for r in reasons))
+            self.assertTrue(any("paid models are locked" in r for r in reasons))
 
         # Missing keys reported without exposing values
         missing_reasons = check_runnable(book, "baseline-noresearch", {})
@@ -852,7 +912,7 @@ max_context_chars = 36000
 
         # R9 / S4: existing profiles do not carry low_confidence in identity/metadata
         for name, prof in real_book.profiles.items():
-            if name == "agent-free-careful":
+            if name in ("agent-free-careful", "agent-glm-53-careful"):
                 continue
             self.assertEqual(prof.low_confidence, "publish", name)
             self.assertNotIn("low_confidence", strategy_identity(prof), name)
@@ -937,6 +997,140 @@ method = "by_class"
         )
         self.assertEqual(ok_pub.profiles["ag"].low_confidence, "publish")
         self.assertNotIn("low_confidence", strategy_identity(ok_pub.profiles["ag"]))
+
+
+class TestPaidProfiles(unittest.TestCase):
+    """What a profile with a paid model needs before it may run."""
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.tmp_path = Path(self._tmpdir.name)
+        self.keys = {
+            "OPENROUTER_PERSONAL_API_KEY": "fake-personal-key-12345678",
+            "OPENROUTER_API_KEY": "fake-openrouter-key-12345678",
+            "FRED_API_KEY": "fake-fred-key-12345678",
+            "TAVILY_API_KEY": "fake-tavily-key-12345678",
+        }
+
+    def _reasons(
+        self, *replacements: tuple[str, str], keys: dict[str, str] | None = None
+    ) -> list[str]:
+        path = write_paid_profiles(self.tmp_path / "paid.toml", replacements=replacements)
+        book = load_profiles(path)
+        return check_runnable(book, book.default_profile, self.keys if keys is None else keys)
+
+    def test_owner_switch_loads_and_is_runnable(self) -> None:
+        book = load_profiles(write_paid_profiles(self.tmp_path / "paid.toml"))
+        self.assertEqual(book.default_profile, "agent-glm-53-careful")
+        self.assertEqual(
+            (
+                book.max_usd_per_question,
+                book.max_usd_per_run,
+                book.max_usd_per_day,
+                book.max_key_limit_usd,
+            ),
+            (0.50, 1.50, 4.00, 10.00),
+        )
+        self.assertEqual(check_runnable(book, "agent-glm-53-careful", self.keys), [])
+        self.assertEqual(
+            paid_key_name(book.profiles["agent-glm-53-careful"]), "OPENROUTER_PERSONAL_API_KEY"
+        )
+        self.assertIsNone(paid_key_name(book.profiles["agent-free-careful"]))
+
+    def test_each_reason_alone(self) -> None:
+        chain = 'forecast = ["glm-53"]'
+        without_free_key = {k: v for k, v in self.keys.items() if k != "OPENROUTER_API_KEY"}
+        self.assertEqual(self._reasons(keys=without_free_key), [])
+        self.assertEqual(
+            self._reasons(
+                (chain, 'forecast = ["glm-53", "gemma-31b"]'),
+                keys={**self.keys, "GEMINI_API_KEY": "fake-gemini-key-12345678"},
+            ),
+            ["a paid profile may not contain a free model"],
+        )
+        self.assertEqual(
+            self._reasons(
+                (
+                    f"{chain}\nresearcher",
+                    f'{chain}\nsecond_opinion = "gemma-31b"\nresearcher',
+                ),
+                keys={**self.keys, "GEMINI_API_KEY": "fake-gemini-key-12345678"},
+            ),
+            ["a paid profile may not contain a free model"],
+        )
+        self.assertEqual(
+            self._reasons(('funding = "personal"', 'funding = "metaculus_credits"')),
+            ["donated credits are not supported yet"],
+        )
+        self.assertEqual(
+            self._reasons(("max_usd_per_question = 0.50", "max_usd_per_question = 0.0")),
+            ["paid models are locked: max_usd_per_question is 0"],
+        )
+        no_key = {k: v for k, v in self.keys.items() if k != "OPENROUTER_PERSONAL_API_KEY"}
+        self.assertEqual(
+            self._reasons(keys=no_key), ["missing provider key OPENROUTER_PERSONAL_API_KEY"]
+        )
+        same = {**self.keys, "OPENROUTER_API_KEY": self.keys["OPENROUTER_PERSONAL_API_KEY"]}
+        self.assertEqual(
+            self._reasons(keys=same),
+            ["OPENROUTER_PERSONAL_API_KEY must not be the same key as OPENROUTER_API_KEY"],
+        )
+
+        # A template profile with one paid model: only the engine is wrong.
+        book = load_profiles(write_paid_profiles(self.tmp_path / "template.toml"))
+        paid = book.profiles["agent-glm-53-careful"]
+        template = replace(
+            book.profiles["baseline-noresearch"], forecast=paid.forecast, parser=paid.forecast
+        )
+        with_template = replace(book, profiles={**book.profiles, "tpl": template})
+        self.assertEqual(
+            check_runnable(with_template, "tpl", self.keys),
+            ["paid models need the agent engine with members = 1"],
+        )
+
+    def test_caps_order_and_effort_are_validated(self) -> None:
+        bad_cases = [
+            (("max_usd_per_day = 4.00", "max_usd_per_day = 1.00"), "max_usd_per_run"),
+            (("max_key_limit_usd = 10.00", "max_key_limit_usd = -1.0"), "max_key_limit_usd"),
+            (("max_usd_per_question = 0.50", "max_usd_per_question = true"), "per_question"),
+            (('reasoning_effort = "high"', 'reasoning_effort = "huge"'), "reasoning_effort"),
+        ]
+        for replacement, text in bad_cases:
+            with self.subTest(text=text), self.assertRaises(ProfileError) as ctx:
+                load_profiles(
+                    write_paid_profiles(self.tmp_path / "bad.toml", replacements=(replacement,))
+                )
+            self.assertEqual(len(ctx.exception.problems), 1)
+            self.assertIn(text, ctx.exception.problems[0])
+
+        effort_on_google = BASE_TOML.replace(
+            'limit_group = "gemini/gemma-4-31b-it"',
+            'limit_group = "gemini/gemma-4-31b-it"\nreasoning_effort = "high"',
+        )
+        path = self.tmp_path / "google.toml"
+        path.write_text(effort_on_google, encoding="utf-8")
+        with self.assertRaises(ProfileError) as ctx2:
+            load_profiles(path)
+        self.assertIn("only for 'openrouter/' models", str(ctx2.exception.problems))
+
+    def test_free_profiles_keep_their_identity_and_operation_settings(self) -> None:
+        shipped = load_profiles(REAL_PROFILES_PATH)
+        for name, prof in shipped.profiles.items():
+            if paid_key_name(prof) is not None:
+                continue
+            with self.subTest(name=name):
+                self.assertNotIn("reasoning_effort", json.dumps(strategy_identity(prof)))
+                settings = operation_settings(shipped, prof)
+                self.assertEqual(set(settings), {"max_usd_per_run", "max_usd_per_day", "models"})
+                self.assertNotIn("reasoning_effort", json.dumps(settings))
+
+        paid = shipped.profiles["agent-glm-53-careful"]
+        self.assertEqual(strategy_identity(paid)["forecast"][0]["reasoning_effort"], "high")
+        settings = operation_settings(shipped, paid)
+        self.assertEqual(settings["max_usd_per_question"], shipped.max_usd_per_question)
+        self.assertEqual(settings["max_key_limit_usd"], shipped.max_key_limit_usd)
+        self.assertEqual(settings["models"]["glm-53"]["reasoning_effort"], "high")
 
 
 if __name__ == "__main__":

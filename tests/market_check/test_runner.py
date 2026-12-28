@@ -382,6 +382,7 @@ class TestProfilesAndChooseRound(unittest.TestCase):
             "agent-nemotron-super",
             "agent-free-second",
             "agent-free-early",
+            "agent-glm-53-careful",
         ):
             self.assertIsNotNone(refusal(book.profiles[name]), msg=f"expected refusal for {name}")
         self.assertIsNone(refusal(book.profiles["agent-free"]))

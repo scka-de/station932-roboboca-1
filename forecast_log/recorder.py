@@ -1099,9 +1099,17 @@ class ForecastLogMixin:
                 _current_question_capture.reset(token)
 
         finished_at = _utc_now_iso()
-        call_costs = [c.cost_usd for c in q_capture.llm_calls if c.cost_usd is not None]
+        # A reserved cost is an upper bound, not a charge, so the record's cost leaves it out.
+        call_costs = [
+            c.cost_usd
+            for c in q_capture.llm_calls
+            if c.cost_usd is not None and c.cost_source != "reserved"
+        ]
+        cost_usd: float | None
         if call_costs:
-            cost_usd: float | None = float(sum(call_costs))
+            cost_usd = float(sum(call_costs))
+        elif any(c.cost_source == "reserved" for c in q_capture.llm_calls):
+            cost_usd = None
         else:
             cost_usd = float(cost_manager.current_usage) if cost_manager.current_usage > 0 else None
 

@@ -1127,6 +1127,45 @@ class TestUnattendedCycle(unittest.TestCase):
         self.assertEqual(rc_next, 0)
         self.assertEqual(sigs_next, [cycle_url, cov_url])
 
+    def test_spending_events_are_urgent_but_do_not_stop_the_bot(self) -> None:
+        t0 = datetime(2027, 1, 10, 12, 0, tzinfo=UTC)
+        _, work = self._make_repo("spending")
+        (work / "started_at.txt").write_text("2027-01-09T00:00:00+00:00\n", encoding="utf-8")
+        text = "the money cap of this day is used up"
+
+        def bot_stops(_cmd: Sequence[str], _out: Path, _env: Mapping[str, str]) -> int:
+            old = t0 - timedelta(minutes=20)
+            _write_event(work, "spending_stopped", old, {"cap": "run", "text": "old"})
+            for qid in (43327, 43326):
+                data = {"stage": "call", "cap": "day", "text": text}
+                _write_event(work, "spending_stopped", t0, data, question_id=qid)
+            refused = {"model": "openrouter/z-ai/glm-5.3", "http_status": 404}
+            _write_event(work, "paid_model_refused", t0, refused, question_id=43326)
+            _write_event(work, "run_finished", t0 + timedelta(seconds=1), {"log_failures": 0})
+            return 1
+
+        signals: list[str] = []
+        run_cycle(
+            work,
+            limit=2,
+            environ=self.base_env,
+            now=lambda: t0,
+            run_bot=bot_stops,
+            load=_default_target,
+            check=_empty_check,
+            fetch=lambda _s: [_ok_state(1)],
+            signal=lambda url: (signals.append(url), True)[1],
+            echo=lambda _: None,
+        )
+        self.assertIn(self.base_env["HEARTBEAT_COVERAGE_SECRET"] + "/fail", signals)
+        self.assertFalse((work / "STOPPED").exists())
+        report = (
+            work / "reports" / t0.strftime("%Y-%m-%d") / f"{t0.strftime('%H%M%S')}.txt"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(report.count("spending stopped:"), 1)
+        self.assertIn(f"spending stopped: day, {text}, questions 43326, 43327", report)
+        self.assertIn("paid model refused: openrouter/z-ai/glm-5.3, HTTP 404", report)
+
     def test_case_11_run_bot_process_interrupts_at_limit_and_keeps_last_line(self) -> None:
         child = (
             "import signal, sys, time\n"

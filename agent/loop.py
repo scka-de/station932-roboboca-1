@@ -504,6 +504,7 @@ async def run_agent(
     another_try: Callable[[], bool] = lambda: False,
     held: AgentRun | None = None,
     hold: Callable[[AgentRun], None] = lambda _run: None,
+    money_short: Callable[[list[dict[str, str]]], bool] = lambda _messages: False,
 ) -> AgentRun:
     """Run the multi-step forecasting conversation until a valid `finish` or failure.
 
@@ -514,7 +515,9 @@ async def run_agent(
     price. When `early_answer=True`, asks for an `estimate` alongside tool
     calls after at least one result has been read, keeps the last valid
     estimate, and returns it (or a `held` estimate from an earlier try) if the
-    run breaks off on the final try. Gates tool hints by auto-search, remaining
+    run breaks off on the final try. Asks for the final answer when time,
+    replies, or context space run out, and also when `money_short(messages)`
+    says so and something was read already. Gates tool hints by auto-search, remaining
     replies, and remaining time based on the slowest model reply so far,
     recording `hints` and `hint_withheld` on `agent_step` whenever a tool
     produces a hint. Emits one `agent_step` event per turn and
@@ -730,6 +733,8 @@ async def run_agent(
                     forced_by = "steps"
                 elif not fits:
                     forced_by = "size"
+                elif toolbox.usage().evidence and money_short(messages):
+                    forced_by = "money"
 
             if forced_by is not None:
                 _append_last_reply_notice(messages)

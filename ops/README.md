@@ -23,6 +23,7 @@ In the public bot fork:
    - `METACULUS_TOKEN`
    - `GEMINI_API_KEY`
    - `OPENROUTER_API_KEY`
+   - `OPENROUTER_PERSONAL_API_KEY` (only for a paid profile: a second OpenRouter key with a credit limit that never resets)
    - `TAVILY_API_KEY`
    - `FRED_API_KEY`
    - `HEARTBEAT_CYCLE_SECRET` (from step 5)
@@ -97,15 +98,20 @@ Create a fine-grained personal access token scoped to **only this bot repository
   - **Way back:** point `live` back to the previous commit and push; extra environment variables in the workflow do no harm.
 - **Deploy new bot code (no workflow/secret changes):** Advance the `live` branch to the reviewed commit and push `live`.
 - **Rehearsal rounds (testing area on GitHub Actions only):**
-  - When `bot_target.toml` lists only `bot-testing-area`, the bot automatically repeats answered testing-area questions whose newest Metaculus forecast is at least 12 hours old. A new round starts whenever the bot version (`variant`, `config_hash`, `source_hash`) changes, or 3 days after the previous round started. New unanswered questions still go first, and each repeated question gets at most 3 tries (the third waits 12 hours).
+  - When `bot_target.toml` lists only `bot-testing-area`, the bot automatically repeats answered testing-area questions whose newest Metaculus forecast is at least 12 hours old. A new round starts whenever the bot version (`variant`, `config_hash`, `source_hash`) changes, 1 day after the first round of a version started, and 3 days after the start of every later round. New unanswered questions still go first, and each repeated question gets at most 3 tries (the third waits 12 hours).
   - Read the `REHEARSAL` block printed after the summary in the private report:
     - `late` (not sent or withheld within 3 hours of the first try): limit **1**
     - `first try failed` (first try ended without sent, withheld, or postponed): limit **3**
     - `nothing read` (sent without reading any source): limit **1**
-    - `cut short` (stopped early by time or model timeout): informational, no limit
+    - `cut short` (stopped early by time, model timeout, or the question's money cap): informational, no limit
     - `with a price`: how many questions had a usable market price (`0` means withholding was not exercised)
   - A version passes rehearsal only after **two rounds marked `PASSED` on different days** (with no hidden failed runs in GitHub Actions, no money alarm, and no refused comments). **`PASSED` allows only continuing to run in the testing area**; it does not prove seasonal coverage or forecast quality, and Gemma results do not carry over to another model.
   - Do **not** run `python -m evaluation score` to compare versions on repeated testing-area questions: official scores are attached per question rather than per version, and versions forecast on different days.
+- **Paid model (`[spending]` in `bot_profiles.toml`):**
+  - Before each paid call the bot checks its caps per question, run and UTC day, and what is left on the key. The `SPENDING` line at the end of the private report shows the use.
+  - A paid version repeats no more questions after two passed rounds with at least 5 questions each, or after three rounds. New questions are still answered.
+  - `spending stopped` and `paid model refused` in the report fail the `coverage` signal, but do not write `STOPPED`: the bot tries again in the next cycle. Check the key and its balance at OpenRouter, or wait for the next UTC day if the cap `day` was reached.
+  - A question that reached its own money cap twice waits until 24 hours have passed since the older stop.
 - **Accept a known question:** Add its integer question id on its own line in `known_questions.txt` in the private log repository (anything after `#` is ignored) and commit/push.
 - **Restart after a money alarm (`STOPPED`):** Read `STOPPED` and the matching report/events in the private log repository to see which model reported a charge, confirm billing and model config are safe, then delete `STOPPED` from the private log repository and push.
 

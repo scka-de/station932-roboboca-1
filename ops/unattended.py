@@ -289,6 +289,50 @@ def _read_cycle_events(
     return alarm_models, clean_finish, tuple(sorted(given_up_ids))
 
 
+def _read_spending_causes(forecast_log_dir: Path, cycle_start: datetime) -> list[str]:
+    """Return urgent causes for money stops and refused paid models since `cycle_start`.
+
+    One line per cap, with the ids of all questions it stopped.
+    """
+    store = ForecastLogStore(forecast_log_dir)
+    try:
+        events = store.read_events().records
+    except OSError:
+        return []
+
+    stops: dict[str, tuple[str, set[int]]] = {}
+    refused: list[str] = []
+    for ev in events:
+        if ev.event not in ("spending_stopped", "paid_model_refused"):
+            continue
+        try:
+            ev_dt = parse_utc_datetime(ev.at)
+        except ValueError:
+            continue
+        if ev_dt is None or ev_dt < cycle_start:
+            continue
+        if ev.event == "paid_model_refused":
+            line = (
+                f"paid model refused: {ev.data.get('model') or 'unknown'}, "
+                f"HTTP {ev.data.get('http_status')}"
+            )
+            if line not in refused:
+                refused.append(line)
+            continue
+        cap = str(ev.data.get("cap") or "unknown")
+        _, ids = stops.setdefault(cap, (str(ev.data.get("text") or "no reason given"), set()))
+        if isinstance(ev.question_id, int) and not isinstance(ev.question_id, bool):
+            ids.add(ev.question_id)
+
+    causes: list[str] = []
+    for cap, (text, ids) in stops.items():
+        line = f"spending stopped: {cap}, {text}"
+        if ids:
+            line += ", questions " + ", ".join(str(q) for q in sorted(ids))
+        causes.append(line)
+    return causes + refused
+
+
 def _read_release_events(
     forecast_log_dir: Path,
     cycle_start: datetime,
@@ -435,6 +479,7 @@ def run_cycle(
         if rehearsal_given_up:
             ids_str = ", ".join(str(q) for q in rehearsal_given_up)
             urgent_causes.append(f"rehearsal: given up after 3 tries: {ids_str}")
+        urgent_causes.extend(_read_spending_causes(forecast_log_dir, cycle_start))
 
         refused_now = PendingComments(forecast_log_dir).refused_since(cycle_start)
         if refused_now:

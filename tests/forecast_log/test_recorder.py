@@ -1172,6 +1172,30 @@ class TestLoggingFaultTolerance(_IsolatedTestCase):
                         reasoning_tokens=12,
                     )
                 )
+                # An upper bound, not a charge: the cost of the record must leave it out
+                record_llm_call(
+                    LlmCall(
+                        role="default",
+                        member=None,
+                        member_try=None,
+                        model="openrouter/z-ai/glm-5.3",
+                        response_model=None,
+                        provider=None,
+                        link=0,
+                        attempt=1,
+                        started_at="2026-12-22T00:00:02+00:00",
+                        seconds=180.0,
+                        outcome="timeout",
+                        finish_reason=None,
+                        http_status=None,
+                        prompt_tokens=None,
+                        completion_tokens=None,
+                        reply_sha256=None,
+                        error="timeout",
+                        cost_usd=0.048205,
+                        cost_source="reserved",
+                    )
+                )
                 record_event(
                     "money_alarm",
                     {"model": "openrouter/google/gemma-4-26b-a4b-it:free", "usd": 0.0015},

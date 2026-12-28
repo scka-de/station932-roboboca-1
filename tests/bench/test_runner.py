@@ -223,6 +223,8 @@ class TestRunner(unittest.TestCase):
         self.assertNotIn("fred", bench_profile(prof).tools)
         with self.assertRaises(ValueError):
             bench_profile(_BOOK.profiles["agent-free-second"])
+        with self.assertRaisesRegex(ValueError, "paid models cannot run in the bench"):
+            bench_profile(_BOOK.profiles["agent-glm-53-careful"])
         seen_prompts: list[str] = []
 
         async def capture_model(

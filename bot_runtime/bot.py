@@ -59,6 +59,7 @@ from bot_runtime.settings import (
     REQUIRED_SUCCESSFUL_PREDICTIONS,
     RESEARCH_BUDGET_S,
 )
+from bot_runtime.spending import SpendingGate
 from forecast_log import (
     ForecastLogMixin,
     ForecastLogStore,
@@ -830,6 +831,7 @@ def build_bot(
     max_questions: int | None,
     store: ForecastLogStore,
     run_label: str,
+    gate: SpendingGate | None = None,
 ) -> RoboBot | AgentBot:
     """Build a configured bot from a resolved `Profile` with guards and logging enabled.
 
@@ -837,6 +839,8 @@ def build_bot(
     and template profiles to `RoboBot`. Wires a single shared `ModelPool`, a
     `GuardedMetaculusClient`, `ResilientLlm` instances for configured roles,
     sets `variant = profile.name`, and attaches `run_metadata` for `run_started`.
+    `gate` allows paid models and works only with agent profiles; a template
+    profile with a gate raises `ValueError`.
     """
     if profile.engine == "agent":
         from bot_runtime.agent_bot import build_agent_bot
@@ -849,8 +853,11 @@ def build_bot(
             max_questions=max_questions,
             store=store,
             run_label=run_label,
+            gate=gate,
         )
 
+    if gate is not None:
+        raise ValueError("Paid models need an agent profile")
     pool = ModelPool()
     client = GuardedMetaculusClient()
     llms: dict[str, Any] = {

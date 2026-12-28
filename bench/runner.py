@@ -25,7 +25,7 @@ from bench.items import BENCH_SCHEMA_VERSION, BenchItem, BenchResult, ResultStor
 from bench.localweb import LocalWeb, _normalize_url
 from bench.world import SOURCES_TEXT, WORLD_NOW, WORLD_TODAY, World
 from bot_runtime.agent_bot import build_agent_bot
-from bot_runtime.profiles import Profile, ProfileBook, run_metadata
+from bot_runtime.profiles import Profile, ProfileBook, paid_key_name, run_metadata
 from forecast_log import ForecastLogStore, ForecastRecord, LlmCall, LogEvent
 
 _LA_TZ = ZoneInfo("America/Los_Angeles")
@@ -52,9 +52,11 @@ class RunSummary:
 def bench_profile(profile: Profile) -> Profile:
     """Return a copy of `profile` with `fred` removed for offline bench execution.
 
-    Raises `ValueError` if `profile` is not an agent profile or lacks either
-    `web_search` or `open_page`.
+    Raises `ValueError` if `profile` has a paid model, is not an agent profile,
+    or lacks either `web_search` or `open_page`.
     """
+    if paid_key_name(profile) is not None:
+        raise ValueError("paid models cannot run in the bench")
     if profile.engine != "agent" or profile.limits is None:
         raise ValueError(f"Profile {profile.name!r} is not an agent profile")
     if profile.second_opinion is not None:

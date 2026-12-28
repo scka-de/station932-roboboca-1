@@ -8,6 +8,7 @@ Python standard library and `bot_runtime.settings`.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import re
@@ -31,7 +32,11 @@ _MAX_MEMBERS = 10
 _MAX_TEMPERATURE = 2.0
 
 _TOP_KEYS = frozenset({"schema_version", "default_profile", "spending", "models", "profiles"})
-_SPENDING_KEYS = frozenset({"max_usd_per_run", "max_usd_per_day"})
+_SPENDING_KEYS = frozenset(
+    {"max_usd_per_question", "max_usd_per_run", "max_usd_per_day", "max_key_limit_usd"}
+)
+_ALLOWED_EFFORT = ("low", "medium", "high", "xhigh", "max")
+_PAID_KEY = "OPENROUTER_PERSONAL_API_KEY"
 _MODEL_KEYS = frozenset(
     {
         "model",
@@ -48,6 +53,7 @@ _MODEL_KEYS = frozenset(
         "max_output_tokens",
         "max_input_usd_per_m",
         "max_output_usd_per_m",
+        "reasoning_effort",
     }
 )
 _TEMPLATE_PROFILE_KEYS = frozenset(
@@ -144,6 +150,8 @@ class ProfileBook:
     max_usd_per_run: float
     max_usd_per_day: float
     sha256: str
+    max_usd_per_question: float = 0.0
+    max_key_limit_usd: float = 0.0
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -247,6 +255,18 @@ def _validate_model_entry(
         else:
             max_output_tokens = mot
 
+    reasoning_effort: str | None = None
+    if "reasoning_effort" in raw:
+        effort = raw["reasoning_effort"]
+        if not isinstance(effort, str) or effort not in _ALLOWED_EFFORT:
+            problems.append(
+                f"{ctx}.reasoning_effort: must be one of {list(_ALLOWED_EFFORT)}, got {effort!r}"
+            )
+        elif model and not model.startswith("openrouter/"):
+            problems.append(f"{ctx}.reasoning_effort: only for 'openrouter/' models")
+        else:
+            reasoning_effort = effort
+
     funding: str | None = None
     max_in = 0.0
     max_out = 0.0
@@ -306,6 +326,7 @@ def _validate_model_entry(
         max_output_tokens=max_output_tokens,
         max_input_usd_per_m=max_in,
         max_output_usd_per_m=max_out,
+        reasoning_effort=reasoning_effort,
     )
     return link, approved
 
@@ -417,6 +438,30 @@ def _validate_chain(
     return tuple(resolved)
 
 
+def _read_spending(spending: Mapping[str, Any], problems: list[str]) -> dict[str, float]:
+    """Read the four caps of `[spending]`, reporting bad values and caps in the wrong order.
+
+    The caps of a question and of the key may be missing and are then 0, which
+    keeps paid models locked. The order is checked only when all four are above 0.
+    """
+    _check_unknown_keys(spending, _SPENDING_KEYS, "spending", problems)
+    caps: dict[str, float] = {}
+    order = ("max_usd_per_question", "max_usd_per_run", "max_usd_per_day", "max_key_limit_usd")
+    for name in order:
+        default = 0.0 if name in ("max_usd_per_question", "max_key_limit_usd") else None
+        value = spending.get(name, default)
+        if not _is_finite_number(value) or float(value) < 0.0:
+            problems.append(f"spending.{name}: must be a finite number >= 0")
+            caps[name] = 0.0
+        else:
+            caps[name] = float(value)
+    if all(caps[name] > 0.0 for name in order):
+        for smaller, larger in itertools.pairwise(order):
+            if caps[smaller] > caps[larger]:
+                problems.append(f"spending.{smaller}: must not be above {larger}")
+    return caps
+
+
 def load_profiles(path: Path) -> ProfileBook:
     """Read and validate the entire profiles TOML file, returning a `ProfileBook`.
 
@@ -449,23 +494,12 @@ def load_profiles(path: Path) -> ProfileBook:
         problems.append("default_profile: must be a non-empty string")
         default_profile = ""
 
-    max_usd_per_run = 0.0
-    max_usd_per_day = 0.0
+    caps: dict[str, float] = {}
     spending = data.get("spending")
     if not isinstance(spending, dict):
         problems.append("spending: must be a table")
     else:
-        _check_unknown_keys(spending, _SPENDING_KEYS, "spending", problems)
-        raw_run = spending.get("max_usd_per_run")
-        if not _is_finite_number(raw_run) or float(raw_run) < 0.0:
-            problems.append("spending.max_usd_per_run: must be a finite number >= 0")
-        else:
-            max_usd_per_run = float(raw_run)
-        raw_day = spending.get("max_usd_per_day")
-        if not _is_finite_number(raw_day) or float(raw_day) < 0.0:
-            problems.append("spending.max_usd_per_day: must be a finite number >= 0")
-        else:
-            max_usd_per_day = float(raw_day)
+        caps = _read_spending(spending, problems)
 
     models_raw = data.get("models")
     links: dict[str, ModelLink] = {}
@@ -701,15 +735,58 @@ def load_profiles(path: Path) -> ProfileBook:
         default_profile=default_profile,
         profiles=profiles,
         unapproved=unapproved,
-        max_usd_per_run=max_usd_per_run,
-        max_usd_per_day=max_usd_per_day,
+        max_usd_per_run=caps["max_usd_per_run"],
+        max_usd_per_day=caps["max_usd_per_day"],
         sha256=file_sha,
+        max_usd_per_question=caps["max_usd_per_question"],
+        max_key_limit_usd=caps["max_key_limit_usd"],
     )
 
 
 def _env_key_present(environ: Mapping[str, str], key_name: str) -> bool:
     val = environ.get(key_name, "").strip()
     return bool(val) and val != "REPLACE_ME"
+
+
+def _profile_links(profile: Profile) -> tuple[ModelLink, ...]:
+    """Return every model link that `profile` may call, second opinion included."""
+    second = (profile.second_opinion,) if profile.second_opinion is not None else ()
+    return (*profile.forecast, *profile.parser, *second)
+
+
+def paid_key_name(profile: Profile) -> str | None:
+    """Return the name of the key that pays for `profile`, or None when all its models are free."""
+    if any(link.access == "paid" for link in _profile_links(profile)):
+        return _PAID_KEY
+    return None
+
+
+def _paid_reasons(book: ProfileBook, profile: Profile, environ: Mapping[str, str]) -> list[str]:
+    """Return why a profile with a paid model may not run, judged without any network request."""
+    links = _profile_links(profile)
+    reasons: list[str] = []
+    if profile.engine != "agent" or profile.members != 1:
+        reasons.append("paid models need the agent engine with members = 1")
+    if any(link.access != "paid" for link in links):
+        reasons.append("a paid profile may not contain a free model")
+    if any(link.funding == "metaculus_credits" for link in links):
+        reasons.append("donated credits are not supported yet")
+    caps = {
+        "max_usd_per_question": book.max_usd_per_question,
+        "max_usd_per_run": book.max_usd_per_run,
+        "max_usd_per_day": book.max_usd_per_day,
+        "max_key_limit_usd": book.max_key_limit_usd,
+    }
+    locked = [name for name, value in caps.items() if value <= 0.0]
+    if locked:
+        reasons.append(
+            f"paid models are locked: {', '.join(locked)} {'is' if len(locked) == 1 else 'are'} 0"
+        )
+    if not _env_key_present(environ, _PAID_KEY):
+        reasons.append(f"missing provider key {_PAID_KEY}")
+    elif environ[_PAID_KEY].strip() == environ.get("OPENROUTER_API_KEY", "").strip():
+        reasons.append(f"{_PAID_KEY} must not be the same key as OPENROUTER_API_KEY")
+    return reasons
 
 
 def check_runnable(
@@ -719,9 +796,9 @@ def check_runnable(
 ) -> list[str]:
     """Return human-readable reasons why profile `name` cannot run right now.
 
-    Checks that the profile exists, all of its models are approved, no paid
-    models are used (until spending limits are enabled), required provider
-    API keys are set, and any tool keys (`FRED_API_KEY`, `TAVILY_API_KEY`) are
+    Checks that the profile exists, all of its models are approved, paid
+    models have caps, a key of their own and no free model beside them,
+    required provider API keys are set, and any tool keys (`FRED_API_KEY`, `TAVILY_API_KEY`) are
     present and not `REPLACE_ME`. Never includes secret values in the output.
     Returns an empty list when the profile is ready to run.
     """
@@ -733,13 +810,9 @@ def check_runnable(
     for key in book.unapproved.get(name, []):
         reasons.append(f"model {key!r} is not approved")
 
-    all_links = (
-        *profile.forecast,
-        *profile.parser,
-        *((profile.second_opinion,) if profile.second_opinion is not None else ()),
-    )
-    if any(link.access == "paid" for link in all_links):
-        reasons.append("paid models are not supported yet")
+    all_links = _profile_links(profile)
+    if paid_key_name(profile) is not None:
+        reasons.extend(_paid_reasons(book, profile, environ))
 
     missing_keys: set[str] = set()
     for link in all_links:
@@ -769,6 +842,21 @@ def check_runnable(
     return reasons
 
 
+def _link_identity(link: ModelLink, temperature: float) -> dict[str, Any]:
+    """Return what makes `link` a different strategy: model, temperature, output limit and thinking.
+
+    The thinking effort appears only when it is set, so older identities keep their hash.
+    """
+    out: dict[str, Any] = {
+        "model": link.model,
+        "temperature": temperature if link.send_temperature else None,
+        "max_output_tokens": link.max_output_tokens,
+    }
+    if link.reasoning_effort is not None:
+        out["reasoning_effort"] = link.reasoning_effort
+    return out
+
+
 def strategy_identity(profile: Profile) -> dict[str, Any]:
     """Return the strategy-only fields of `profile` that define forecast identity.
 
@@ -778,12 +866,7 @@ def strategy_identity(profile: Profile) -> dict[str, Any]:
     timeouts and pacing are excluded so tuning them does not split history.
     """
     forecast_list = [
-        {
-            "model": link.model,
-            "temperature": profile.forecast_temperature if link.send_temperature else None,
-            "max_output_tokens": link.max_output_tokens,
-        }
-        for link in profile.forecast
+        _link_identity(link, profile.forecast_temperature) for link in profile.forecast
     ]
     if profile.engine == "agent":
         assert profile.limits is not None
@@ -803,12 +886,9 @@ def strategy_identity(profile: Profile) -> dict[str, Any]:
         if profile.method != "playbook":
             out["method"] = profile.method
         if profile.second_opinion is not None:
-            so = profile.second_opinion
-            out["second_opinion"] = {
-                "model": so.model,
-                "temperature": profile.forecast_temperature if so.send_temperature else None,
-                "max_output_tokens": so.max_output_tokens,
-            }
+            out["second_opinion"] = _link_identity(
+                profile.second_opinion, profile.forecast_temperature
+            )
         if profile.early_answer:
             out["early_answer"] = True
         if profile.low_confidence != "publish":
@@ -816,14 +896,7 @@ def strategy_identity(profile: Profile) -> dict[str, Any]:
         return out
     return {
         "forecast": forecast_list,
-        "parser": [
-            {
-                "model": link.model,
-                "temperature": profile.parser_temperature if link.send_temperature else None,
-                "max_output_tokens": link.max_output_tokens,
-            }
-            for link in profile.parser
-        ],
+        "parser": [_link_identity(link, profile.parser_temperature) for link in profile.parser],
         "researcher": profile.researcher,
         "members": profile.members,
     }
@@ -834,14 +907,15 @@ def operation_settings(book: ProfileBook, profile: Profile) -> dict[str, Any]:
 
     Captures per-model timeouts, retries, pacing, limit groups, round flags,
     access/funding, price ceilings, and run/day spending caps so reports can
-    detect when operational settings changed within one strategy group.
+    detect when operational settings changed within one strategy group. The
+    caps of a question and of the key appear only for profiles with a paid
+    model, so the hash of every free profile stays as it was.
     """
     used_links: dict[str, ModelLink] = {}
-    extra = (profile.second_opinion,) if profile.second_opinion is not None else ()
-    for link in (*profile.forecast, *profile.parser, *extra):
+    for link in _profile_links(profile):
         used_links.setdefault(link.key or link.model, link)
 
-    return {
+    out: dict[str, Any] = {
         "max_usd_per_run": book.max_usd_per_run,
         "max_usd_per_day": book.max_usd_per_day,
         "models": {
@@ -860,6 +934,13 @@ def operation_settings(book: ProfileBook, profile: Profile) -> dict[str, Any]:
             for key, link in sorted(used_links.items())
         },
     }
+    if paid_key_name(profile) is not None:
+        out["max_usd_per_question"] = book.max_usd_per_question
+        out["max_key_limit_usd"] = book.max_key_limit_usd
+        for key, link in used_links.items():
+            if link.reasoning_effort is not None:
+                out["models"][key]["reasoning_effort"] = link.reasoning_effort
+    return out
 
 
 def short_hash(data: Mapping[str, Any]) -> str:

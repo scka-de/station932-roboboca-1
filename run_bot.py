@@ -21,10 +21,11 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import dotenv
@@ -35,9 +36,18 @@ from bot_runtime.profiles import (
     ProfileError,
     check_runnable,
     load_profiles,
+    paid_key_name,
     run_metadata,
 )
 from bot_runtime.settings import ALLOWED_TOURNAMENT_SLUG, QUESTION_BUDGET_S
+from bot_runtime.spending import (
+    KeyStatus,
+    SpendingCaps,
+    SpendingError,
+    SpendingGate,
+    check_key,
+    read_key_status,
+)
 from ops.target import DEFAULT_TARGET_PATH, Target, TargetError, load_target
 
 DEFAULT_LOG_DIR = Path("benchmarks/forecast_log")
@@ -592,6 +602,81 @@ def _settle_and_log_comments(
                 )
 
 
+def _write_spending_event(store: Any, event: str, run_id: str, data: Mapping[str, Any]) -> None:
+    """Append one spending event of the whole run; a failed write never stops the run."""
+    from forecast_log.records import SCHEMA_VERSION, LogEvent
+
+    with suppress(OSError):
+        store.append_event(
+            LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event=event,
+                run_id=run_id,
+                at=datetime.now(UTC).isoformat(),
+                question_id=None,
+                data=dict(data),
+            )
+        )
+
+
+def _open_spending_gate(
+    book: ProfileBook,
+    api_key: str,
+    *,
+    store: Any,
+    run_id: str,
+    read_key: Callable[[str], KeyStatus],
+) -> SpendingGate | None:
+    """Read and check the key that pays, and return the run's gate, or None when it may not pay.
+
+    A problem is printed and written as `spending_stopped`, because an exit
+    before the bot starts would otherwise leave no trace in the log.
+    """
+    caps = SpendingCaps(
+        per_question=book.max_usd_per_question,
+        per_run=book.max_usd_per_run,
+        per_day=book.max_usd_per_day,
+        key_limit=book.max_key_limit_usd,
+    )
+    status: KeyStatus | None = None
+    try:
+        status = read_key(api_key)
+        reasons = check_key(status, caps)
+    except SpendingError as exc:
+        reasons = [str(exc)]
+    if status is None or reasons:
+        text = "; ".join(reasons)
+        print(f"Spending error: {text}", file=sys.stderr)
+        _write_spending_event(
+            store,
+            "spending_stopped",
+            run_id,
+            {
+                "stage": "start",
+                "cap": "key_check",
+                "needed_usd": None,
+                "left_usd": None if status is None else max(0.0, status.remaining_usd),
+                "text": text,
+            },
+        )
+        return None
+    _write_spending_event(
+        store,
+        "spending_started",
+        run_id,
+        {
+            "key_limit_usd": status.limit_usd,
+            "key_remaining_usd": status.remaining_usd,
+            "used_today_usd": status.used_today_usd,
+            "max_usd_per_question": caps.per_question,
+            "max_usd_per_run": caps.per_run,
+            "max_usd_per_day": caps.per_day,
+            "max_key_limit_usd": caps.key_limit,
+        },
+    )
+    return SpendingGate(api_key, status, caps)
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -601,22 +686,27 @@ def main(
     target_path: Path = DEFAULT_TARGET_PATH,
     load_dotenv_file: bool = True,
     heartbeat_interval_s: float = 60.0,
+    read_key: Callable[[str], KeyStatus] | None = None,
 ) -> int:
     """Parse CLI arguments, verify profiles and keys, lock, run the bot, and return an exit code.
 
     Bridges the synchronous CLI into the bot's `async` forecasting methods via
     `asyncio.run(...)` and uses `fcntl.flock` to ensure only one process runs
     at a time. Computes the exit code before rendering the summary so display
-    problems never mask run outcomes.
+    problems never mask run outcomes. A profile with a paid model first reads
+    its key with `read_key` (default: `read_key_status`) and starts only as many
+    questions as its caps can pay for in full.
 
     Exit codes:
         0: All attempted questions succeeded with zero logging failures and no
            money alarms (or `--mode profiles` succeeded).
         1: One or more questions failed, a logging failure or money alarm
-           occurred, or an unexpected runtime exception was caught.
+           occurred, no question can start inside the money caps, or an
+           unexpected runtime exception was caught.
         2: Invalid CLI flags, invalid profile file, unrunnable profile,
            non-default `--publish`, invalid target file, a season outside
-           GitHub Actions, missing `METACULUS_TOKEN`, unsupported group URL,
+           GitHub Actions, missing `METACULUS_TOKEN`, a paid profile that was
+           not named on this computer or whose key may not pay, unsupported group URL,
            or question outside `ALLOWED_TOURNAMENT_SLUG`.
         3: Another process currently holds `lock_path`.
     """
@@ -685,6 +775,12 @@ def main(
 
     profile = book.profiles[profile_name]
     meta = run_metadata(book, profile)
+    key_name = paid_key_name(profile)
+    if key_name is not None and args.profile is None and os.environ.get("GITHUB_ACTIONS") != "true":
+        print(
+            "Error: a paid profile must be named with --profile on this computer", file=sys.stderr
+        )
+        return 2
 
     lock_path = Path(lock_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -706,8 +802,11 @@ def main(
         _configure_logging(redact, verbose=bool(args.verbose))
 
         bot: Any = None
+        store: Any = None
+        gate: SpendingGate | None = None
+        spending_run_id = uuid.uuid4().hex
         try:
-            from bot_runtime.bot import build_bot
+            from bot_runtime.bot import GuardedMetaculusClient, build_bot
             from bot_runtime.posting import PendingComments
             from forecast_log import ForecastLogStore
             from forecast_log.records import SCHEMA_VERSION, LogEvent
@@ -715,16 +814,56 @@ def main(
             effective_log_dir = args.log_dir if args.log_dir is not None else log_dir
             store = ForecastLogStore(effective_log_dir)
             pending = PendingComments(effective_log_dir)
+            max_questions = None if args.mode == "question" else int(args.limit)
+            if key_name is not None:
+                gate = _open_spending_gate(
+                    book,
+                    os.environ[key_name].strip(),
+                    store=store,
+                    run_id=spending_run_id,
+                    read_key=read_key if read_key is not None else read_key_status,
+                )
+                if gate is None:
+                    return 2
+                startable = gate.startable_questions()
+                if startable < 1:
+                    refusal = gate.start_refusal()
+                    text = f"no question can start: {refusal.describe()}"
+                    print(f"Spending stopped: {text}", file=sys.stderr)
+                    _write_spending_event(
+                        store,
+                        "spending_stopped",
+                        spending_run_id,
+                        {
+                            "stage": "start",
+                            "cap": refusal.cap,
+                            "needed_usd": refusal.needed_usd,
+                            "left_usd": refusal.left_usd,
+                            "text": text,
+                        },
+                    )
+                    if args.publish:
+                        _settle_and_log_comments(
+                            bot=SimpleNamespace(metaculus_client=GuardedMetaculusClient()),
+                            pending=pending,
+                            store=store,
+                        )
+                    return 1
+                if max_questions is not None:
+                    max_questions = min(max_questions, startable)
             bot = build_bot(
                 profile=profile,
                 run_metadata=meta,
                 publish=bool(args.publish),
                 reforecast=True if args.mode == "question" else bool(args.reforecast),
-                max_questions=None if args.mode == "question" else int(args.limit),
+                max_questions=max_questions,
                 store=store,
                 run_label=args.mode,
+                gate=gate,
             )
             rehearsal_key: Any = None
+            repeats_off: str | None = None
+            capped_ids: frozenset[int] = frozenset()
             if args.publish:
                 pub_tournaments = (
                     target.tournaments
@@ -750,18 +889,22 @@ def main(
                 )
                 try:
                     from forecast_log.releases import read_release_history
-                    from ops.queue import queue_rank, read_attempts
+                    from ops.queue import queue_rank, read_attempts, stopped_by_question_cap
 
                     now_utc = datetime.now(UTC)
                     all_events = store.read_events().records
                     attempts = read_attempts(all_events, now=now_utc)
+                    if gate is not None:
+                        capped_ids = stopped_by_question_cap(all_events, now=now_utc)
                     if profile.low_confidence == "withhold":
                         release_history = read_release_history(all_events)
                         if hasattr(bot, "set_release_history"):
                             bot.set_release_history(release_history)
                     bot.queue_rank = (
-                        lambda qid, _a=attempts, _n=now_utc, _cd=use_cool_down, _h=release_history: (
-                            queue_rank(qid, _a, now=_n, cool_down=_cd, history=_h)
+                        lambda qid, _a=attempts, _n=now_utc, _cd=use_cool_down, _h=release_history, _c=capped_ids: (
+                            None
+                            if qid in _c
+                            else queue_rank(qid, _a, now=_n, cool_down=_cd, history=_h)
                         )
                     )
                 except Exception as exc:  # noqa: BLE001 - fall back to default queue order
@@ -779,7 +922,12 @@ def main(
                     try:
                         from forecast_log.releases import read_release_history
                         from ops.queue import queue_rank, read_attempts
-                        from ops.rehearsal import VersionKey, read_rounds, repeat_rank
+                        from ops.rehearsal import (
+                            VersionKey,
+                            read_rounds,
+                            repeat_rank,
+                            repeats_done,
+                        )
 
                         cfg_hash, src_hash = bot.log_identity()
                         if not cfg_hash or cfg_hash == "unknown" or src_hash is None:
@@ -799,6 +947,8 @@ def main(
                             r_key = VersionKey(profile.name, cfg_hash, src_hash)
                             r_rounds = read_rounds(r_events, r_key, now=r_now)
                             current_round = r_rounds[-1]
+                            if gate is not None:
+                                repeats_off = repeats_done(r_rounds)
                             r_attempts = (
                                 attempts
                                 if attempts is not None
@@ -825,7 +975,10 @@ def main(
                                 _n: datetime = r_now,
                                 _cd: bool = use_cool_down,
                                 _h: Any = r_round_hist,
+                                _c: frozenset[int] = capped_ids,
                             ) -> int | None:
+                                if qid in _c:
+                                    return None
                                 return queue_rank(qid, _a, now=_n, cool_down=_cd, history=_h)
 
                             def _rehearsal_repeat_rank(
@@ -833,7 +986,11 @@ def main(
                                 last_at: datetime | None,
                                 _rd: Any = current_round,
                                 _n: datetime = r_now,
+                                _off: bool = repeats_off is not None,
+                                _c: frozenset[int] = capped_ids,
                             ) -> int | None:
+                                if _off or qid in _c:
+                                    return None
                                 return repeat_rank(qid, last_at, _rd, now=_n)
 
                             if profile.low_confidence == "withhold" and hasattr(
@@ -992,8 +1149,7 @@ def main(
                 for alarm in fallback_alarms:
                     print(
                         redact(
-                            f"MONEY ALARM: {_format_alarm(alarm)}. "
-                            "This model should be free. Stop and check."
+                            f"MONEY ALARM: {_format_alarm(alarm)}. Unexpected cost. Stop and check."
                         )
                     )
 
@@ -1036,6 +1192,7 @@ def main(
                         post_rounds,
                         unknown_time=unknown_ids,
                         now=post_now,
+                        repeats_off=repeats_off,
                     )
                     if report_lines:
                         print()
@@ -1055,6 +1212,14 @@ def main(
                 print(f"Run ID: {run_id}", file=sys.stderr)
             return 1
         finally:
+            if gate is not None:
+                _write_spending_event(
+                    store,
+                    "spending_finished",
+                    getattr(bot, "last_run_id", None) or spending_run_id,
+                    {"reported_usd": gate.reported_usd, "reserved_usd": gate.reserved_usd},
+                )
+                print(gate.describe())
             with suppress(OSError):
                 fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 

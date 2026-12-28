@@ -4,7 +4,7 @@ import unittest
 from datetime import UTC, datetime, timedelta
 
 from forecast_log.records import SCHEMA_VERSION, LogEvent
-from ops.queue import Attempts, queue_rank, read_attempts
+from ops.queue import Attempts, queue_rank, read_attempts, stopped_by_question_cap
 
 
 def _run_started(at: datetime, qids: list[int], *, publish: bool = True) -> LogEvent:
@@ -79,6 +79,32 @@ class TestQueue(unittest.TestCase):
         # After a later failed attempt (5 min ago > postponed_at), postponed loses priority -> rank 2
         attempts_after = {10: Attempts(count=2, last=now - timedelta(minutes=5))}
         self.assertEqual(queue_rank(10, attempts_after, now=now, history=history), 2)
+
+    def test_stopped_by_question_cap_needs_two_stops_within_a_day(self) -> None:
+        now = datetime(2027, 1, 10, 12, 0, tzinfo=UTC)
+
+        def _stop(hours_ago: float, qid: int | None, cap: str = "question") -> LogEvent:
+            return LogEvent(
+                schema_version=SCHEMA_VERSION,
+                event="spending_stopped",
+                run_id="r1",
+                at=(now - timedelta(hours=hours_ago)).isoformat(),
+                question_id=qid,
+                data={"stage": "call", "cap": cap},
+            )
+
+        events = [
+            _stop(1, 1),
+            _stop(3, 2),
+            _stop(1, 2),
+            _stop(25, 3),
+            _stop(1, 3),
+            _stop(3, 4, cap="day"),
+            _stop(1, 4, cap="day"),
+            _stop(3, None),
+            _stop(1, None),
+        ]
+        self.assertEqual(stopped_by_question_cap(events, now=now), frozenset({2}))
 
 
 if __name__ == "__main__":

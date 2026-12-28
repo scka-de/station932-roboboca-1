@@ -15,6 +15,7 @@ from forecast_log import (
     describe_run,
 )
 from forecast_log.checks import _format_cost
+from forecast_log.display import run_totals
 
 
 def _make_record(**overrides: Any) -> ForecastRecord:
@@ -192,6 +193,23 @@ class TestChecks(unittest.TestCase):
         self.assertEqual(
             _format_cost(RunTotals(6, 0, 6, None, None)),
             "no charge reported; 6 calls without a cost report, free only while billing is off",
+        )
+
+        # Paid calls: a reported cost, one that was not charged, and one without a cost report
+        rec_paid = _make_record(
+            llm_calls=[
+                _make_call(cost_usd=0.03, cost_source="reported"),
+                _make_call(cost_usd=0.0, cost_source="not_charged", outcome="server"),
+                _make_call(cost_usd=0.048205, cost_source="reserved", outcome="timeout"),
+            ],
+        )
+        totals = run_totals([rec_paid])
+        self.assertEqual((totals.reported_usd, totals.reserved_usd), (0.03, 0.048205))
+        self.assertIsNone(totals.list_price_usd)
+        self.assertEqual(
+            _format_cost(totals),
+            "$0.030000, reported by the provider; "
+            "at most $0.048205 more for calls without a cost report",
         )
 
         # Two records: one reported 0 and one with an estimate -> Total cost shows both

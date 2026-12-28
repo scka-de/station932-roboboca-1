@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime
 from unittest.mock import patch
 
@@ -531,6 +532,30 @@ class TestRecordSerialization(unittest.TestCase):
         self.assertEqual(
             degraded_reasons(degraded),
             ["fallback_model", "research_error", "missing_members"],
+        )
+
+        stopped = LlmCall(
+            role="default",
+            member=0,
+            member_try=1,
+            model="openrouter/z-ai/glm-5.3",
+            response_model=None,
+            provider=None,
+            link=0,
+            attempt=0,
+            started_at="2027-01-01T00:00:00+00:00",
+            seconds=0.0,
+            outcome="skipped_budget",
+            finish_reason=None,
+            http_status=None,
+            prompt_tokens=None,
+            completion_tokens=None,
+            reply_sha256=None,
+            error=None,
+        )
+        self.assertEqual(
+            degraded_reasons(replace(degraded, llm_calls=[stopped])),
+            ["fallback_model", "research_error", "missing_members", "budget_exhausted"],
         )
 
 

@@ -19,6 +19,7 @@ from ops.rehearsal import (
     given_up,
     read_rounds,
     repeat_rank,
+    repeats_done,
     verdict,
 )
 
@@ -284,33 +285,88 @@ class TestReadRounds(unittest.TestCase):
             ].started_at
         )
 
-        # B4: Day 1 09:00, Day 2 09:00, Day 4 08:59; now Day 4 08:59:30 -> 1 round, 3 runs
-        d1 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
-        d2 = datetime(2026, 12, 2, 9, 0, tzinfo=UTC)
-        d4_59 = datetime(2026, 12, 4, 8, 59, tzinfo=UTC)
+        # B4: the first round lasts 24 hours and every later one 72 hours
+        start = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+        offsets = (
+            timedelta(0),
+            timedelta(hours=23, minutes=59),
+            timedelta(hours=24),
+            timedelta(hours=95, minutes=59),
+            timedelta(hours=96),
+        )
         r_b4 = read_rounds(
-            [_run_started("a", d1, [1]), _run_started("b", d2, [1]), _run_started("c", d4_59, [1])],
+            [_run_started(f"run{i}", start + off, [1]) for i, off in enumerate(offsets)],
             KEY,
-            now=datetime(2026, 12, 4, 8, 59, 30, tzinfo=UTC),
+            now=start + timedelta(hours=96, minutes=5),
         )
-        self.assertEqual(len(r_b4), 1)
-        self.assertEqual(len(r_b4[0].tries[1]), 3)
+        self.assertEqual([len(r.tries[1]) for r in r_b4], [2, 2, 1])
+        self.assertEqual(
+            [r.started_at for r in r_b4],
+            [start, start + timedelta(hours=24), start + timedelta(hours=96)],
+        )
 
-        # B5: Last run on Day 4 09:00 -> 2 rounds, current has only that run
-        d4_00 = datetime(2026, 12, 4, 9, 0, tzinfo=UTC)
-        r_b5 = read_rounds(
-            [_run_started("a", d1, [1]), _run_started("b", d2, [1]), _run_started("c", d4_00, [2])],
-            KEY,
-            now=d4_00 + timedelta(minutes=5),
-        )
+        # B5: no run since the first round ended -> empty current round
+        one = [_run_started("a", start, [1])]
+        self.assertEqual(len(read_rounds(one, KEY, now=start + timedelta(hours=23, minutes=59))), 1)
+        r_b5 = read_rounds(one, KEY, now=start + timedelta(hours=24))
         self.assertEqual(len(r_b5), 2)
-        self.assertEqual(list(r_b5[1].tries.keys()), [2])
-        self.assertEqual(r_b5[1].started_at, d4_00)
+        self.assertIsNone(r_b5[-1].started_at)
 
-        # B6: Last round started 72 hours ago, no run since -> empty current round
-        r_b6 = read_rounds([_run_started("a", d1, [1])], KEY, now=d1 + timedelta(hours=72))
-        self.assertEqual(len(r_b6), 2)
+        # B6: the same for the second round, 72 hours after its own start
+        two = [*one, _run_started("b", start + timedelta(hours=24), [1])]
+        self.assertEqual(len(read_rounds(two, KEY, now=start + timedelta(hours=95, minutes=59))), 2)
+        r_b6 = read_rounds(two, KEY, now=start + timedelta(hours=96))
+        self.assertEqual(len(r_b6), 3)
         self.assertIsNone(r_b6[-1].started_at)
+
+
+class TestRepeatsDone(unittest.TestCase):
+    """When a paid version stops repeating questions."""
+
+    def _closed(self, count: int, *, failed: int = 0, day: int = 1) -> RehearsalRound:
+        t0 = datetime(2026, 12, day, 9, 0, tzinfo=UTC)
+        qids = range(1, count + 1)
+        return _round(
+            started_at=t0,
+            tries=dict.fromkeys(qids, (t0,)),
+            sent=dict.fromkeys(qids, t0 + timedelta(minutes=5)),
+            first_failed=frozenset(range(1, failed + 1)),
+        )
+
+    def test_passed_twice_small_rounds_and_three_rounds(self) -> None:
+        current = _round(started_at=None)
+        good, small, bad = self._closed(5), self._closed(4, day=2), self._closed(5, failed=4)
+        self.assertEqual(repeats_done([good, self._closed(5, day=2), current]), "passed twice")
+        self.assertIsNone(repeats_done([good, small, current]))
+        self.assertIsNone(repeats_done([bad, bad, current]))
+        self.assertEqual(repeats_done([bad, bad, bad, current]), "three rounds done")
+        # The current round never counts, however good it is
+        self.assertIsNone(repeats_done([good, self._closed(5, day=2)]))
+        self.assertIsNone(repeats_done([]))
+
+    def test_report_names_the_reason_in_both_forms(self) -> None:
+        now = datetime(2026, 12, 9, 9, 0, tzinfo=UTC)
+        line = "  repeats are off: passed twice"
+        for rounds in ([self._closed(5)], [self._closed(5), _round(started_at=None)]):
+            with_reason = describe_rounds([1], rounds, now=now, repeats_off="passed twice")
+            self.assertEqual(with_reason[-1], line)
+            self.assertEqual(describe_rounds([1], rounds, now=now), with_reason[:-1])
+
+    def test_answer_forced_by_money_counts_as_cut_short(self) -> None:
+        t0 = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+        events = [
+            _run_started("r1", t0, [1]),
+            _ev(
+                "agent_finished",
+                at=t0 + timedelta(minutes=5),
+                question_id=1,
+                data={"forced_by": "money"},
+            ),
+            _ev("submit_succeeded", at=t0 + timedelta(minutes=6), question_id=1),
+        ]
+        self.assertEqual(
+            read_rounds(events, KEY, now=t0 + timedelta(hours=1))[0].cut_short, frozenset({1})
+        )
 
 
 class TestDescribeRounds(unittest.TestCase):
@@ -1315,6 +1371,68 @@ class TestRehearsalWholePath(unittest.TestCase):
                 self.assertEqual(rel12[-1].data["try"], 2)
                 self.assertEqual(rel12[-1].data["action"], expect_action)
                 self.assertEqual(rel12[-1].data["reason"], expect_reason)
+
+    def test_paid_version_stops_repeating_but_still_answers_new_questions(self) -> None:
+        from dataclasses import replace
+
+        import run_bot
+        from bot_runtime.spending import KeyStatus
+        from forecast_log import ForecastLogStore
+        from tests.bot_runtime.test_profiles import write_paid_profiles
+
+        paid_path = write_paid_profiles(
+            self.tmp / "paid.toml",
+            fast=True,
+            replacements=(("min_interval_s = 0.5", "min_interval_s = 0.0"),),
+        )
+        free_path = self.profiles_path
+        paid_env = {**self.gh_env, "OPENROUTER_PERSONAL_API_KEY": "personal-rehearsal-12345678"}
+        t0 = self.now
+        t_end = t0 + timedelta(days=7)
+        status = KeyStatus(limit_usd=10.0, remaining_usd=9.0, used_today_usd=0.0)
+
+        for name, path, env, expected in (
+            ("paid", paid_path, paid_env, [303]),
+            ("free", free_path, self.gh_env, [303, 302]),
+        ):
+            with self.subTest(name), patch.object(run_bot, "read_key_status", lambda _key: status):
+                self.profiles_path = path
+                log_dir = self.tmp / f"log_done_{name}"
+                rc, out, err, _, _ = self._run_cli(
+                    log_dir=log_dir,
+                    questions_by_slug={"bot-testing-area": [self._make_q(301)]},
+                    replies=self._near_replies(),
+                    now=t0,
+                    env=env,
+                )
+                self.assertEqual(rc, 0, out + err)
+                store = ForecastLogStore(log_dir)
+                started = next(e for e in store.read_events().records if e.event == "run_started")
+                for days in (1, 4):
+                    store.append_event(
+                        replace(
+                            started,
+                            run_id=f"later-{days}",
+                            at=(t0 + timedelta(days=days)).isoformat(),
+                        )
+                    )
+                rc, out, err, _, _ = self._run_cli(
+                    log_dir=log_dir,
+                    questions_by_slug={
+                        "bot-testing-area": [
+                            self._make_q(302, now=t_end, answered_at=t0),
+                            self._make_q(303, now=t_end),
+                        ]
+                    },
+                    replies=self._near_replies(day=t_end.date().isoformat()) * 2,
+                    now=t_end,
+                    env=env,
+                )
+                self.assertEqual(rc, 0, out + err)
+                last = [e for e in store.read_events().records if e.event == "run_started"][-1]
+                self.assertEqual(last.data["question_ids"], expected)
+                self.assertEqual("  repeats are off: three rounds done" in out, name == "paid")
+                self.assertEqual("SPENDING: run $" in out, name == "paid")
 
 
 if __name__ == "__main__":

@@ -245,6 +245,51 @@ class TestLoop(unittest.TestCase):
         self.assertIn("This is your last reply", seen_msgs[2][-1]["content"])
         self.assertEqual(events_steps[-1][1]["forced_by"], "steps")
 
+        # Forced by money: only after something was read, and the next answer is the last one
+        search = json.dumps({"tool": "web_search", "args": {"query": "q"}})
+        for hits, forced in (([SearchHit("T", "https://e.org", None, "S")], "money"), ([], None)):
+            seen_money: list[list[dict[str, str]]] = []
+            events_money: list[tuple[str, dict[str, Any]]] = []
+            replies_money = iter([search, _finish_reply(0.3), _finish_reply(0.3)])
+
+            async def reply_in_order(
+                msgs: list[dict[str, str]],
+                timeout_s: float,
+                _seen: list[Any] = seen_money,
+                _replies: Any = replies_money,
+            ) -> str:
+                _seen.append([dict(m) for m in msgs])
+                return next(_replies)
+
+            run_money = asyncio.run(
+                run_agent(
+                    _binary_q(),
+                    ask=reply_in_order,
+                    toolbox=build_toolbox(
+                        ("web_search",),
+                        self._limits(),
+                        read_page=lambda u: Page(u, "x", False, 1),
+                        search=lambda q, recent_days=None, _hits=hits: _hits,
+                        fred=None,
+                    ),
+                    limits=self._limits(),
+                    texts=_small_texts(),
+                    now=datetime(2027, 1, 5, 12, 0, tzinfo=UTC),
+                    clock=lambda: 0.0,
+                    time_left=lambda: 1000.0,
+                    record=lambda ev, data, _ev=events_money: _ev.append((ev, data)),
+                    clean=lambda s: s,
+                    archive=lambda s: None,
+                    money_short=lambda _msgs: True,
+                )
+            )
+            self.assertEqual(run_money.answer.prediction, 0.3)
+            self.assertEqual(events_money[-1][1]["forced_by"], forced)
+            self.assertNotIn("This is your last reply", seen_money[0][-1]["content"])
+            self.assertEqual(
+                "This is your last reply" in seen_money[1][-1]["content"], forced == "money"
+            )
+
         # Forced by time from start (time_left=299)
         seen_time: list[list[dict[str, str]]] = []
         events_time: list[tuple[str, dict[str, Any]]] = []

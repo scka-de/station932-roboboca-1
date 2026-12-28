@@ -125,7 +125,15 @@ def _format_estimate(usd: float) -> str:
 
 
 def _format_cost(totals: RunTotals) -> str:
-    """Render `RunTotals` cost text without ever claiming an unreported call was free."""
+    """Render `RunTotals` cost text, with the upper bound of paid calls that reported no cost."""
+    text = _format_known_cost(totals)
+    if totals.reserved_usd is not None:
+        text += f"; at most ${totals.reserved_usd:.6f} more for calls without a cost report"
+    return text
+
+
+def _format_known_cost(totals: RunTotals) -> str:
+    """Render reported and estimated costs without ever claiming an unreported call was free."""
     rep = totals.reported_usd
     af = totals.assumed_free_calls
     lp = totals.list_price_usd
@@ -195,6 +203,8 @@ def _collect_problems(
     if "missing_members" in reasons:
         missing = max(0, record.members_configured - record.members_used)
         problems.append(f"{missing} of {record.members_configured} forecasts are missing")
+    if "budget_exhausted" in reasons:
+        problems.append("a money cap stopped a call")
 
     for ev in agent_events:
         forced_by = ev.get("forced_by")
@@ -450,9 +460,7 @@ def describe_run(
         lines.append(f"WARNING: {bad_lines} of the log could not be read.")
 
     for alarm in counts.money_alarms:
-        lines.append(
-            f"MONEY ALARM: {_clean_inline(alarm)}. This model should be free. Stop and check."
-        )
+        lines.append(f"MONEY ALARM: {_clean_inline(alarm)}. Unexpected cost. Stop and check.")
 
     saved = f"Saved in {_clean_inline(log_dir)}."
     if verbose_hint:

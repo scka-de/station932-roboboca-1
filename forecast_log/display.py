@@ -45,13 +45,17 @@ _MAX_ERROR_CHARS = 300
 
 @dataclass(frozen=True)
 class RunTotals:
-    """Calls and money of one run. List-price estimates are kept apart from costs a provider reported."""
+    """Calls and money of one run, never mixing reported costs, estimates and upper bounds.
+
+    `reserved_usd` is the most that paid calls without a cost report can have cost.
+    """
 
     calls: int
     calls_not_ok: int
     assumed_free_calls: int
     reported_usd: float | None
     list_price_usd: float | None
+    reserved_usd: float | None = None
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -408,7 +412,9 @@ def run_totals(records: Sequence[ForecastRecord]) -> RunTotals:
     """Add up calls and costs of the records of one run, never mixing reported costs with estimates.
 
     Counts only actual model attempts (`attempt >= 1`). Sums `cost_usd` of
-    calls with `cost_source` in `("free", "reported")` into `reported_usd`.
+    calls with `cost_source` in `("free", "reported", "not_charged")` into
+    `reported_usd`, and of `"reserved"` calls, whose real cost is unknown, into
+    `reserved_usd`.
     Records with no such call (and no other tracked cost source) contribute
     their `record.cost_usd` to `list_price_usd`.
     """
@@ -417,6 +423,8 @@ def run_totals(records: Sequence[ForecastRecord]) -> RunTotals:
     assumed_free_calls = 0
     reported_sum = 0.0
     has_reported = False
+    reserved_sum = 0.0
+    has_reserved = False
     list_price_sum = 0.0
     has_list_price = False
 
@@ -432,13 +440,16 @@ def run_totals(records: Sequence[ForecastRecord]) -> RunTotals:
                     calls_not_ok += 1
                 if call.cost_source == "assumed_free":
                     assumed_free_calls += 1
-                elif call.cost_source in ("free", "reported"):
+                elif call.cost_source in ("free", "reported", "not_charged"):
                     if _is_finite_number(call.cost_usd):
                         reported_sum += float(call.cost_usd)
                         has_reported = True
                         rec_has_reported = True
                 elif call.cost_source is not None:
                     rec_has_other_cost = True
+                    if call.cost_source == "reserved" and _is_finite_number(call.cost_usd):
+                        reserved_sum += float(call.cost_usd)
+                        has_reserved = True
 
         if not rec_has_reported and not rec_has_other_cost and _is_finite_number(rec.cost_usd):
             list_price_sum += float(rec.cost_usd)
@@ -450,6 +461,7 @@ def run_totals(records: Sequence[ForecastRecord]) -> RunTotals:
         assumed_free_calls=assumed_free_calls,
         reported_usd=reported_sum if has_reported else None,
         list_price_usd=list_price_sum if has_list_price else None,
+        reserved_usd=reserved_sum if has_reserved else None,
     )
 
 

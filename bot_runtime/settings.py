@@ -20,6 +20,7 @@ class ModelLink:
     `ResilientLlm` can pace and invoke models without hard-coding provider
     rules. `retry_in_rounds` marks links retried in outage rounds and also
     decides which leading free links take turns when turn-taking is enabled.
+    `reasoning_effort` asks an OpenRouter model for more or less thinking.
     """
 
     model: str
@@ -36,6 +37,7 @@ class ModelLink:
     max_output_tokens: int | None = None
     max_input_usd_per_m: float = 0.0
     max_output_usd_per_m: float = 0.0
+    reasoning_effort: str | None = None
 
 
 RESEARCHER = "no_research"

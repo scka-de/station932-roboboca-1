@@ -54,9 +54,11 @@ from bot_runtime.resilient_llm import (
     held_early,
     hold_early,
     member_scope,
+    question_spent_usd,
     time_left,
 )
 from bot_runtime.settings import REQUIRED_SUCCESSFUL_PREDICTIONS, ModelLink
+from bot_runtime.spending import SpendingGate
 from forecast_log import ForecastLogMixin, ForecastLogStore, record_event, redact
 
 logger = logging.getLogger(__name__)
@@ -301,6 +303,14 @@ class AgentForecaster(ForecastBot):
         def _record(event_name: str, data: dict[str, Any]) -> None:
             record_event(event_name, {"agent_run": agent_run_id, **data})
 
+        def _money_short(messages: list[dict[str, str]]) -> bool:
+            """Say when the question's money cap leaves just enough calls for the final answer."""
+            gate = getattr(pool, "gate", None)
+            links = getattr(llm, "links", ())
+            if gate is None or not links:
+                return False
+            return gate.money_short(links[0], messages, question_usd=question_spent_usd())
+
         by_class = self._agent_method == "by_class"
         early_on = self._agent_early_answer
         prev_held = held_early() if early_on else None
@@ -322,6 +332,7 @@ class AgentForecaster(ForecastBot):
                 another_try=another_try_follows,
                 held=prev_held,
                 hold=hold_early,
+                money_short=_money_short,
             )
             hold_early(None)
         else:
@@ -338,6 +349,7 @@ class AgentForecaster(ForecastBot):
                 clean=redact,
                 archive=archive_fn,
                 by_class=by_class,
+                money_short=_money_short,
             )
 
         prediction_value: Any = run.answer.prediction
@@ -572,6 +584,8 @@ class AgentBot(QuestionGuardMixin, ForecastLogMixin, MemberGuardMixin, AgentFore
                 "temperature": self._agent_forecast_temperature if so.send_temperature else None,
                 "max_output_tokens": so.max_output_tokens,
             }
+            if so.reasoning_effort is not None:
+                config["second_opinion"]["reasoning_effort"] = so.reasoning_effort
         if self._agent_early_answer:
             config["early_answer"] = True
         if self._agent_low_confidence != "publish":
@@ -606,6 +620,7 @@ def build_agent_bot(
     make_toolbox: Callable[[], Toolbox] | None = None,
     utc_now: Callable[[], datetime] | None = None,
     sources_text: str | None = None,
+    gate: SpendingGate | None = None,
 ) -> AgentBot:
     """Build a configured `AgentBot` from an agent `Profile` with shared tool backends.
 
@@ -617,6 +632,7 @@ def build_agent_bot(
     and the callable is passed to `configure_runtime` so every question and
     default toolbox reads that clock's current UTC date. When `sources_text` is
     provided, it replaces `AgentTexts.sources` and clears `AgentTexts.credits`.
+    `gate` is required when the profile has a paid model and holds its caps and key.
     Raises `ValueError` if `profile` is not a valid agent profile.
     """
     if profile.engine != "agent" or profile.limits is None:
@@ -636,7 +652,7 @@ def build_agent_bot(
     if sources_text is not None:
         texts = replace(texts, sources=sources_text, credits={})
 
-    pool = ModelPool()
+    pool = ModelPool(gate=gate)
     client = GuardedMetaculusClient()
     llms: dict[str, Any] = {
         "default": ResilientLlm(

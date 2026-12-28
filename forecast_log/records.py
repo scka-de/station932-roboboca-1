@@ -126,7 +126,12 @@ class ResearchEntry:
 
 @dataclass(frozen=True)
 class LlmCall:
-    """Telemetry for one LLM attempt or breaker/prompt-size skip inside a forecast."""
+    """Telemetry for one LLM attempt, or one skipped call, inside a forecast.
+
+    `cost_source` says how far `cost_usd` can be trusted: `reported`, `free`,
+    `assumed_free`, `not_charged`, or `reserved` (the highest possible price of
+    a paid call that reported no cost).
+    """
 
     role: str
     member: int | None
@@ -557,7 +562,8 @@ def config_hash(config: dict[str, Any]) -> str:
 def degraded_reasons(record: ForecastRecord) -> list[str]:
     """Return ordered degradation flags for `record`, or an empty list when healthy.
 
-    Flags are `fallback_model`, `research_error`, and `missing_members`.
+    Flags are `fallback_model`, `research_error`, `missing_members`, and
+    `budget_exhausted` (a money cap stopped at least one call).
     """
     reasons: list[str] = []
     if any(m.status == "ok" and m.link is not None and m.link > 0 for m in record.members):
@@ -566,4 +572,6 @@ def degraded_reasons(record: ForecastRecord) -> list[str]:
         reasons.append("research_error")
     if record.members_used < record.members_configured:
         reasons.append("missing_members")
+    if any(c.outcome == "skipped_budget" for c in record.llm_calls or ()):
+        reasons.append("budget_exhausted")
     return reasons

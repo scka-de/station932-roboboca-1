@@ -8,9 +8,11 @@
 schema_version = 1
 default_profile = "agent-free-careful"
 
-[spending]                  # USD; paid models never run while either is 0
+[spending]                    # USD. Paid models never run while one of these is 0. Only the owner changes them.
+max_usd_per_question = 0.0    # all calls of one attempt at a question
 max_usd_per_run = 0.0
-max_usd_per_day = 0.0
+max_usd_per_day = 0.0         # UTC day, all runs together
+max_key_limit_usd = 0.0       # the bot refuses an OpenRouter key with a higher limit than this
 
 [models.gemma-31b]
 model = "gemini/gemma-4-31b-it"
@@ -107,6 +109,21 @@ retry_in_rounds = true
 max_output_tokens = 16000   # only tokens really written are billed; the reservation uses this number
 max_input_usd_per_m = 0.15
 max_output_usd_per_m = 0.75
+
+[models.glm-53]
+model = "openrouter/z-ai/glm-5.3"
+access = "paid"
+funding = "personal"
+approved = false
+limit_group = "openrouter:personal:glm-53"
+timeout_s = 180               # it thinks long; check in the first dry runs
+attempts = 2
+min_interval_s = 0.5
+retry_in_rounds = true
+reasoning_effort = "high"     # its own default is "max"
+max_output_tokens = 16000     # includes the reasoning
+max_input_usd_per_m = 1.00    # about 0.45 on 2026-12-28; above this no call is made
+max_output_usd_per_m = 3.00   # about 2.00 on 2026-12-28
 
 [profiles.baseline-noresearch]
 description = "Free Gemma chain, no research. The reference."
@@ -330,6 +347,22 @@ early_answer = true
 description = "The bot that runs in the testing area: one method per kind of question; tries again, then withholds, when far from a price. Needs an account in the EEA, Switzerland or the UK for the fred tool."
 engine = "agent"
 forecast = ["gemma-31b", "gemma-26b"]
+researcher = "no_research"
+members = 1
+forecast_temperature = 0.3
+tools = ["fred", "open_page", "web_search", "calc"]
+max_steps = 12
+max_searches = 4
+max_pages = 6
+max_result_chars = 4000
+max_context_chars = 36000
+method = "by_class"
+low_confidence = "withhold"
+
+[profiles.agent-glm-53-careful]
+description = "The careful agent on GLM 5.3, paid through OpenRouter. No free model behind it. Needs an account in the EEA, Switzerland or the UK for the fred tool."
+engine = "agent"
+forecast = ["glm-53"]
 researcher = "no_research"
 members = 1
 forecast_temperature = 0.3

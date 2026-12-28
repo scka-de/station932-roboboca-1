@@ -1,8 +1,8 @@
 """Track automatic testing-area rehearsal rounds, rank repeated questions, and format reports.
 
 Called by `run_bot.py` when publishing to `bot-testing-area` on GitHub Actions.
-Reads `events.jsonl` to group publishing runs of one bot version into 3-day
-rehearsal rounds, decides which previously answered questions should be
+Reads `events.jsonl` to group publishing runs of one bot version into
+rehearsal rounds (the first lasts one day, later ones three), decides which previously answered questions should be
 repeated next, identifies questions given up after 3 tries, and renders a
 plain-text pass/fail report. Pure over `LogEvent` iterables; never raises.
 """
@@ -19,14 +19,23 @@ from forecast_log.checks import evidence_status
 from forecast_log.records import LogEvent
 from forecast_log.releases import ReleaseHistory, read_release_history
 
+FIRST_ROUND_LENGTH = timedelta(days=1)
 ROUND_LENGTH = timedelta(days=3)
+MAX_PAID_ROUNDS = 3
+PASSED_ROUNDS_NEEDED = 2
+MIN_QUESTIONS_IN_PASSED_ROUND = 5
 MAX_TRIES = 3
 THIRD_TRY_WAIT = timedelta(hours=12)
 RECENT_FORECAST = timedelta(hours=12)
 LATE_AFTER = timedelta(hours=3)
 MAX_LATE, MAX_FIRST_FAILED, MAX_NOTHING_READ = 1, 3, 1
 
-_CUT_SHORT_REASONS = frozenset({"time", "ask_timeout"})
+_CUT_SHORT_REASONS = frozenset({"time", "ask_timeout", "money"})
+
+
+def round_length(index: int) -> timedelta:
+    """Return the length of round `index` (0 = first): one day, then three days."""
+    return FIRST_ROUND_LENGTH if index == 0 else ROUND_LENGTH
 
 
 def _to_utc(dt: datetime) -> datetime:
@@ -140,8 +149,8 @@ def read_rounds(
     Matches publishing `run_started` events whose `variant`, `config_hash`, and
     `source_hash` all equal `key` (missing, null, or `"unknown"` parts never
     match) and that list at least one valid integer question id. Starts a new
-    round whenever a run begins 72 hours or more after the current round's
-    start, or appends an empty current round when `now` is 72 hours or more
+    round whenever a run begins `round_length` or more after the current
+    round's start, or appends an empty current round when `now` is that long
     after the last round's start. Skips malformed events and never raises.
     """
     if not (
@@ -227,10 +236,12 @@ def read_rounds(
         except Exception:  # noqa: BLE001 - skip malformed events
             continue
 
-    # Partition matching runs into 72-hour rounds.
+    # Partition matching runs into rounds.
     grouped_runs: list[list[_StartedRun]] = []
     for run in matching_runs:
-        if not grouped_runs or (run.at - grouped_runs[-1][0].at) >= ROUND_LENGTH:
+        if not grouped_runs or (run.at - grouped_runs[-1][0].at) >= round_length(
+            len(grouped_runs) - 1
+        ):
             grouped_runs.append([run])
         else:
             grouped_runs[-1].append(run)
@@ -321,7 +332,7 @@ def read_rounds(
 
     now_utc = _to_utc(now)
     last_start = rounds[-1].started_at
-    if last_start is not None and (now_utc - _to_utc(last_start)) >= ROUND_LENGTH:
+    if last_start is not None and (now_utc - _to_utc(last_start)) >= round_length(len(rounds) - 1):
         rounds.append(_empty_round(key))
 
     return tuple(rounds)
@@ -411,6 +422,33 @@ def verdict(question_ids: Collection[int], round_: RehearsalRound, *, now: datet
     return "PASSED"
 
 
+def _closed_round(round_: RehearsalRound, index: int) -> tuple[bool, int]:
+    """Judge an earlier round over the questions it tried: `(passed, how many questions)`."""
+    if round_.started_at is None:
+        return False, 0
+    tried = set(round_.tries) | set(round_.sent) | set(round_.history.withheld)
+    end_at = _to_utc(round_.started_at) + round_length(index)
+    return verdict(tried, round_, now=end_at) == "PASSED", len(tried)
+
+
+def repeats_done(rounds: Sequence[RehearsalRound]) -> str | None:
+    """Return why a paid version repeats no more questions, or None while it should go on.
+
+    Looks only at the rounds before the current one. A round counts as passed
+    here only with at least 5 questions, because one or two prove little.
+    """
+    passed = 0
+    for index, round_ in enumerate(rounds[:-1]):
+        ok, count = _closed_round(round_, index)
+        if ok and count >= MIN_QUESTIONS_IN_PASSED_ROUND:
+            passed += 1
+    if passed >= PASSED_ROUNDS_NEEDED:
+        return "passed twice"
+    if len(rounds) - 1 >= MAX_PAID_ROUNDS:
+        return "three rounds done"
+    return None
+
+
 def _fmt_count_ids(ids: Sequence[int]) -> str:
     if not ids:
         return "0"
@@ -423,8 +461,12 @@ def describe_rounds(
     *,
     unknown_time: Collection[int] = (),
     now: datetime,
+    repeats_off: str | None = None,
 ) -> list[str]:
-    """Format the plain-text `REHEARSAL` report block for the current and earlier rounds."""
+    """Format the plain-text `REHEARSAL` report block for the current and earlier rounds.
+
+    `repeats_off` is the reason of `repeats_done`, added as the last line.
+    """
     if not rounds:
         return []
 
@@ -433,16 +475,13 @@ def describe_rounds(
     unk_ids = sorted(set(unknown_time))
 
     earlier_parts: list[str] = []
-    for earlier in reversed(rounds[:-1]):
+    for index in range(len(rounds) - 2, -1, -1):
+        earlier = rounds[index]
         if earlier.started_at is None:
             continue
-        tried = set(earlier.tries.keys()) | set(earlier.sent.keys()) | set(earlier.history.withheld)
-        end_at = _to_utc(earlier.started_at) + ROUND_LENGTH
-        earlier_verdict = (
-            "PASSED" if verdict(tried, earlier, now=end_at) == "PASSED" else "NOT PASSED"
-        )
+        passed, tried_count = _closed_round(earlier, index)
         day_str = _to_utc(earlier.started_at).strftime("%Y-%m-%d")
-        earlier_parts.append(f"{day_str} {earlier_verdict} ({len(tried)})")
+        earlier_parts.append(f"{day_str} {'PASSED' if passed else 'NOT PASSED'} ({tried_count})")
     earlier_line = "  earlier rounds of this version: " + (
         ", ".join(earlier_parts) if earlier_parts else "none"
     )
@@ -455,6 +494,8 @@ def describe_rounds(
         ]
         if unk_ids:
             lines.append(f"  skipped, time of our last forecast unknown: {_fmt_count_ids(unk_ids)}")
+        if repeats_off:
+            lines.append(f"  repeats are off: {repeats_off}")
         return lines
 
     sent_ids = [q for q in qids if q in current.sent]
@@ -484,4 +525,6 @@ def describe_rounds(
     ]
     if unk_ids:
         lines.append(f"  skipped, time of our last forecast unknown: {_fmt_count_ids(unk_ids)}")
+    if repeats_off:
+        lines.append(f"  repeats are off: {repeats_off}")
     return lines

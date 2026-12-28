@@ -69,6 +69,7 @@ class TestWorkflowFile(unittest.TestCase):
             "METACULUS_TOKEN",
             "GEMINI_API_KEY",
             "OPENROUTER_API_KEY",
+            "OPENROUTER_PERSONAL_API_KEY",
             "TAVILY_API_KEY",
             "FRED_API_KEY",
             "HEARTBEAT_CYCLE_SECRET",
@@ -76,7 +77,7 @@ class TestWorkflowFile(unittest.TestCase):
         }
         self.assertEqual(set(last_env.keys()), expected_env_names)
 
-        fake_env = dict.fromkeys(last_env, "fake-value-12345678")
+        fake_env = {name: f"fake-{name}-12345678" for name in last_env}
         book = load_profiles(PROFILES_PATH)
         self.assertEqual(check_runnable(book, book.default_profile, fake_env), [])
 

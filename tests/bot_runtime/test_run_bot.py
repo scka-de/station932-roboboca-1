@@ -105,7 +105,7 @@ class TestRunBotCli(unittest.TestCase):
         self.assertIn(" | early_answer: on", text)
         self.assertIn(" | low_confidence: withhold", text)
         self.assertEqual(text.count("status: ready"), 6)
-        self.assertEqual(text.count("status: not runnable:"), 13)
+        self.assertEqual(text.count("status: not runnable:"), 14)
 
         env_with_tools = {
             **env,
@@ -126,10 +126,13 @@ class TestRunBotCli(unittest.TestCase):
             )
         self.assertEqual(code2, 0)
         self.assertEqual(out2.getvalue().count("status: ready"), 17)
-        self.assertEqual(out2.getvalue().count("status: not runnable:"), 2)
+        self.assertEqual(out2.getvalue().count("status: not runnable:"), 3)
 
     def test_unrunnable_and_invalid_profiles_exit_2_before_any_call(self) -> None:
-        # Paid profile in stage 1
+        # Paid profile that is not approved and has no caps
+        from tests.bot_runtime.test_profiles import write_locked_profiles
+
+        locked_file = write_locked_profiles(self.tmp_path / "locked.toml")
         out, err = io.StringIO(), io.StringIO()
         with (
             patch.dict(os.environ, self.valid_env, clear=True),
@@ -140,11 +143,12 @@ class TestRunBotCli(unittest.TestCase):
                 ["--mode", "test_questions", "--profile", "glm-53-flash-only"],
                 log_dir=self.log_dir,
                 lock_path=self.lock_path,
+                profiles_path=locked_file,
                 load_dotenv_file=False,
             )
         self.assertEqual(code, 2)
         self.assertIn("not approved", err.getvalue())
-        self.assertIn("paid models are not supported yet", err.getvalue())
+        self.assertIn("paid models are locked", err.getvalue())
 
         # Bad TOML file exits 2
         bad_file = self.tmp_path / "bad.toml"

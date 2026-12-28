@@ -73,6 +73,29 @@ def read_attempts(events: Iterable[LogEvent], *, now: datetime) -> dict[int, Att
     return {qid: Attempts(count=counts[qid], last=last_seen[qid]) for qid in counts}
 
 
+def stopped_by_question_cap(events: Iterable[LogEvent], *, now: datetime) -> frozenset[int]:
+    """Return questions that reached their money cap at least twice in the last 24 hours.
+
+    Trying them again would most likely spend the same money for nothing, so
+    `run_bot.main()` leaves them out of the queue until the older stop is a day old.
+    """
+    cutoff = _to_utc(now) - _ATTEMPT_WINDOW
+    stops: dict[int, int] = {}
+    for ev in events:
+        if ev.event != "spending_stopped" or ev.data.get("cap") != "question":
+            continue
+        qid = ev.question_id
+        if not isinstance(qid, int) or isinstance(qid, bool):
+            continue
+        try:
+            at = parse_utc_datetime(ev.at)
+        except ValueError:
+            continue
+        if at is not None and at > cutoff:
+            stops[qid] = stops.get(qid, 0) + 1
+    return frozenset(qid for qid, count in stops.items() if count >= 2)
+
+
 def queue_rank(
     question_id: int,
     attempts: Mapping[int, Attempts],
