@@ -16,6 +16,7 @@ from unittest.mock import patch
 from forecasting_tools.data_models.questions import BinaryQuestion
 
 import run_bot
+from tests.bot_runtime.test_profiles import write_profiles_with_default
 
 
 def _block_network(*args: Any, **kwargs: Any) -> Any:
@@ -42,8 +43,16 @@ class TestRunBotCli(unittest.TestCase):
             "FRED_API_KEY": "fake-fred-secret-111222333",
             "TAVILY_API_KEY": "fake-tavily-secret-111222333",
         }
+        # Calls without `profiles_path` get a copy with the free default, so they
+        # stay valid whatever default profile the shipped file names.
+        free_file = write_profiles_with_default(
+            self.tmp_path / "free_default.toml", "agent-free-careful"
+        )
+        self._profiles = patch.dict(run_bot.main.__kwdefaults__, {"profiles_path": free_file})
+        self._profiles.start()
 
     def tearDown(self) -> None:
+        self._profiles.stop()
         self._tmpdir.cleanup()
         self._c3.stop()
         self._c2.stop()

@@ -176,7 +176,7 @@ class TestProfiles(unittest.TestCase):
 
     def test_default_profile_matches_baseline_settings(self) -> None:
         book = load_profiles(REAL_PROFILES_PATH)
-        self.assertEqual(book.default_profile, "agent-free-careful")
+        self.assertIn(book.default_profile, ("agent-free-careful", "agent-glm-53-careful"))
         prof = book.profiles["baseline-noresearch"]
 
         expected_forecast = (
@@ -908,7 +908,9 @@ max_context_chars = 36000
 
     def test_r8_r9_low_confidence_option_profile_and_existing_hashes(self) -> None:
         real_book = load_profiles(REAL_PROFILES_PATH)
-        self.assertEqual(real_book.default_profile, "agent-free-careful")
+        # Whichever profile runs by default must withhold low-confidence forecasts
+        default = real_book.profiles[real_book.default_profile]
+        self.assertEqual(default.low_confidence, "withhold")
 
         # R9 / S4: existing profiles do not carry low_confidence in identity/metadata
         for name, prof in real_book.profiles.items():

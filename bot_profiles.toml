@@ -6,13 +6,13 @@
 # Never store API keys or secrets in this file.
 
 schema_version = 1
-default_profile = "agent-free-careful"
+default_profile = "agent-glm-53-careful"
 
 [spending]                    # USD. Paid models never run while one of these is 0. Only the owner changes them.
-max_usd_per_question = 0.0    # all calls of one attempt at a question
-max_usd_per_run = 0.0
-max_usd_per_day = 0.0         # UTC day, all runs together
-max_key_limit_usd = 0.0       # the bot refuses an OpenRouter key with a higher limit than this
+max_usd_per_question = 0.50    # all calls of one attempt at a question
+max_usd_per_run = 1.50
+max_usd_per_day = 4.00         # UTC day, all runs together
+max_key_limit_usd = 10.00       # the bot refuses an OpenRouter key with a higher limit than this
 
 [models.gemma-31b]
 model = "gemini/gemma-4-31b-it"
@@ -114,7 +114,7 @@ max_output_usd_per_m = 0.75
 model = "openrouter/z-ai/glm-5.3"
 access = "paid"
 funding = "personal"
-approved = false
+approved = true
 limit_group = "openrouter:personal:glm-53"
 timeout_s = 180               # it thinks long; check in the first dry runs
 attempts = 2
