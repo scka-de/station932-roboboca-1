@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -40,6 +40,8 @@ _MIN_REASONING_CHARS = 50
 _MAX_REASONING_CHARS = 4000
 _MAX_EARLY_WHY_CHARS = 400
 _MAX_ERROR_CHARS = 300
+_MIN_PILED_PERCENTILES = 3
+_DAY_S = 86400.0
 _EARLY_REASONING_HEADER = (
     "Early forecast: the run stopped before the final answer. This is the last valid "
     "estimate the model gave, after at least one search or page had returned a result."
@@ -147,12 +149,46 @@ def _by_class_instructions(*, is_binary: bool) -> str:
     )
 
 
+def _open_bound_note(question: NumericQuestion | DateQuestion, lower: str, upper: str) -> str:
+    """Explain what an open bound means, or return "" when both bounds are closed.
+
+    Without it, models that expect a result beyond the range stack their
+    percentiles on the bound, which sends the opposite of what they believe.
+    """
+    is_date = isinstance(question, DateQuestion)
+    examples: list[str] = []
+    if question.open_upper_bound:
+        side = "later than" if is_date else "above"
+        examples.append(
+            f"if a result {side} {upper} is more likely than not, p50 and all higher "
+            f"percentiles must be {side} {upper}"
+        )
+    if question.open_lower_bound:
+        side = "earlier than" if is_date else "below"
+        examples.append(
+            f"if a result {side} {lower} is more likely than not, p50 and all lower "
+            f"percentiles must be {side} {lower}"
+        )
+    if not examples:
+        return ""
+    note = (
+        "An open bound is not a limit: the result can lie beyond it, and so can your percentiles. "
+        f"Never stack percentiles on an open bound. For example, {'; '.join(examples)}.\n"
+    )
+    if is_date and question.open_upper_bound:
+        note += (
+            "An event that does not happen in time usually counts as later than the upper bound.\n"
+        )
+    return note
+
+
 def answer_format(question: MetaculusQuestion, by_class: bool = False) -> str:
     """Describe the exact `finish` arguments for `question` with placeholders and bounds.
 
-    Puts `reasoning` first (after `class` and `start` when `by_class=True`) and
-    uses non-numeric placeholders so echoing the example back unchanged fails
-    validation. Raises `TypeError` for unsupported question types.
+    For numbers and dates it also explains open bounds. Puts `reasoning` first
+    (after `class` and `start` when `by_class=True`) and uses non-numeric
+    placeholders so echoing the example back unchanged fails validation. Raises
+    `TypeError` for unsupported question types.
     """
     is_binary = isinstance(question, BinaryQuestion)
 
@@ -232,6 +268,7 @@ def answer_format(question: MetaculusQuestion, by_class: bool = False) -> str:
             f"Finish format ({kind} question): give all nine non-decreasing percentiles "
             f"5, 10, 20, 40, 50, 60, 80, 90, 95. Unit: {unit}. "
             f"Bounds: lower={lo_desc}, upper={hi_desc}.\n"
+            f"{_open_bound_note(question, str(lo_val), str(hi_val))}"
             f"Example: {json.dumps(example)}{suffix}"
         )
 
@@ -253,6 +290,7 @@ def answer_format(question: MetaculusQuestion, by_class: bool = False) -> str:
             "Finish format (date question): give all nine non-decreasing ISO dates "
             f"5, 10, 20, 40, 50, 60, 80, 90, 95 (UTC when no offset). "
             f"Bounds: lower={lo_desc}, upper={hi_desc}.\n"
+            f"{_open_bound_note(question, _format_utc_date(question.lower_bound), _format_utc_date(question.upper_bound))}"
             f"Example: {json.dumps(example)}{suffix}"
         )
 
@@ -437,6 +475,50 @@ def _read_percentiles_map(args: Mapping[str, Any]) -> dict[str, Any]:
     return normalized
 
 
+def _value_at(location: float, lower: float, upper: float, zero_point: float | None) -> float:
+    """Return the value at `location` (0 = lower bound, 1 = upper bound) on Metaculus's scale."""
+    if zero_point is None:
+        return lower + (upper - lower) * location
+    ratio = (upper - zero_point) / (lower - zero_point)
+    return lower + (upper - lower) * (ratio**location - 1) / (ratio - 1)
+
+
+def _refuse_pile_at_open_bound(
+    vals: Sequence[float],
+    question: NumericQuestion | DateQuestion,
+    *,
+    lower: float,
+    upper: float,
+    show: Callable[[float], str],
+) -> None:
+    """Raise `AnswerError` when three or more percentiles sit on the inner edge of an open bound.
+
+    The edge is the outermost step of the grid that Metaculus uses; for dates at
+    least one day, because models answer with "the last day". Such a pile
+    almost always means "beyond the bound", but would be sent as "inside the
+    range". Discrete questions are left alone: there one step is one real outcome.
+    """
+    if isinstance(question, DiscreteQuestion):
+        return
+    step = 1 / ((question.cdf_size or 201) - 1)
+    min_width = _DAY_S if isinstance(question, DateQuestion) else 0.0
+    edges = []
+    if question.open_upper_bound:
+        inner = min(_value_at(1 - step, lower, upper, question.zero_point), upper - min_width)
+        edges.append(("upper", upper, inner, upper, "above"))
+    if question.open_lower_bound:
+        inner = max(_value_at(step, lower, upper, question.zero_point), lower + min_width)
+        edges.append(("lower", lower, lower, inner, "below"))
+    for name, bound, start, end, side in edges:
+        piled = [k for k, v in zip(_PERCENTILE_KEYS, vals, strict=True) if start <= v <= end]
+        if len(piled) >= _MIN_PILED_PERCENTILES:
+            raise AnswerError(
+                f"p{piled[0]} to p{piled[-1]} are stacked on the open {name} bound {show(bound)}. "
+                f"That says the result is inside the range. If you believe it lies {side} the bound, "
+                f"give values {side} {show(bound)}; if not, spread them inside the range"
+            )
+
+
 def _read_numeric(
     args: Mapping[str, Any], question: NumericQuestion | DiscreteQuestion
 ) -> NumericDistribution:
@@ -455,6 +537,9 @@ def _read_numeric(
         raise AnswerError(
             f"upper bound {question.upper_bound} is closed; p95 ({vals[-1]}) cannot be above it"
         )
+    _refuse_pile_at_open_bound(
+        vals, question, lower=question.lower_bound, upper=question.upper_bound, show=str
+    )
     declared = [Percentile(percentile=lv, value=val) for lv, val in zip(LEVELS, vals, strict=True)]
     try:
         return NumericDistribution.from_question(declared, question)
@@ -480,6 +565,13 @@ def _read_date(args: Mapping[str, Any], question: DateQuestion) -> NumericDistri
         raise AnswerError(
             f"upper bound {_format_utc_date(question.upper_bound)} is closed; p95 cannot be after it"
         )
+    _refuse_pile_at_open_bound(
+        vals,
+        question,
+        lower=lo_ts,
+        upper=hi_ts,
+        show=lambda ts: _format_utc_date(datetime.fromtimestamp(ts, UTC)),
+    )
     declared = [Percentile(percentile=lv, value=val) for lv, val in zip(LEVELS, vals, strict=True)]
     try:
         return NumericDistribution.from_question(declared, question)

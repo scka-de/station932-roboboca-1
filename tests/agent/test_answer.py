@@ -211,6 +211,113 @@ class TestAnswer(unittest.TestCase):
         assert isinstance(ans_d2.prediction, NumericDistribution)
         self.assertEqual(len(ans_d2.prediction.get_cdf()), 12)
 
+    def _long_date(self, *, open_upper: bool = True) -> DateQuestion:
+        """A date range of five years whose lower part is already in the past."""
+        return DateQuestion(
+            question_text="When will it end?",
+            id_of_question=6,
+            id_of_post=60,
+            lower_bound=datetime(2022, 5, 29, tzinfo=UTC),
+            upper_bound=datetime(2027, 5, 28, tzinfo=UTC),
+            open_lower_bound=False,
+            open_upper_bound=open_upper,
+            cdf_size=201,
+        )
+
+    @staticmethod
+    def _pcts(*values: Any) -> dict[str, Any]:
+        keys = ("5", "10", "20", "40", "50", "60", "80", "90", "95")
+        return dict(zip(keys, values, strict=True))
+
+    def _read(self, question: Any, *values: Any) -> NumericDistribution:
+        args = {"reasoning": VALID_REASONING, "percentiles": self._pcts(*values)}
+        prediction = read_answer(args, question).prediction
+        assert isinstance(prediction, NumericDistribution)
+        return prediction
+
+    def test_dates_stacked_on_an_open_bound_are_refused_and_dates_beyond_it_work(self) -> None:
+        # A real answer: "15% before the close", yet p20 to p95 on the last day inside
+        q = self._long_date()
+        last = "2027-05-27"
+        with self.assertRaises(AnswerError) as ctx:
+            self._read(q, "2027-02-28", "2027-04-15", *[last] * 7)
+        message = str(ctx.exception)
+        self.assertIn("p20 to p95 are stacked on the open upper bound 2027-05-28", message)
+        self.assertLessEqual(len(message), 300)
+
+        beyond = ["2027-06-15", "2027-10-01", "2028-01-01", "2028-04-01", "2029-01-01"]
+        cdf = self._read(
+            q, "2027-02-28", "2027-04-15", *beyond, "2030-01-01", "2031-01-01"
+        ).get_cdf()
+        self.assertGreater(1 - cdf[-1].percentile, 0.75)
+        self.assertLess(cdf[180].percentile, 0.07)
+
+        # All on one day beyond the bound is a clear answer too
+        cdf_far = self._read(q, "2027-02-28", "2027-04-15", *["2030-01-01"] * 7).get_cdf()
+        self.assertGreater(1 - cdf_far[-1].percentile, 0.75)
+
+        # A closed bound may hold a pile: nothing can lie beyond it
+        self._read(self._long_date(open_upper=False), "2027-01-01", "2027-03-01", *[last] * 7)
+
+        # Short range: the last day is wider than one step of the grid (0.15 days)
+        q_short = DateQuestion(
+            question_text="When?",
+            id_of_question=7,
+            id_of_post=70,
+            lower_bound=datetime(2027, 1, 1, tzinfo=UTC),
+            upper_bound=datetime(2027, 1, 31, tzinfo=UTC),
+            open_lower_bound=False,
+            open_upper_bound=True,
+            cdf_size=201,
+        )
+        days = ["2027-01-10", "2027-01-15", "2027-01-20", "2027-01-25", "2027-01-28", "2027-01-29"]
+        with self.assertRaises(AnswerError):
+            self._read(q_short, *days, *["2027-01-30"] * 3)
+
+    def test_numbers_stacked_on_an_open_bound_are_refused(self) -> None:
+        q = self._numeric(open_lower=True, open_upper=True)
+        rising = (10, 20, 30, 40, 50, 60)
+        with self.assertRaises(AnswerError) as ctx:
+            self._read(q, *rising, 99.6, 99.8, 100)
+        self.assertIn("p80 to p95 are stacked on the open upper bound 100.0", str(ctx.exception))
+        with self.assertRaises(AnswerError) as ctx_low:
+            self._read(q, 0, 0.1, 0.4, 40, 50, 60, 70, 80, 90)
+        self.assertIn("p5 to p20 are stacked on the open lower bound 0.0", str(ctx_low.exception))
+
+        # Two at the edge, or values just outside it, are normal answers
+        self._read(q, *rising, 80, 99.8, 100)
+        self._read(q, *rising, 99, 99.2, 99.4)
+        self._read(q, *rising, 101, 105, 110)
+
+        # Discrete: one step is one real outcome, so a pile there is a normal answer
+        q_disc = self._discrete().model_copy(update={"open_upper_bound": True})
+        self._read(q_disc, 8, 9, 10, 10, 10, 10, 10, 10, 10)
+
+    def test_edge_of_a_log_scaled_range_matches_the_library(self) -> None:
+        q = self._numeric(open_lower=True, open_upper=True, lower=1.0, upper=1000.0)
+        q = q.model_copy(update={"zero_point": 0.0})
+        cdf = self._read(q, 2, 4, 8, 20, 40, 80, 200, 400, 600).get_cdf()
+        # Last step: 1000 / 1000 ** (1 / 200) = 966.05
+        self.assertAlmostEqual(cdf[-2].value, 966.05, places=2)
+        with self.assertRaises(AnswerError):
+            self._read(q, 2, 4, 8, 20, 40, 80, 967, 980, 990)
+        self._read(q, 2, 4, 8, 20, 40, 80, 940, 950, 960)
+
+    def test_format_explains_open_bounds_only_where_there_are_any(self) -> None:
+        note = "An open bound is not a limit"
+        fmt_date = answer_format(self._long_date())
+        self.assertIn(note, fmt_date)
+        self.assertIn("p50 and all higher percentiles must be later than 2027-05-28", fmt_date)
+        self.assertIn("does not happen in time", fmt_date)
+        self.assertNotIn("earlier than", fmt_date)
+
+        fmt_num = answer_format(self._numeric(open_lower=True, open_upper=False))
+        self.assertIn("p50 and all lower percentiles must be below 0.0", fmt_num)
+        self.assertNotIn("does not happen in time", fmt_num)
+
+        for q in (self._long_date(open_upper=False), self._discrete(), self._binary()):
+            self.assertNotIn(note, answer_format(q))
+
     def test_copied_example_rejected_for_every_type_and_unsupported_raises_type_error(self) -> None:
         for q in (
             self._binary(),
