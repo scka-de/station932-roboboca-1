@@ -3336,9 +3336,12 @@ class TestLoop(unittest.TestCase):
 
         from forecasting_tools.data_models.questions import (
             DateQuestion,
+            DiscreteQuestion,
             MultipleChoiceQuestion,
             NumericQuestion,
         )
+
+        from agent.number_check import find_problem
 
         now = datetime(2027, 1, 11, 12, 0, tzinfo=UTC)
         real_texts, _ = load_texts(AGENT_DIR, today=date(2027, 1, 11))
@@ -3794,6 +3797,53 @@ class TestLoop(unittest.TestCase):
         self.assertNotIn("total", step_fred_totals["log"]["end"])
         self.assertIsNone(step_fred_totals["text_sha256"])
         self.assertEqual(arch_fred, [])
+
+        # 13. A closed bound cuts the calculated range (~81656..99196); an open one does not
+        def _market_status(question: Any, p10: float, p50: float, p90: float) -> str | None:
+            fin = _num_finish(p10, p50, p90, cls_name="MARKET")
+            _, ev, _, _ = _run_case(
+                [search_act, calc_act, fin, fin], question=question, by_class=True
+            )
+            return ev[-1][1]["number_problem_first"]
+
+        def _btc_question(cls: Any = NumericQuestion, **settings: Any) -> Any:
+            fields: dict[str, Any] = {
+                "question_text": "What will Bitcoin trade at on Jan 21?",
+                "id_of_question": 904,
+                "id_of_post": 9040,
+                "lower_bound": 50000.0,
+                "upper_bound": 150000.0,
+                "open_lower_bound": True,
+                "open_upper_bound": True,
+                "cdf_size": 201,
+            }
+            return cls(**(fields | settings))
+
+        for is_open, expected in ((False, None), (True, "narrow")):
+            with self.subTest(bound="upper", is_open=is_open):
+                q_top = _btc_question(upper_bound=92000.0, open_upper_bound=is_open)
+                self.assertEqual(_market_status(q_top, 83000.0, 90000.0, 91000.0), expected)
+            with self.subTest(bound="lower", is_open=is_open):
+                q_low = _btc_question(lower_bound=88000.0, open_lower_bound=is_open)
+                self.assertEqual(_market_status(q_low, 89000.0, 90000.0, 98000.0), expected)
+
+        # 14. Discrete: a gap of ~9540 is less than one outcome of 10000, but more than one of 5000
+        for cdf_size, expected in ((11, None), (21, "narrow")):
+            with self.subTest(cdf_size=cdf_size):
+                q_disc = _btc_question(
+                    DiscreteQuestion, lower_bound=45000.0, upper_bound=145000.0, cdf_size=cdf_size
+                )
+                self.assertEqual(_market_status(q_disc, 86000.0, 90000.0, 94000.0), expected)
+
+        # 15. The check sees the model's own numbers, not the repeats moved apart by the library
+        with patch("agent.loop.find_problem", wraps=find_problem) as spy:
+            res_same, _, _, _ = _run_case(
+                [search_act, calc_act, _num_finish(90000.0, 90000.0, 99000.0)]
+            )
+        given = (90000.0,) * 5 + (91500.0, 96000.0, 99000.0, 102000.0)
+        sent = tuple(p.value for p in res_same.answer.prediction.declared_percentiles)  # type: ignore[union-attr]
+        self.assertNotEqual(sent, given)
+        self.assertEqual(spy.call_args.args[0], given)
 
 
 if __name__ == "__main__":
