@@ -151,6 +151,145 @@ class TestLoop(unittest.TestCase):
         self.assertEqual(events[-1][1]["evidence_by"], "model")
         self.assertFalse(events[-1][1]["kept_answer"])
 
+    def test_agent_finished_says_what_happened_to_the_tails(self) -> None:
+        from forecasting_tools.data_models.questions import DateQuestion
+
+        question = DateQuestion(
+            question_text="When?",
+            id_of_question=43324,
+            id_of_post=4,
+            lower_bound=datetime(2022, 5, 29, tzinfo=UTC),
+            upper_bound=datetime(2027, 5, 27, tzinfo=UTC),
+            open_lower_bound=False,
+            open_upper_bound=True,
+            cdf_size=201,
+        )
+        percentiles = dict(
+            zip(
+                ("5", "10", "20", "40", "50", "60", "80", "90", "95"),
+                (
+                    "2027-03-15",
+                    "2027-05-20",
+                    "2027-08-01",
+                    "2027-12-01",
+                    "2028-03-01",
+                    "2028-07-01",
+                    "2029-04-01",
+                    "2030-06-01",
+                    "2032-01-01",
+                ),
+                strict=True,
+            )
+        )
+        finish = json.dumps(
+            {
+                "thought": "done",
+                "tool": "finish",
+                "args": {"reasoning": GOOD_REASONING, "percentiles": percentiles},
+            }
+        )
+        search = json.dumps(
+            {
+                "tool": "web_search",
+                "args": {"query": "check"},
+                "estimate": {"percentiles": percentiles, "why": "Plain reason."},
+            }
+        )
+        page = json.dumps(
+            {
+                "tool": "open_page",
+                "args": {"url": "https://e.org/1"},
+                "estimate": {"percentiles": percentiles, "why": "Plain reason."},
+            }
+        )
+        now = datetime(2026, 12, 29, tzinfo=UTC)
+        limits = self._limits()
+
+        def run(replies: list[Any], early: bool) -> tuple[Any, list[tuple[str, dict[str, Any]]]]:
+            events: list[tuple[str, dict[str, Any]]] = []
+            it = iter(replies)
+
+            async def ask(msgs: list[dict[str, str]], timeout_s: float) -> str:
+                nxt = next(it)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+
+            tb = build_toolbox(
+                ("web_search", "open_page", "calc"),
+                limits,
+                read_page=lambda u: Page(u, "Some text.", False, 1),
+                search=lambda query, recent_days=None: [
+                    SearchHit("Odds", "https://news.example/odds", "2026-12-28", "Some snippet.")
+                ],
+                fred=None,
+            )
+            res = asyncio.run(
+                run_agent(
+                    question,
+                    ask=ask,
+                    toolbox=tb,
+                    limits=limits,
+                    texts=_small_texts(),
+                    now=now,
+                    clock=lambda: 0.0,
+                    time_left=lambda: 900.0,
+                    record=lambda ev, data: events.append((ev, data)),
+                    clean=lambda s: s,
+                    archive=lambda s: "sha-1",
+                    early_answer=early,
+                )
+            )
+            return res, events
+
+        def past_share(prediction: Any) -> float:
+            cdf = [p.percentile for p in prediction.get_cdf()]
+            lower, upper = question.lower_bound.timestamp(), question.upper_bound.timestamp()
+            place = (now.timestamp() - lower) / (upper - lower) * 200
+            index = int(place)
+            return cdf[index] * (1 - (place - index)) + cdf[index + 1] * (place - index)
+
+        res, events = run([finish], early=False)
+        self.assertEqual(events[-1][0], "agent_finished")
+        self.assertEqual(events[-1][1]["tails"], "added")
+        self.assertEqual(res.answer.tails, "added")
+        self.assertAlmostEqual(past_share(res.answer.prediction), 0.0153, delta=5e-4)
+
+        res, events = run([search, page, AllModelsFailed("down")], early=True)
+        self.assertTrue(res.early)
+        self.assertEqual(events[-1][1]["early_answer"], True)
+        self.assertEqual(events[-1][1]["tails"], "added")
+        self.assertAlmostEqual(past_share(res.answer.prediction), 0.0153, delta=5e-4)
+
+        bin_events: list[tuple[str, dict[str, Any]]] = []
+        tb_bin = build_toolbox(
+            ("calc",),
+            limits,
+            read_page=lambda u: Page(u, "x", False, 1),
+            search=None,
+            fred=None,
+        )
+
+        async def ask_bin(msgs: list[dict[str, str]], timeout_s: float) -> str:
+            return _finish_reply(0.4)
+
+        asyncio.run(
+            run_agent(
+                _binary_q(),
+                ask=ask_bin,
+                toolbox=tb_bin,
+                limits=limits,
+                texts=_small_texts(),
+                now=now,
+                clock=lambda: 0.0,
+                time_left=lambda: 900.0,
+                record=lambda ev, data: bin_events.append((ev, data)),
+                clean=lambda s: s,
+                archive=lambda s: "sha-1",
+            )
+        )
+        self.assertIsNone(bin_events[-1][1]["tails"])
+
     def test_bad_replies_three_fails_and_two_then_finish_succeeds(self) -> None:
         events: list[tuple[str, dict[str, Any]]] = []
         limits = self._limits()

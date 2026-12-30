@@ -8,13 +8,15 @@ returning to the bot framework.
 
 from __future__ import annotations
 
+import itertools
 import json
+import logging
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from forecasting_tools.data_models.multiple_choice_report import (
     PredictedOption,
@@ -29,9 +31,13 @@ from forecasting_tools.data_models.questions import (
     MultipleChoiceQuestion,
     NumericQuestion,
 )
+from pydantic import PrivateAttr
 
 from agent.calc import LEVELS
+from agent.tails import tail_points, value_at
 from forecast_log.records import payload_problems, prediction_to_payload, question_snapshot
+
+logger = logging.getLogger(__name__)
 
 _PERCENTILE_KEYS: tuple[str, ...] = ("5", "10", "20", "40", "50", "60", "80", "90", "95")
 _PERCENTILE_KEY_RE = re.compile(r"p?(\d{1,2})(?:\.0)?(?:st|nd|rd|th|%)?")
@@ -56,12 +62,36 @@ class AnswerError(ValueError):
     """
 
 
+class FadedDistribution(NumericDistribution):
+    """The model's nine percentiles together with a finished curve whose ends fade out.
+
+    Everything that shows percentiles (log, terminal, public comment) sees the
+    nine the model gave. Everything that asks for the curve (`get_cdf`:
+    aggregation, payload) gets the finished one, which was computed and checked
+    when the answer was read. Without a curve, `get_cdf` is the library's own.
+    """
+
+    _curve: list[Percentile] | None = PrivateAttr(default=None)
+
+    def get_cdf(self) -> list[Percentile]:
+        """Return a copy of the finished curve; never computes one itself."""
+        if self._curve is None:
+            return super().get_cdf()
+        return [point.model_copy() for point in self._curve]
+
+
 @dataclass(frozen=True)
 class Answer:
-    """Validated prediction object ready for `forecasting_tools`, plus public reasoning."""
+    """Validated prediction object ready for `forecasting_tools`, plus public reasoning.
+
+    `tails` says what happened to the ends of a number or date forecast:
+    "added" (fading ends were added), "none" (the rule adds nothing here),
+    "failed" (the plain distribution is sent) or None (yes/no, multiple choice).
+    """
 
     prediction: float | PredictedOptionList | NumericDistribution
     reasoning: str
+    tails: Literal["added", "none", "failed"] | None = None
 
 
 def _short_error(text: str) -> str:
@@ -331,6 +361,7 @@ def read_early(
     question: MetaculusQuestion,
     *,
     clean: Callable[[str], str],
+    now: datetime | None = None,
 ) -> Answer:
     """Turn `estimate` into an answer whose public reasoning says it is early. Raises `AnswerError`."""
     if not isinstance(estimate, Mapping):
@@ -347,7 +378,7 @@ def read_early(
     else:
         reasoning = _EARLY_REASONING_HEADER
 
-    return read_answer({**estimate, "reasoning": reasoning}, question)
+    return read_answer({**estimate, "reasoning": reasoning}, question, now=now)
 
 
 def _read_reasoning(args: Mapping[str, Any]) -> str:
@@ -475,14 +506,6 @@ def _read_percentiles_map(args: Mapping[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def _value_at(location: float, lower: float, upper: float, zero_point: float | None) -> float:
-    """Return the value at `location` (0 = lower bound, 1 = upper bound) on Metaculus's scale."""
-    if zero_point is None:
-        return lower + (upper - lower) * location
-    ratio = (upper - zero_point) / (lower - zero_point)
-    return lower + (upper - lower) * (ratio**location - 1) / (ratio - 1)
-
-
 def _refuse_pile_at_open_bound(
     vals: Sequence[float],
     question: NumericQuestion | DateQuestion,
@@ -504,10 +527,10 @@ def _refuse_pile_at_open_bound(
     min_width = _DAY_S if isinstance(question, DateQuestion) else 0.0
     edges = []
     if question.open_upper_bound:
-        inner = min(_value_at(1 - step, lower, upper, question.zero_point), upper - min_width)
+        inner = min(value_at(1 - step, lower, upper, question.zero_point), upper - min_width)
         edges.append(("upper", upper, inner, upper, "above"))
     if question.open_lower_bound:
-        inner = max(_value_at(step, lower, upper, question.zero_point), lower + min_width)
+        inner = max(value_at(step, lower, upper, question.zero_point), lower + min_width)
         edges.append(("lower", lower, lower, inner, "below"))
     for name, bound, start, end, side in edges:
         piled = [k for k, v in zip(_PERCENTILE_KEYS, vals, strict=True) if start <= v <= end]
@@ -521,7 +544,7 @@ def _refuse_pile_at_open_bound(
 
 def _read_numeric(
     args: Mapping[str, Any], question: NumericQuestion | DiscreteQuestion
-) -> NumericDistribution:
+) -> tuple[NumericDistribution, list[float]]:
     raw = _read_percentiles_map(args)
     vals = [_check_finite_number(raw[k], f"percentile {k!r}") for k in _PERCENTILE_KEYS]
     for i in range(len(vals) - 1):
@@ -542,12 +565,14 @@ def _read_numeric(
     )
     declared = [Percentile(percentile=lv, value=val) for lv, val in zip(LEVELS, vals, strict=True)]
     try:
-        return NumericDistribution.from_question(declared, question)
+        return NumericDistribution.from_question(declared, question), vals
     except Exception as exc:
         raise AnswerError(_short_error(f"{type(exc).__name__}: {exc}")) from exc
 
 
-def _read_date(args: Mapping[str, Any], question: DateQuestion) -> NumericDistribution:
+def _read_date(
+    args: Mapping[str, Any], question: DateQuestion
+) -> tuple[NumericDistribution, list[float]]:
     raw = _read_percentiles_map(args)
     vals = [_parse_iso_timestamp(raw[k], k) for k in _PERCENTILE_KEYS]
     for i in range(len(vals) - 1):
@@ -574,18 +599,98 @@ def _read_date(args: Mapping[str, Any], question: DateQuestion) -> NumericDistri
     )
     declared = [Percentile(percentile=lv, value=val) for lv, val in zip(LEVELS, vals, strict=True)]
     try:
-        return NumericDistribution.from_question(declared, question)
+        return NumericDistribution.from_question(declared, question), vals
     except Exception as exc:
         raise AnswerError(_short_error(f"{type(exc).__name__}: {exc}")) from exc
 
 
-def read_answer(args: Mapping[str, Any], question: MetaculusQuestion) -> Answer:
+def _check_tail_order(
+    below: Sequence[tuple[float, float]],
+    above: Sequence[tuple[float, float]],
+    vals: Sequence[float],
+) -> None:
+    """Raise `ValueError` unless the extra points rise in level, never fall in value and stay outside P5..P95."""
+    for points in (below, above):
+        for (lv_a, v_a), (lv_b, v_b) in itertools.pairwise(points):
+            if not lv_a < lv_b or v_a > v_b:
+                raise ValueError("tail points are not in rising order")
+        for lv, val in points:
+            if not math.isfinite(lv) or not math.isfinite(val):
+                raise ValueError("tail point is not finite")
+    if any(not 0 < lv < LEVELS[0] or val > vals[0] for lv, val in below):
+        raise ValueError("tail point below P5 is out of place")
+    if any(not LEVELS[-1] < lv < 1 or val < vals[-1] for lv, val in above):
+        raise ValueError("tail point above P95 is out of place")
+
+
+def _with_tails(
+    plain: NumericDistribution,
+    vals: Sequence[float],
+    question: NumericQuestion | DiscreteQuestion | DateQuestion,
+    now: datetime | None,
+) -> tuple[NumericDistribution, Literal["added", "none", "failed"]]:
+    """Return the distribution with fading ends, and what was done.
+
+    The curve is computed and checked here, completely, from the nine values as
+    the model gave them (the plain distribution has already moved repeated
+    values). Any failure returns the plain distribution with "failed": the
+    model could not repair it, so it never becomes an `AnswerError`.
+    """
+    is_date = isinstance(question, DateQuestion)
+    if is_date and now is None:
+        return plain, "none"
+    try:
+        now_ts: float | None = None
+        if is_date and now is not None:
+            now_ts = (now.replace(tzinfo=UTC) if now.tzinfo is None else now).timestamp()
+        cdf_size = question.cdf_size or 201
+        below, above = tail_points(
+            vals,
+            lower=plain.lower_bound,
+            upper=plain.upper_bound,
+            zero_point=question.zero_point,
+            open_lower=question.open_lower_bound,
+            open_upper=question.open_upper_bound,
+            outcomes=cdf_size - 1 if isinstance(question, DiscreteQuestion) else None,
+            now=now_ts,
+        )
+        if not below and not above:
+            return plain, "none"
+        _check_tail_order(below, above, vals)
+        nine = [Percentile(percentile=lv, value=v) for lv, v in zip(LEVELS, vals, strict=True)]
+        extra = [Percentile(percentile=lv, value=v) for lv, v in [*below, *above]]
+        wider = NumericDistribution.from_question(
+            sorted([*nine, *extra], key=lambda p: p.percentile), question
+        )
+        curve = wider.get_cdf()
+        fields = {name: getattr(plain, name) for name in NumericDistribution.model_fields}
+        fields["declared_percentiles"] = list(plain.declared_percentiles)
+        fields["cdf_size"] = cdf_size
+        faded = FadedDistribution.model_construct(**fields)
+        faded._curve = curve
+        payload = prediction_to_payload(faded, question)
+        if payload is None:
+            raise ValueError("no payload")
+        problems = payload_problems(payload, question_snapshot(question))
+        if problems:
+            raise ValueError("payload problems")
+        return faded, "added"
+    except Exception as exc:  # noqa: BLE001 - a failure here must never lose the answer
+        logger.warning("Fading ends not added (%s); sending the plain curve", type(exc).__name__)
+        return plain, "failed"
+
+
+def read_answer(
+    args: Mapping[str, Any], question: MetaculusQuestion, *, now: datetime | None = None
+) -> Answer:
     """Validate `finish` arguments and convert them into the library's prediction type.
 
     Runs `prediction_to_payload` and `payload_problems` on the constructed
     prediction so invalid distributions or edge-case library errors surface as
     `AnswerError` (message <= 300 chars). Raises `TypeError` for unsupported
-    question types.
+    question types. For numbers and dates it then adds fading ends (see
+    `agent.tails`); `now` is needed for dates only. A failure of that step
+    returns the plain distribution with `tails == "failed"`.
     """
     if not isinstance(
         question,
@@ -599,14 +704,15 @@ def read_answer(args: Mapping[str, Any], question: MetaculusQuestion) -> Answer:
     reasoning = _read_reasoning(args)
 
     prediction: float | PredictedOptionList | NumericDistribution
+    parsed: list[float] | None = None
     if isinstance(question, BinaryQuestion):
         prediction = _read_binary(args)
     elif isinstance(question, MultipleChoiceQuestion):
         prediction = _read_multiple_choice(args, question)
     elif isinstance(question, (DiscreteQuestion, NumericQuestion)):
-        prediction = _read_numeric(args, question)
+        prediction, parsed = _read_numeric(args, question)
     else:
-        prediction = _read_date(args, question)
+        prediction, parsed = _read_date(args, question)
 
     try:
         payload = prediction_to_payload(prediction, question)
@@ -620,5 +726,10 @@ def read_answer(args: Mapping[str, Any], question: MetaculusQuestion) -> Answer:
 
     if problems:
         raise AnswerError(_short_error("; ".join(problems)))
+
+    if parsed is not None and isinstance(prediction, NumericDistribution):
+        assert isinstance(question, (NumericQuestion, DiscreteQuestion, DateQuestion))
+        prediction, tails = _with_tails(prediction, parsed, question, now)
+        return Answer(prediction=prediction, reasoning=reasoning, tails=tails)
 
     return Answer(prediction=prediction, reasoning=reasoning)

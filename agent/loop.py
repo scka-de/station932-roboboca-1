@@ -523,8 +523,66 @@ async def run_agent(
     produces a hint. Emits one `agent_step` event per turn and
     exactly one `agent_finished` event on every exit. Raises `AgentFailed` when
     no valid answer is produced, and lets non-timeout errors from `ask` pass
-    through unchanged.
+    through unchanged. The `agent_finished` event also says what happened to the
+    ends of a number or date answer (`tails`, see `agent.answer.Answer`).
     """
+    held_event: list[dict[str, Any]] = []
+
+    def hold_back(name: str, payload: dict[str, Any]) -> None:
+        if name == "agent_finished":
+            held_event.append(payload)
+        else:
+            record(name, payload)
+
+    run: AgentRun | None = None
+    try:
+        run = await _run_agent(
+            question,
+            ask=ask,
+            toolbox=toolbox,
+            limits=limits,
+            texts=texts,
+            now=now,
+            clock=clock,
+            time_left=time_left,
+            record=hold_back,
+            clean=clean,
+            archive=archive,
+            by_class=by_class,
+            early_answer=early_answer,
+            another_try=another_try,
+            held=held,
+            hold=hold,
+            money_short=money_short,
+        )
+        return run
+    finally:
+        for payload in held_event:
+            payload["tails"] = run.answer.tails if run is not None else None
+            record("agent_finished", payload)
+
+
+async def _run_agent(
+    question: MetaculusQuestion,
+    *,
+    ask: Callable[[list[dict[str, str]], float], Awaitable[str]],
+    toolbox: Toolbox,
+    limits: AgentLimits,
+    texts: AgentTexts,
+    now: datetime,
+    clock: Callable[[], float],
+    time_left: Callable[[], float],
+    record: Callable[[str, dict[str, Any]], None],
+    clean: Callable[[str], str],
+    archive: Callable[[str], str | None],
+    by_class: bool = False,
+    early_answer: bool = False,
+    another_try: Callable[[], bool] = lambda: False,
+    held: AgentRun | None = None,
+    hold: Callable[[AgentRun], None] = lambda _run: None,
+    money_short: Callable[[list[dict[str, str]]], bool] = lambda _messages: False,
+) -> AgentRun:
+    """Do the work of `run_agent`, which adds `tails` to the `agent_finished` event."""
     guide_text = _render_methods(texts) if by_class else texts.playbook
     system_content = "\n\n".join([texts.prompt, guide_text, texts.sources, toolbox.describe()])
     user_content = _format_question(question, now, by_class=by_class)
@@ -827,7 +885,7 @@ async def run_agent(
 
             if action.tool == "finish":
                 try:
-                    answer = read_answer(action.args, question)
+                    answer = read_answer(action.args, question, now=now)
                 except AnswerError as exc:
                     bad_answers += 1
                     err_msg = clean(str(exc))
@@ -1088,7 +1146,7 @@ async def run_agent(
                     }
                 else:
                     try:
-                        parsed_est = read_early(raw_est, question, clean=clean)
+                        parsed_est = read_early(raw_est, question, clean=clean, now=now)
                         est_val = member_value(parsed_est.prediction)
                     except Exception as est_exc:  # noqa: BLE001 - bad estimate never aborts the run
                         step_estimate = {
