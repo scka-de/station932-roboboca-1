@@ -87,11 +87,14 @@ class Answer:
     `tails` says what happened to the ends of a number or date forecast:
     "added" (fading ends were added), "none" (the rule adds nothing here),
     "failed" (the plain distribution is sent) or None (yes/no, multiple choice).
+    `percentiles` holds the nine raw numbers P5 to P95 as given by the model,
+    for numeric and discrete questions only (before the library shifts repeats).
     """
 
     prediction: float | PredictedOptionList | NumericDistribution
     reasoning: str
     tails: Literal["added", "none", "failed"] | None = None
+    percentiles: tuple[float, ...] | None = None
 
 
 def _short_error(text: str) -> str:
@@ -730,6 +733,14 @@ def read_answer(
     if parsed is not None and isinstance(prediction, NumericDistribution):
         assert isinstance(question, (NumericQuestion, DiscreteQuestion, DateQuestion))
         prediction, tails = _with_tails(prediction, parsed, question, now)
-        return Answer(prediction=prediction, reasoning=reasoning, tails=tails)
+        raw_pcts = (
+            tuple(parsed) if isinstance(question, (DiscreteQuestion, NumericQuestion)) else None
+        )
+        return Answer(
+            prediction=prediction,
+            reasoning=reasoning,
+            tails=tails,
+            percentiles=raw_pcts,
+        )
 
     return Answer(prediction=prediction, reasoning=reasoning)

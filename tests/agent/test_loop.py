@@ -716,7 +716,7 @@ class TestLoop(unittest.TestCase):
             )
 
         tb = build_toolbox(
-            ("calc",),
+            (),
             self._limits(),
             read_page=lambda u: Page(u, "ok", False, 1),
             search=None,
@@ -3330,6 +3330,470 @@ class TestLoop(unittest.TestCase):
         self.assertEqual(auto_step["log"]["kept_chars"], [len("Short excerpt.")])
         self.assertEqual(auto_step["log"]["excerpt_chars"], [len("Short excerpt.")])
         self.assertEqual(auto_step["log"]["hits_dropped"], 0)
+
+    def test_number_check_loop_cases_and_fred_log_protection(self) -> None:
+        from unittest.mock import patch
+
+        from forecasting_tools.data_models.questions import (
+            DateQuestion,
+            MultipleChoiceQuestion,
+            NumericQuestion,
+        )
+
+        now = datetime(2027, 1, 11, 12, 0, tzinfo=UTC)
+        real_texts, _ = load_texts(AGENT_DIR, today=date(2027, 1, 11))
+
+        q_num = NumericQuestion(
+            question_text="What will Bitcoin trade at on Jan 21?",
+            id_of_question=900,
+            id_of_post=9000,
+            lower_bound=50000.0,
+            upper_bound=150000.0,
+            open_lower_bound=True,
+            open_upper_bound=True,
+            cdf_size=201,
+        )
+
+        def _num_finish(
+            p10: float,
+            p50: float,
+            p90: float,
+            *,
+            cls_name: str | None = None,
+        ) -> str:
+            step = (p50 - p10) / 3.0
+            up_step = (p90 - p50) / 3.0
+            args: dict[str, Any] = {
+                "reasoning": GOOD_REASONING,
+                "percentiles": {
+                    "5": round(p10 - step, 2),
+                    "10": p10,
+                    "20": round(p10 + step, 2),
+                    "40": round(p50 - step * 0.5, 2),
+                    "50": p50,
+                    "60": round(p50 + up_step * 0.5, 2),
+                    "80": round(p90 - up_step, 2),
+                    "90": p90,
+                    "95": round(p90 + up_step, 2),
+                },
+            }
+            if cls_name is not None:
+                args["class"] = cls_name
+                args["start"] = {
+                    "kind": "history",
+                    "source": "Exchange",
+                    "date": "2027-01-11",
+                    "same_question": False,
+                }
+            return json.dumps({"thought": "finish", "tool": "finish", "args": args})
+
+        search_act = json.dumps({"thought": "s", "tool": "web_search", "args": {"query": "btc"}})
+        calc_act = json.dumps(
+            {
+                "thought": "c",
+                "tool": "range_from_last",
+                "args": {
+                    "value": 90000,
+                    "value_date": "2027-01-11",
+                    "target_date": "2027-01-21",
+                    "kind": "coin_big",
+                },
+            }
+        )
+
+        def _run_case(
+            replies: list[Any],
+            *,
+            question: Any = q_num,
+            tools: tuple[str, ...] = ("web_search", "open_page", "calc"),
+            by_class: bool = False,
+            limits: AgentLimits | None = None,
+            time_left_fn: Any = None,
+            clock_fn: Any = None,
+            page_text: str = "Bitcoin trades at $90,000 today.",
+            hit_snippet: str = "Polymarket puts Yes at 40% for this exact question; BTC at 90,000.",
+            fred_client: FredClient | None = None,
+            money_short_fn: Any = None,
+        ) -> tuple[Any, list[tuple[str, dict[str, Any]]], list[list[dict[str, str]]], list[str]]:
+            lim = limits if limits is not None else self._limits()
+            archived: list[str] = []
+            events: list[tuple[str, dict[str, Any]]] = []
+            seen: list[list[dict[str, str]]] = []
+            it = iter(replies)
+
+            async def _ask(msgs: list[dict[str, str]], timeout_s: float) -> str:
+                seen.append([dict(m) for m in msgs])
+                nxt = next(it)
+                if callable(nxt) and not isinstance(nxt, BaseException):
+                    nxt = nxt(timeout_s)
+                if isinstance(nxt, BaseException):
+                    raise nxt
+                return nxt
+
+            tb = build_toolbox(
+                tools,
+                lim,
+                read_page=lambda u: Page(u, page_text, False, 1),
+                search=(
+                    lambda q, recent_days=None: [
+                        SearchHit("Quote", "https://news.example/q", "2027-01-11", hit_snippet)
+                    ]
+                )
+                if "web_search" in tools
+                else None,
+                fred=fred_client,
+                today=date(2027, 1, 11),
+            )
+            res = asyncio.run(
+                run_agent(
+                    question,
+                    ask=_ask,
+                    toolbox=tb,
+                    limits=lim,
+                    texts=real_texts,
+                    now=now,
+                    clock=clock_fn if clock_fn is not None else (lambda: 0.0),
+                    time_left=time_left_fn if time_left_fn is not None else (lambda: 1200.0),
+                    record=lambda ev, data: events.append((ev, data)),
+                    clean=lambda s: s,
+                    archive=lambda s: (archived.append(s), f"sha-{len(archived)}")[1],
+                    by_class=by_class,
+                    money_short=money_short_fn
+                    if money_short_fn is not None
+                    else (lambda _m: False),
+                )
+            )
+            return res, events, seen, archived
+
+        # 1. Search -> finish (no calc) -> range_from_last -> finish -> second answer returned
+        first_fin = _num_finish(81000.0, 89000.0, 98000.0)
+        second_fin = _num_finish(81656.0, 90000.0, 99196.0)
+        res_ok, ev_ok, _, _ = _run_case([search_act, first_fin, calc_act, second_fin])
+        self.assertEqual(res_ok.answer.percentiles[4], 90000.0)  # type: ignore[index]
+        nc_steps = [d for e, d in ev_ok if e == "agent_step" and d["status"] == "number_check"]
+        self.assertEqual(len(nc_steps), 1)
+        self.assertEqual(nc_steps[0]["log"]["problem"], "no_calc")
+        self.assertIsNone(nc_steps[0]["log"]["share"])
+        self.assertIsNone(nc_steps[0]["log"]["calc_tool"])
+        fin_ok = ev_ok[-1][1]
+        self.assertEqual(fin_ok["calcs"], 1)
+        self.assertEqual(fin_ok["number_problem_first"], "no_calc")
+        self.assertIsNone(fin_ok["number_problem_last"])
+        self.assertEqual(fin_ok["number_check"], "asked")
+
+        # 2. Search -> finish -> finish again (insisting without calc) -> asked once only
+        res_twice, ev_twice, _, _ = _run_case([search_act, first_fin, first_fin])
+        self.assertEqual(res_twice.answer.percentiles[4], 89000.0)  # type: ignore[index]
+        self.assertEqual(
+            len([d for e, d in ev_twice if e == "agent_step" and d["status"] == "number_check"]),
+            1,
+        )
+        self.assertEqual(ev_twice[-1][1]["number_problem_first"], "no_calc")
+        self.assertEqual(ev_twice[-1][1]["number_problem_last"], "no_calc")
+        self.assertEqual(ev_twice[-1][1]["number_check"], "asked")
+
+        # 3. MARKET narrow -> asked with share, then wider -> last null; MACRO narrow -> only_logged
+        # Calculated P10..P90 for 90000 coin_big 10 steps is ~81656..99196 (width ~17540)
+        narrow_mkt = _num_finish(86000.0, 90000.0, 94000.0, cls_name="MARKET")
+        wide_mkt = _num_finish(81500.0, 90000.0, 99200.0, cls_name="MARKET")
+        _, ev_narrow, _, _ = _run_case([search_act, calc_act, narrow_mkt, wide_mkt], by_class=True)
+        nc_narrow = next(
+            d for e, d in ev_narrow if e == "agent_step" and d["status"] == "number_check"
+        )
+        self.assertEqual(nc_narrow["log"]["problem"], "narrow")
+        self.assertAlmostEqual(nc_narrow["log"]["share"], round(8000.0 / 17540.4451, 2), places=2)
+        self.assertEqual(nc_narrow["log"]["calc_tool"], "range_from_last")
+        self.assertEqual(ev_narrow[-1][1]["number_problem_first"], "narrow")
+        self.assertIsNone(ev_narrow[-1][1]["number_problem_last"])
+        self.assertEqual(ev_narrow[-1][1]["number_check"], "asked")
+
+        narrow_macro = _num_finish(86000.0, 90000.0, 94000.0, cls_name="MACRO")
+        _, ev_macro, _, _ = _run_case([search_act, calc_act, narrow_macro], by_class=True)
+        self.assertFalse(
+            any(d.get("status") == "number_check" for e, d in ev_macro if e == "agent_step")
+        )
+        self.assertEqual(ev_macro[-1][1]["number_problem_first"], "narrow")
+        self.assertEqual(ev_macro[-1][1]["number_problem_last"], "narrow")
+        self.assertEqual(ev_macro[-1][1]["number_check"], "only_logged")
+
+        # 4. Failure after question back: raises, times out, or clock advances 301 s -> kept answer, no forced retry
+        res_err, ev_err, seen_err, _ = _run_case([search_act, first_fin, AllModelsFailed("down")])
+        self.assertEqual(res_err.answer.percentiles[4], 89000.0)  # type: ignore[index]
+        self.assertTrue(ev_err[-1][1]["kept_answer"])
+        self.assertIsNone(ev_err[-1][1]["forced_by"])
+        self.assertEqual(len(seen_err), 3)
+
+        seen_timeouts: list[float] = []
+
+        def _timeout_call(timeout_s: float) -> BaseException:
+            seen_timeouts.append(timeout_s)
+            return TimeoutError("slow")
+
+        res_to, ev_to, seen_to, _ = _run_case([search_act, first_fin, _timeout_call])
+        self.assertEqual(res_to.answer.percentiles[4], 89000.0)  # type: ignore[index]
+        self.assertTrue(ev_to[-1][1]["kept_answer"])
+        self.assertIsNone(ev_to[-1][1]["forced_by"])
+        self.assertEqual(len(seen_to), 3)
+        self.assertLessEqual(seen_timeouts[0], 300.0)
+
+        clock_vals = iter([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 307.0, 307.0])
+        cur_t = {"v": 0.0}
+
+        def _adv_clock() -> float:
+            cur_t["v"] = next(clock_vals, cur_t["v"])
+            return cur_t["v"]
+
+        res_clk, ev_clk, seen_clk, _ = _run_case(
+            [search_act, first_fin, second_fin], clock_fn=_adv_clock
+        )
+        self.assertEqual(res_clk.answer.percentiles[4], 89000.0)  # type: ignore[index]
+        self.assertTrue(ev_clk[-1][1]["kept_answer"])
+        self.assertIsNone(ev_clk[-1][1]["forced_by"])
+        self.assertEqual(len(seen_clk), 2)
+
+        # 5. Step 10 of 12 -> skipped_steps; step 9 of 12 -> asked; too little time -> skipped_time; forced -> skipped_forced
+        page_acts = [
+            json.dumps({"tool": "open_page", "args": {"url": f"https://e.org/{i}"}})
+            for i in range(9)
+        ]
+        _, ev_s10, _, _ = _run_case([*page_acts[:9], first_fin], limits=self._limits(max_pages=12))
+        self.assertEqual(ev_s10[-1][1]["steps"], 10)
+        self.assertEqual(ev_s10[-1][1]["number_check"], "skipped_steps")
+
+        _, ev_s9, _, _ = _run_case(
+            [*page_acts[:8], first_fin, second_fin], limits=self._limits(max_pages=12)
+        )
+        self.assertEqual(ev_s9[-1][1]["number_check"], "asked")
+
+        _, ev_time, _, _ = _run_case([search_act, first_fin], time_left_fn=lambda: 550.0)
+        self.assertEqual(ev_time[-1][1]["number_check"], "skipped_time")
+
+        _, ev_forced, _, _ = _run_case([search_act, first_fin], money_short_fn=lambda _m: True)
+        self.assertEqual(ev_forced[-1][1]["forced_by"], "money")
+        self.assertEqual(ev_forced[-1][1]["number_check"], "skipped_forced")
+
+        # 6. Binary LEGAL -> not_needed; Date and MultipleChoice of class MARKET -> other_type
+        bin_legal = json.dumps(
+            {
+                "tool": "finish",
+                "args": {
+                    "class": "LEGAL",
+                    "start": {
+                        "kind": "status",
+                        "value": None,
+                        "source": "Court",
+                        "date": "2027-01-10",
+                        "same_question": False,
+                    },
+                    "reasoning": GOOD_REASONING,
+                    "probability": 0.25,
+                },
+            }
+        )
+        _, ev_leg, _, _ = _run_case([search_act, bin_legal], question=_binary_q(), by_class=True)
+        self.assertEqual(ev_leg[-1][1]["number_check"], "not_needed")
+        self.assertIsNone(ev_leg[-1][1]["number_problem_first"])
+
+        q_date = DateQuestion(
+            question_text="When?",
+            id_of_question=901,
+            id_of_post=9010,
+            lower_bound=datetime(2027, 1, 1, tzinfo=UTC),
+            upper_bound=datetime(2027, 12, 31, tzinfo=UTC),
+            open_lower_bound=True,
+            open_upper_bound=True,
+            cdf_size=201,
+        )
+        date_fin = json.dumps(
+            {
+                "tool": "finish",
+                "args": {
+                    "class": "MARKET",
+                    "start": {
+                        "kind": "history",
+                        "source": "Ex",
+                        "date": "2027-01-10",
+                        "same_question": False,
+                    },
+                    "reasoning": GOOD_REASONING,
+                    "percentiles": {
+                        "5": "2027-02-01",
+                        "10": "2027-03-01",
+                        "20": "2027-04-01",
+                        "40": "2027-05-01",
+                        "50": "2027-06-01",
+                        "60": "2027-07-01",
+                        "80": "2027-08-01",
+                        "90": "2027-09-01",
+                        "95": "2027-10-01",
+                    },
+                },
+            }
+        )
+        _, ev_dt, _, _ = _run_case([search_act, date_fin], question=q_date, by_class=True)
+        self.assertEqual(ev_dt[-1][1]["number_check"], "other_type")
+        self.assertIsNone(ev_dt[-1][1]["number_problem_first"])
+
+        q_mc = MultipleChoiceQuestion(
+            question_text="Which bracket?",
+            id_of_question=902,
+            id_of_post=9020,
+            options=["Low", "High"],
+        )
+        mc_fin = json.dumps(
+            {
+                "tool": "finish",
+                "args": {
+                    "class": "MARKET",
+                    "start": {
+                        "kind": "history",
+                        "source": "Ex",
+                        "date": "2027-01-10",
+                        "same_question": False,
+                    },
+                    "reasoning": GOOD_REASONING,
+                    "probabilities": {"Low": 0.4, "High": 0.6},
+                },
+            }
+        )
+        _, ev_mc, _, _ = _run_case([search_act, mc_fin], question=q_mc, by_class=True)
+        self.assertEqual(ev_mc[-1][1]["number_check"], "other_type")
+        self.assertIsNone(ev_mc[-1][1]["number_problem_first"])
+
+        # 7. Binary MARKET without calculation: far from price -> look_again, then near -> skipped_price; far twice -> look_again, then number_check
+        def _bin_mkt_price(prob: float) -> str:
+            return json.dumps(
+                {
+                    "tool": "finish",
+                    "args": {
+                        "class": "MARKET",
+                        "start": {
+                            "kind": "price",
+                            "value": 0.40,
+                            "source": "Polymarket",
+                            "date": "2027-01-11",
+                            "same_question": True,
+                        },
+                        "reasoning": GOOD_REASONING,
+                        "probability": prob,
+                    },
+                }
+            )
+
+        _, ev_near, _, _ = _run_case(
+            [search_act, _bin_mkt_price(0.80), _bin_mkt_price(0.45)],
+            question=_binary_q(),
+            by_class=True,
+        )
+        statuses_near = [d["status"] for e, d in ev_near if e == "agent_step"]
+        self.assertEqual(statuses_near, ["ok", "look_again", "ok"])
+        self.assertEqual(ev_near[-1][1]["number_check"], "skipped_price")
+
+        _, ev_far2, _, _ = _run_case(
+            [search_act, _bin_mkt_price(0.80), _bin_mkt_price(0.80), _bin_mkt_price(0.80)],
+            question=_binary_q(),
+            by_class=True,
+        )
+        statuses_far2 = [d["status"] for e, d in ev_far2 if e == "agent_step"]
+        self.assertEqual(statuses_far2, ["ok", "look_again", "number_check", "ok"])
+        self.assertEqual(ev_far2[-1][1]["number_check"], "asked")
+
+        # 9. Toolbox without calc tools -> no_tool
+        _, ev_notool, _, _ = _run_case([search_act, first_fin], tools=("web_search", "open_page"))
+        self.assertEqual(ev_notool[-1][1]["number_check"], "no_tool")
+
+        # 10. find_problem patched to raise -> answer returned, error, one warning
+        with patch("agent.loop.find_problem", side_effect=RuntimeError("boom")):
+            with self.assertLogs("agent.loop", level="WARNING") as warn_logs:
+                res_boom, ev_boom, _, _ = _run_case([search_act, first_fin])
+        self.assertEqual(res_boom.answer.percentiles[4], 89000.0)  # type: ignore[index]
+        self.assertEqual(len(warn_logs.records), 1)
+        self.assertEqual(ev_boom[-1][1]["number_problem_first"], "error")
+        self.assertEqual(ev_boom[-1][1]["number_problem_last"], "error")
+
+        # 11. Finish without lookup -> unchecked -> search -> calc -> finish -> first is no_calc, last is null
+        _, ev_unchk, _, _ = _run_case([first_fin, search_act, calc_act, second_fin])
+        self.assertEqual(ev_unchk[-1][1]["unchecked"], 1)
+        self.assertEqual(ev_unchk[-1][1]["number_problem_first"], "no_calc")
+        self.assertIsNone(ev_unchk[-1][1]["number_problem_last"])
+
+        # 12. inputs_in_notes true when seen in page; false when not seen; after fred_series value hidden and text not archived
+        open_act = json.dumps({"tool": "open_page", "args": {"url": "https://e.org/btc"}})
+        _, ev_seen, _, arch_seen = _run_case(
+            [open_act, calc_act, second_fin],
+            page_text="Latest trade: $90,000.00 on the exchange.",
+        )
+        calc_step_seen = next(
+            d for e, d in ev_seen if e == "agent_step" and d["tool"] == "range_from_last"
+        )
+        self.assertTrue(calc_step_seen["log"]["inputs_in_notes"])
+        self.assertEqual(calc_step_seen["args"]["value"], 90000)
+        self.assertIsNotNone(calc_step_seen["text_sha256"])
+        self.assertEqual(len(arch_seen), 2)
+
+        _, ev_unseen, _, _ = _run_case(
+            [open_act, calc_act, second_fin],
+            page_text="Latest trade: $84,123.00 on the exchange.",
+        )
+        calc_step_unseen = next(
+            d for e, d in ev_unseen if e == "agent_step" and d["tool"] == "range_from_last"
+        )
+        self.assertFalse(calc_step_unseen["log"]["inputs_in_notes"])
+
+        fred_act = json.dumps({"tool": "fred_series", "args": {"series_id": "DGS10"}})
+        fred_last_act = json.dumps(
+            {
+                "tool": "range_from_last",
+                "args": {
+                    "value": 4.2,
+                    "value_date": "2027-01-08",
+                    "target_date": "2027-01-22",
+                    "kind": "yield",
+                },
+            }
+        )
+        totals_act = json.dumps(
+            {
+                "tool": "count_from_totals",
+                "args": {
+                    "totals": [["2027-01-01", 800], ["2027-01-08", 850]],
+                    "target_date": "2027-01-18",
+                },
+            }
+        )
+        yld_fin = _num_finish(4.0, 4.2, 4.4)
+        q_yld = NumericQuestion(
+            question_text="10Y yield?",
+            id_of_question=903,
+            id_of_post=9030,
+            lower_bound=0.0,
+            upper_bound=10.0,
+            open_lower_bound=False,
+            open_upper_bound=True,
+            cdf_size=201,
+        )
+        _, ev_fred, _, arch_fred = _run_case(
+            [fred_act, fred_last_act, totals_act, yld_fin],
+            question=q_yld,
+            tools=("fred", "web_search", "open_page", "calc"),
+            fred_client=_FakeFred(),
+        )
+        step_fred_last = next(
+            d for e, d in ev_fred if e == "agent_step" and d["tool"] == "range_from_last"
+        )
+        self.assertTrue(step_fred_last["log"]["inputs_in_notes"])
+        self.assertNotIn("value", step_fred_last["args"])
+        self.assertNotIn("value", step_fred_last["log"])
+        self.assertNotIn("4.2", json.dumps(step_fred_last))
+        self.assertIsNone(step_fred_last["text_sha256"])
+
+        step_fred_totals = next(
+            d for e, d in ev_fred if e == "agent_step" and d["tool"] == "count_from_totals"
+        )
+        self.assertNotIn("total", step_fred_totals["log"]["start"])
+        self.assertNotIn("total", step_fred_totals["log"]["end"])
+        self.assertIsNone(step_fred_totals["text_sha256"])
+        self.assertEqual(arch_fred, [])
 
 
 if __name__ == "__main__":

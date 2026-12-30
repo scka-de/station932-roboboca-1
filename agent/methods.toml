@@ -6,7 +6,7 @@ schema_version = 1
 [[class]]
 name = "COUNT"
 fits = "how many events, cases or documents a tracker will show"
-start = "count so far, plus the rest. Give count_range the counts of past equal periods. If the pace moved, use only the periods since then, at least four. Counts come in bursts and some are reported late."
+start = "count so far, plus the rest. Give count_range the counts of past equal periods, or count_from_totals two or more dated totals. If the pace moved, use only the periods since then, at least four. Counts come in bursts and some are reported late."
 check = "Read the counter itself once more: is the number current, and does it count exactly what the question counts?"
 
 [[class]]
@@ -18,7 +18,7 @@ check = "Open the page that decides the question and check which row, which vers
 [[class]]
 name = "MARKET"
 fits = "price, yield, currency, index or crypto"
-start = "the last value is the centre; the width comes from its own past moves over the same number of steps (fred_series with target_date, and with threshold if the question asks about passing a value; or range_from_values). If the threshold equals the value you just looked up, the chance is close to 50 percent. 'Reaches X before a date' is more likely than 'is above X on the date': use the touch probability."
+start = "the last value is the centre; the width comes from its own past moves over the same number of steps (fred_series with target_date, and with threshold if the question asks about passing a value; or range_from_last with one value you read and its date, for everything FRED does not have). If the threshold equals the value you just looked up, the chance is close to 50 percent. 'Reaches X before a date' is more likely than 'is above X on the date': use the touch probability."
 check = "Get the last value again with its day, and calculate the chance again with the calculation tool."
 
 [[class]]

@@ -930,6 +930,26 @@ class TestFadingEnds(unittest.TestCase):
         ans = read_answer({"reasoning": VALID_REASONING, "probability": 0.3}, q)
         self.assertIsNone(ans.tails)
 
+    def test_raw_percentiles_kept_only_for_numeric_and_discrete(self) -> None:
+        q_num = self._numeric(open_lower=True, open_upper=True)
+        beyond_repeats = (30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 95.0, 120.0, 120.0)
+        ans_num = self._answer(beyond_repeats, q_num)
+        self.assertEqual(ans_num.percentiles, beyond_repeats)
+        # Library shifts repeated values beyond open bound onto the bound, proving percentiles kept raw values.
+        assert isinstance(ans_num.prediction, NumericDistribution)
+        self.assertNotEqual(
+            tuple(p.value for p in ans_num.prediction.declared_percentiles),
+            beyond_repeats,
+        )
+
+        q_date = self._past_question()
+        ans_date = self._answer(self.DATES, q_date, now=self.NOW)
+        self.assertIsNone(ans_date.percentiles)
+
+        q_bin = BinaryQuestion(question_text="Will X happen?", id_of_question=1, id_of_post=10)
+        ans_bin = read_answer({"reasoning": VALID_REASONING, "probability": 0.4}, q_bin)
+        self.assertIsNone(ans_bin.percentiles)
+
 
 if __name__ == "__main__":
     unittest.main()

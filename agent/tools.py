@@ -17,7 +17,19 @@ from dataclasses import dataclass
 from datetime import date, timedelta
 from typing import Any
 
-from agent.calc import LEVELS, count_range, series_range, steps_between, summarize_values
+import numpy as np
+
+from agent.calc import (
+    KINDS,
+    LEVELS,
+    CalcRange,
+    count_range,
+    range_from_last,
+    range_from_totals,
+    series_range,
+    steps_between,
+    summarize_values,
+)
 from agent.fred import FredClient, FredError
 from agent.limits import TOOL_NAMES, AgentLimits
 from agent.search import SearchError, SearchHit
@@ -51,7 +63,7 @@ _FRED_HINT_NO_THRESHOLD = (
 
 @dataclass(frozen=True)
 class ToolResult:
-    """Outcome of one tool invocation: status, text for the model, safe log metadata, archive flag, and optional next-call hint."""
+    """Outcome of one tool invocation: status, text for the model, safe log metadata, archive flag, optional hint, and optional calculated range."""
 
     status: str
     text: str
@@ -59,6 +71,7 @@ class ToolResult:
     keep_text: bool
     hint: str | None = None
     hint_names: tuple[str, ...] = ()
+    calc: CalcRange | None = None
 
 
 @dataclass(frozen=True)
@@ -176,6 +189,17 @@ def _format_percentiles(pcts: Mapping[float, float | int]) -> str:
         label = f"p{round(lv * 100)}"
         parts.append(f"{label}={_fmt_num(val)}")
     return ", ".join(parts)
+
+
+def _make_calc_range(tool_name: str, pcts: Mapping[float, float | int]) -> CalcRange:
+    return CalcRange(
+        tool=tool_name,
+        p5=float(pcts[0.05]),
+        p10=float(pcts[0.10]),
+        p50=float(pcts[0.50]),
+        p90=float(pcts[0.90]),
+        p95=float(pcts[0.95]),
+    )
 
 
 def _extract_passages(text: str, needle: str) -> tuple[str, int]:
@@ -324,6 +348,7 @@ class Toolbox:
                 keep_text=raw_res.keep_text,
                 hint=raw_res.hint,
                 hint_names=raw_res.hint_names,
+                calc=raw_res.calc,
             )
 
         self._record(name, res.status, res.log)
@@ -416,6 +441,7 @@ def _build_fred_tools(
                 keep_text=False,
             )
 
+        counters["fred_ok"] = counters.get("fred_ok", 0) + 1
         tail_dates = series.dates[-12:]
         tail_vals = series.values[-12:]
         obs_str = ", ".join(
@@ -429,6 +455,7 @@ def _build_fred_tools(
         log: dict[str, Any] = {"last_date": series.dates[-1].isoformat(), "steps": None}
         hints: list[str] = []
         hint_names: list[str] = []
+        calc_range: CalcRange | None = None
 
         if target_dt is None:
             hints.append(_FRED_HINT_NO_TARGET_DATE)
@@ -449,6 +476,7 @@ def _build_fred_tools(
                 lines.append(f"Range note: {exc}")
                 log["error"] = str(exc)
             else:
+                calc_range = _make_calc_range("fred_series", sr.percentiles)
                 log["steps"] = steps
                 trend_note = "kept" if keep_trend else "removed"
                 lines.append(
@@ -495,6 +523,7 @@ def _build_fred_tools(
             keep_text=False,
             hint=hint,
             hint_names=tuple(hint_names),
+            calc=calc_range,
         )
 
     return [
@@ -769,7 +798,39 @@ def _build_search_tool(
     )
 
 
-def _build_calc_tools() -> list[Tool]:
+def _parse_iso_date_arg(raw: Any, field_name: str) -> date:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{field_name} must be an ISO date string like '2027-01-15'")
+    try:
+        return date.fromisoformat(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"invalid {field_name}; use YYYY-MM-DD") from exc
+
+
+def _build_calc_tools(
+    limits: AgentLimits,
+    counters: dict[str, int],
+    today: date | None,
+    can_look_up: bool,
+    *,
+    has_web_search: bool | None = None,
+    has_open_page: bool | None = None,
+) -> list[Tool]:
+    last_old_value_hinted = False
+
+    def _has_lookup_uses_left() -> bool:
+        if not can_look_up:
+            return False
+        if has_web_search is None and has_open_page is None:
+            return (
+                counters.get("searches", 0) < limits.max_searches
+                or counters.get("pages", 0) < limits.max_pages
+            )
+        return bool(
+            (has_web_search and counters.get("searches", 0) < limits.max_searches)
+            or (has_open_page and counters.get("pages", 0) < limits.max_pages)
+        )
+
     async def run_range_from_values(args: Mapping[str, Any]) -> ToolResult:
         values = args.get("values")
         steps = args.get("steps")
@@ -814,7 +875,149 @@ def _build_calc_tools() -> list[Tool]:
             )
         if sr.independent_windows < 10:
             lines.append("Few independent past windows: widen the range.")
-        return ToolResult(status="ok", text="\n".join(lines), log={}, keep_text=True)
+        return ToolResult(
+            status="ok",
+            text="\n".join(lines),
+            log={},
+            keep_text=True,
+            calc=_make_calc_range("range_from_values", sr.percentiles),
+        )
+
+    async def run_range_from_last(args: Mapping[str, Any]) -> ToolResult:
+        nonlocal last_old_value_hinted
+        raw_kind = args.get("kind")
+        valid_kinds = ", ".join(KINDS)
+        if not isinstance(raw_kind, str) or not raw_kind.strip():
+            return ToolResult(
+                status="error",
+                text=f"'kind' must be one of: {valid_kinds}",
+                log={"error": "invalid kind", "kind": None},
+                keep_text=False,
+            )
+        kind = raw_kind.strip()
+        if kind not in KINDS:
+            return ToolResult(
+                status="error",
+                text=f"unknown kind; choose one of: {valid_kinds}",
+                log={"error": "unknown kind", "kind": None},
+                keep_text=False,
+            )
+
+        raw_val = args.get("value")
+        if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+            return ToolResult(
+                status="error",
+                text="'value' must be a number",
+                log={"error": "invalid value", "kind": kind},
+                keep_text=False,
+            )
+
+        try:
+            value_dt = _parse_iso_date_arg(args.get("value_date"), "value_date")
+        except ValueError as exc:
+            return ToolResult(
+                status="error",
+                text=str(exc),
+                log={"error": "invalid value_date", "kind": kind},
+                keep_text=False,
+            )
+        if today is not None and value_dt > today + timedelta(days=1):
+            return ToolResult(
+                status="error",
+                text=(
+                    f"value_date {value_dt.isoformat()} is in the future "
+                    f"(today is {today.isoformat()})"
+                ),
+                log={"error": "future value_date", "kind": kind},
+                keep_text=False,
+            )
+
+        try:
+            target_dt = _parse_iso_date_arg(args.get("target_date"), "target_date")
+        except ValueError as exc:
+            return ToolResult(
+                status="error",
+                text=str(exc),
+                log={"error": "invalid target_date", "kind": kind},
+                keep_text=False,
+            )
+
+        threshold = args.get("threshold")
+        if threshold is not None and (
+            isinstance(threshold, bool) or not isinstance(threshold, (int, float))
+        ):
+            return ToolResult(
+                status="error",
+                text="'threshold' must be a number",
+                log={"error": "invalid threshold", "kind": kind},
+                keep_text=False,
+            )
+
+        try:
+            lr = range_from_last(raw_val, value_dt, target_dt, kind, threshold=threshold)
+        except ValueError as exc:
+            return ToolResult(
+                status="error",
+                text=str(exc),
+                log={"error": str(exc), "kind": kind},
+                keep_text=False,
+            )
+
+        lines = [
+            f"From {_fmt_num(raw_val)} on {value_dt.isoformat()} ({kind}, {lr.steps} steps to {target_dt.isoformat()}):",
+            f"Percentiles: {_format_percentiles(lr.percentiles)}",
+        ]
+        if threshold is not None:
+            lines.append(
+                f"Threshold {_fmt_num(threshold)}: prob_above={lr.prob_above:.4f}, "
+                f"prob_touch={lr.prob_touch:.4f}"
+            )
+        lines.append(
+            "Widen it if an announced event falls into this time (earnings, a decision, a launch). "
+            "More than about 30 steps: widen it too."
+        )
+
+        hint: str | None = None
+        hint_names: tuple[str, ...] = ()
+        if (
+            not last_old_value_hinted
+            and today is not None
+            and today > value_dt
+            and _has_lookup_uses_left()
+        ):
+            swing = KINDS[kind]
+            is_old = (
+                int(np.busday_count(value_dt + timedelta(days=1), today)) >= 1
+                if swing.weekdays
+                else (today - value_dt).days >= 2
+            )
+            if is_old:
+                last_old_value_hinted = True
+                hint = (
+                    f"This value is from {value_dt.isoformat()}, and today is {today.isoformat()}. "
+                    "Unless you already looked, search once for a newer value of the same thing. "
+                    "If you find one, call range_from_last again with it. "
+                    "If nothing newer is published, keep this result."
+                )
+                hint_names = ("old_value",)
+
+        fred_used = counters.get("fred_ok", 0) > 0
+        step_log: dict[str, Any] = {
+            "kind": kind,
+            "steps": lr.steps,
+            "value_date": value_dt.isoformat(),
+            "above": lr.prob_above,
+            "touch": lr.prob_touch,
+        }
+        return ToolResult(
+            status="ok",
+            text="\n".join(lines),
+            log=step_log,
+            keep_text=not fred_used,
+            hint=hint,
+            hint_names=hint_names,
+            calc=_make_calc_range("range_from_last", lr.percentiles),
+        )
 
     async def run_summarize_values(args: Mapping[str, Any]) -> ToolResult:
         values = args.get("values")
@@ -842,7 +1045,13 @@ def _build_calc_tools() -> list[Tool]:
                 f"Threshold {_fmt_num(threshold)}: share_above={vs.share_above:.4f}, "
                 f"share_at_least={vs.share_at_least:.4f}"
             )
-        return ToolResult(status="ok", text="\n".join(lines), log={}, keep_text=True)
+        return ToolResult(
+            status="ok",
+            text="\n".join(lines),
+            log={},
+            keep_text=True,
+            calc=_make_calc_range("summarize_values", vs.percentiles),
+        )
 
     async def run_count_range(args: Mapping[str, Any]) -> ToolResult:
         history = args.get("history")
@@ -875,8 +1084,130 @@ def _build_calc_tools() -> list[Tool]:
         ]
         if threshold is not None:
             lines.append(f"Threshold {_fmt_num(threshold)}: prob_at_least={cr.prob_at_least:.4f}")
-        return ToolResult(status="ok", text="\n".join(lines), log={}, keep_text=True)
+        return ToolResult(
+            status="ok",
+            text="\n".join(lines),
+            log={},
+            keep_text=True,
+            calc=_make_calc_range("count_range", cr.percentiles),
+        )
 
+    async def run_count_from_totals(args: Mapping[str, Any]) -> ToolResult:
+        raw_totals = args.get("totals")
+        if not isinstance(raw_totals, list) or len(raw_totals) < 2:
+            return ToolResult(
+                status="error",
+                text="'totals' must be a list of at least 2 [YYYY-MM-DD, total] pairs",
+                log={"error": "invalid totals"},
+                keep_text=False,
+            )
+
+        parsed_totals: list[tuple[date, float]] = []
+        for item in raw_totals:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                return ToolResult(
+                    status="error",
+                    text="each entry in 'totals' must be a [YYYY-MM-DD, total] pair",
+                    log={"error": "invalid totals"},
+                    keep_text=False,
+                )
+            try:
+                rep_dt = _parse_iso_date_arg(item[0], "report date")
+            except ValueError as exc:
+                return ToolResult(
+                    status="error",
+                    text=str(exc),
+                    log={"error": "invalid report date"},
+                    keep_text=False,
+                )
+            if today is not None and rep_dt > today + timedelta(days=1):
+                return ToolResult(
+                    status="error",
+                    text=(
+                        f"report date {rep_dt.isoformat()} is in the future "
+                        f"(today is {today.isoformat()})"
+                    ),
+                    log={"error": "future report date"},
+                    keep_text=False,
+                )
+            if isinstance(item[1], bool) or not isinstance(item[1], (int, float)):
+                return ToolResult(
+                    status="error",
+                    text="each total in 'totals' must be a non-negative whole number",
+                    log={"error": "invalid total"},
+                    keep_text=False,
+                )
+            parsed_totals.append((rep_dt, float(item[1])))
+
+        try:
+            target_dt = _parse_iso_date_arg(args.get("target_date"), "target_date")
+        except ValueError as exc:
+            return ToolResult(
+                status="error",
+                text=str(exc),
+                log={"error": "invalid target_date"},
+                keep_text=False,
+            )
+
+        threshold = args.get("threshold")
+        if threshold is not None and (
+            isinstance(threshold, bool) or not isinstance(threshold, (int, float))
+        ):
+            return ToolResult(
+                status="error",
+                text="'threshold' must be a number",
+                log={"error": "invalid threshold"},
+                keep_text=False,
+            )
+
+        try:
+            tr = range_from_totals(parsed_totals, target_dt, threshold=threshold)
+        except ValueError as exc:
+            return ToolResult(
+                status="error",
+                text=str(exc),
+                log={"error": str(exc)},
+                keep_text=False,
+            )
+
+        lines = [
+            (
+                f"From {tr.start[1]} on {tr.start[0].isoformat()} to {tr.end[1]} on "
+                f"{tr.end[0].isoformat()} (target {target_dt.isoformat()}, mean={tr.mean:.2f}, "
+                f"dispersion={tr.dispersion:.2f}):"
+            ),
+            f"Percentiles: {_format_percentiles(tr.percentiles)}",
+        ]
+        if threshold is not None:
+            lines.append(f"Threshold {_fmt_num(threshold)}: prob_at_least={tr.prob_at_least:.4f}")
+        lines.append(
+            "If the pace changed lately, give only totals since the change. "
+            "Reports often come late: check which day the total covers."
+        )
+
+        fred_used = counters.get("fred_ok", 0) > 0
+        if fred_used:
+            step_log: dict[str, Any] = {
+                "start": {"date": tr.start[0].isoformat()},
+                "end": {"date": tr.end[0].isoformat()},
+                "at_least": tr.prob_at_least,
+            }
+        else:
+            step_log = {
+                "start": {"date": tr.start[0].isoformat(), "total": tr.start[1]},
+                "end": {"date": tr.end[0].isoformat(), "total": tr.end[1]},
+                "at_least": tr.prob_at_least,
+            }
+
+        return ToolResult(
+            status="ok",
+            text="\n".join(lines),
+            log=step_log,
+            keep_text=not fred_used,
+            calc=_make_calc_range("count_from_totals", tr.percentiles),
+        )
+
+    kinds_desc = "; ".join(f"{name} ({sw.note})" for name, sw in KINDS.items())
     return [
         Tool(
             name="range_from_values",
@@ -887,6 +1218,17 @@ def _build_calc_tools() -> list[Tool]:
             run=run_range_from_values,
         ),
         Tool(
+            name="range_from_last",
+            usage=(
+                'Range around ONE value you have read. Args: {"value": 4.2, "value_date": '
+                '"2027-01-08", "target_date": "2027-01-22", "kind": "yield", "threshold": 4.5}. '
+                "threshold is optional and gives the chance above it on the target date and of "
+                "touching it on any close until then. Only for these kinds; in doubt take the "
+                f"wider one: {kinds_desc}."
+            ),
+            run=run_range_from_last,
+        ),
+        Tool(
             name="summarize_values",
             usage='Percentiles and threshold shares for unordered values (e.g. ensemble or polls). Args: {"values": [...], "threshold": 32.0}.',
             run=run_summarize_values,
@@ -895,6 +1237,15 @@ def _build_calc_tools() -> list[Tool]:
             name="count_range",
             usage='Forecast a total count from past equal periods. Args: {"history": [2,4,3,5], "so_far": 1, "remaining_periods": 3, "threshold": 15}.',
             run=run_count_range,
+        ),
+        Tool(
+            name="count_from_totals",
+            usage=(
+                'Forecast a running total from dated reports. Args: {"totals": [["2027-01-01", '
+                '800], ["2027-01-15", 850]], "target_date": "2027-01-25", "threshold": 950}. '
+                "Best with one report at least two weeks older than the last."
+            ),
+            run=run_count_from_totals,
         ),
     ]
 
@@ -910,14 +1261,16 @@ def build_toolbox(
 ) -> Toolbox:
     """Create a fresh per-run `Toolbox` containing the tools listed in `names`.
 
-    When `today` is given, `fred_series` may attach an old-value hint for daily
-    series lacking at least three weekdays before `today`; without `today` no
-    old-value hint is ever given. Raises `ValueError` if an unknown tool group
-    name is passed or a requested tool (`web_search` or `fred`) has no backend
-    client.
+    When `today` is given, `fred_series` and `range_from_last` may attach an
+    old-value hint; without `today` no old-value hint is ever given. Raises
+    `ValueError` if an unknown tool group name is passed or a requested tool
+    (`web_search` or `fred`) has no backend client.
     """
-    counters = {"searches": 0, "pages": 0, "pages_ok": 0}
+    counters = {"searches": 0, "pages": 0, "pages_ok": 0, "fred_ok": 0}
     name_set = set(names)
+    has_web_search = "web_search" in name_set
+    has_open_page = "open_page" in name_set
+    can_look_up = has_web_search or has_open_page
     tools: list[Tool] = []
 
     for name in names:
@@ -931,7 +1284,7 @@ def build_toolbox(
                     fred,
                     limits=limits,
                     counters=counters,
-                    has_web_search="web_search" in name_set,
+                    has_web_search=has_web_search,
                     today=today,
                 )
             )
@@ -945,10 +1298,19 @@ def build_toolbox(
                     search,
                     limits,
                     counters,
-                    has_open_page="open_page" in name_set,
+                    has_open_page=has_open_page,
                 )
             )
         elif name == "calc":
-            tools.extend(_build_calc_tools())
+            tools.extend(
+                _build_calc_tools(
+                    limits,
+                    counters,
+                    today,
+                    can_look_up,
+                    has_web_search=has_web_search,
+                    has_open_page=has_open_page,
+                )
+            )
 
     return Toolbox(tools, limits, counters=counters)

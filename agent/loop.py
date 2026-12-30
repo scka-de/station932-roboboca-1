@@ -36,6 +36,7 @@ from agent.answer import (
     read_answer,
     read_early,
 )
+from agent.calc import CalcRange
 from agent.confidence import (
     Note,
     PriceCheck,
@@ -46,6 +47,7 @@ from agent.confidence import (
     read_start,
 )
 from agent.limits import FINISH_RESERVE_S, AgentLimits
+from agent.number_check import NumberProblem, find_problem, inputs_found, problem_text
 from agent.protocol import BadAction, cut_after_first_action, parse_action
 from agent.tools import Toolbox, ToolResult, ToolUsage
 from agent.web import AccessRules
@@ -64,6 +66,7 @@ _CHECK_TIME_MARGIN_S = 120.0
 _HINT_MIN_TIME_S = 300.0
 _MAX_AUTO_QUERY_CHARS = 300
 _MAX_CLASS_RAW_CHARS = 40
+NUMBER_CHECK_S: float = 300.0
 _METHODS_TOP_KEYS = frozenset({"schema_version", "class"})
 _METHODS_ENTRY_KEYS = frozenset({"name", "fits", "start", "check"})
 _LOOKUP_TOOLS: tuple[str, ...] = ("web_search", "open_page", "fred_series")
@@ -512,10 +515,13 @@ async def run_agent(
     budget to `ask`. When `by_class=True`, replaces the playbook with `METHODS`,
     reads `class` and `start` on `finish`, and asks for one extra `look_again`
     check when a binary forecast is more than 0.20 away from a usable market
-    price. When `early_answer=True`, asks for an `estimate` alongside tool
-    calls after at least one result has been read, keeps the last valid
-    estimate, and returns it (or a `held` estimate from an earlier try) if the
-    run breaks off on the final try. Asks for the final answer when time,
+    price. Asks back at most once (`number_check`, bounded by `NUMBER_CHECK_S`)
+    when a number question (or a yes/no question of class MARKET or COUNT) lacks
+    a calculation or when a MARKET or COUNT range is narrower than 0.7x the
+    latest calculation. When `early_answer=True`, asks for an `estimate`
+    alongside tool calls after at least one result has been read, keeps the last
+    valid estimate, and returns it (or a `held` estimate from an earlier try) if
+    the run breaks off on the final try. Asks for the final answer when time,
     replies, or context space run out, and also when `money_short(messages)`
     says so and something was read already. Gates tool hints by auto-search, remaining
     replies, and remaining time based on the slowest model reply so far,
@@ -626,8 +632,52 @@ async def _run_agent(
     forced_extra_used = False
     finished_ok = False
     finished_error: str | None = None
+    calcs: list[CalcRange] = []
+    first_finish_seen = False
+    number_problem_first: str | None = None
+    number_problem_last: str | None = None
+    number_check_state: str | None = None
+    number_check_deadline: float | None = None
     today = now.astimezone(UTC).date() if now.tzinfo is not None else now.date()
     method_names = tuple(m.name for m in texts.methods)
+
+    def _fred_succeeded() -> bool:
+        return toolbox.usage().outcomes.get("fred_series", {}).get("ok", 0) > 0
+
+    def _logged_tool_args(tool_name: str, args_map: Mapping[str, Any]) -> dict[str, Any]:
+        if tool_name == "range_from_last" and _fred_succeeded():
+            filtered = {k: v for k, v in args_map.items() if k != "value"}
+            return _sanitize_args_for_log(filtered, clean)
+        return _sanitize_args_for_log(args_map, clean)
+
+    def _number_check_skip_reason(
+        problem: NumberProblem | None,
+        ctx_obj: AnswerContext,
+    ) -> str:
+        if problem is None:
+            return "not_needed"
+        if not problem.ask:
+            return "only_logged"
+        if not toolbox.has("range_from_last"):
+            return "no_tool"
+        if forced_by is not None:
+            return "skipped_forced"
+        if limits.max_steps - step < 3:
+            return "skipped_steps"
+        needed_s = FINISH_RESERVE_S + max(
+            _HINT_MIN_TIME_S, 2.0 * slowest_ask_s + _MAX_TOOL_TIMEOUT_S
+        )
+        if time_left() <= needed_s:
+            return "skipped_time"
+        if (
+            isinstance(question, BinaryQuestion)
+            and ctx_obj.check.price is not None
+            and ctx_obj.value is not None
+        ):
+            _, price_dist = price_level(ctx_obj.value, ctx_obj.check.price)
+            if price_dist <= 0.20:
+                return "skipped_price"
+        return ""
 
     def _build_context(action_args: Mapping[str, Any], answer_obj: Answer) -> AnswerContext:
         is_binary = isinstance(question, BinaryQuestion)
@@ -780,6 +830,9 @@ async def _run_agent(
 
     try:
         while True:
+            if number_check_deadline is not None and clock() >= number_check_deadline:
+                raise AgentFailed("no new answer in time after the question back")
+
             fits = _shorten_context_if_needed(
                 messages, result_msg_indices, shortened_indices, limits.max_context_chars
             )
@@ -799,6 +852,12 @@ async def _run_agent(
                 ask_timeout = max(0.0, time_left())
             else:
                 ask_timeout = max(0.0, time_left() - FINISH_RESERVE_S)
+
+            if number_check_deadline is not None:
+                nc_rem = number_check_deadline - clock()
+                if nc_rem <= 0.0:
+                    raise AgentFailed("no new answer in time after the question back")
+                ask_timeout = min(ask_timeout, nc_rem)
 
             step_estimate = None
             ask_t0 = clock()
@@ -821,6 +880,8 @@ async def _run_agent(
                     log={"error": "ask timed out"},
                     cut_actions=0,
                 )
+                if number_check_deadline is not None:
+                    raise AgentFailed("no new answer in time after the question back") from None
                 if forced_by is not None:
                     raise AgentFailed("model timed out during forced finish") from None
                 forced_by = "ask_timeout"
@@ -932,6 +993,69 @@ async def _run_agent(
                     continue
 
                 ctx = _build_context(action.args, answer)
+                current_problem: NumberProblem | None = None
+                current_problem_msg: str | None = None
+                if not isinstance(question, (NumericQuestion, DiscreteQuestion, BinaryQuestion)):
+                    if not first_finish_seen:
+                        first_finish_seen = True
+                        number_problem_first = None
+                    number_problem_last = None
+                    if number_check_state != "asked":
+                        number_check_state = "other_type"
+                else:
+                    try:
+                        is_number_q = isinstance(question, (NumericQuestion, DiscreteQuestion))
+                        closed_lower = (
+                            question.lower_bound
+                            if (is_number_q and not question.open_lower_bound)
+                            else None
+                        )
+                        closed_upper = (
+                            question.upper_bound
+                            if (is_number_q and not question.open_upper_bound)
+                            else None
+                        )
+                        outcome_step: float | None = None
+                        if isinstance(question, DiscreteQuestion):
+                            cdf_size = question.cdf_size or 201
+                            outcome_step = (question.upper_bound - question.lower_bound) / (
+                                cdf_size - 1
+                            )
+                        current_problem = find_problem(
+                            answer.percentiles,
+                            calcs,
+                            class_name=ctx.class_name,
+                            closed_lower=closed_lower,
+                            closed_upper=closed_upper,
+                            outcome_step=outcome_step,
+                        )
+                        if current_problem is not None and current_problem.ask:
+                            current_problem_msg = problem_text(
+                                current_problem,
+                                is_number=is_number_q,
+                                class_name=ctx.class_name,
+                                has_fred=toolbox.has("fred_series"),
+                            )
+                        prob_label: str | None = (
+                            current_problem.kind if current_problem is not None else None
+                        )
+                    except Exception as exc:  # noqa: BLE001 - a check failure must never lose the answer
+                        logger.warning(
+                            "Number check failed (%s); accepting answer",
+                            type(exc).__name__,
+                        )
+                        current_problem = None
+                        current_problem_msg = None
+                        prob_label = "error"
+
+                    if not first_finish_seen:
+                        first_finish_seen = True
+                        number_problem_first = prob_label
+                    number_problem_last = prob_label
+                    if number_check_state != "asked":
+                        early_skip = _number_check_skip_reason(current_problem, ctx)
+                        number_check_state = early_skip if early_skip else "only_logged"
+
                 usage_now = toolbox.usage()
                 has_lookup = any(toolbox.has(t) for t in _LOOKUP_TOOLS)
                 if usage_now.evidence:
@@ -1099,6 +1223,42 @@ async def _run_agent(
                         )
                         continue
 
+                if number_check_state != "asked" and isinstance(
+                    question, (NumericQuestion, DiscreteQuestion, BinaryQuestion)
+                ):
+                    skip_reason = _number_check_skip_reason(current_problem, ctx)
+                    if skip_reason:
+                        number_check_state = skip_reason
+                    else:
+                        assert current_problem is not None and current_problem_msg is not None
+                        number_check_state = "asked"
+                        number_check_deadline = clock() + NUMBER_CHECK_S
+                        kept_answer = answer
+                        kept_context = ctx
+                        early_after_kept = False
+                        asked_to_check = True
+                        auto_searched = True
+                        _emit_step(
+                            tool="finish",
+                            args={},
+                            status="number_check",
+                            seconds=0.0,
+                            ask_seconds=ask_seconds,
+                            chars=len(answer.reasoning),
+                            text_sha256=None,
+                            log={
+                                "value": member_value(answer.prediction),
+                                "problem": current_problem.kind,
+                                "share": round(current_problem.share, 2)
+                                if current_problem.share is not None
+                                else None,
+                                "calc_tool": current_problem.tool,
+                            },
+                            cut_actions=cut_actions,
+                        )
+                        messages.append({"role": "user", "content": current_problem_msg})
+                        continue
+
                 _emit_step(
                     tool="finish",
                     args={},
@@ -1174,7 +1334,7 @@ async def _run_agent(
             if forced_by is not None:
                 _emit_step(
                     tool=action.tool,
-                    args=_sanitize_args_for_log(tool_args, clean),
+                    args=_logged_tool_args(action.tool, tool_args),
                     status="limit",
                     seconds=0.0,
                     ask_seconds=ask_seconds,
@@ -1195,9 +1355,24 @@ async def _run_agent(
                 continue
 
             tool_t0 = clock()
-            tool_timeout = min(_MAX_TOOL_TIMEOUT_S, max(0.001, time_left()))
+            rem_for_tool = time_left()
+            if number_check_deadline is not None:
+                rem_for_tool = min(rem_for_tool, number_check_deadline - tool_t0)
+            tool_timeout = min(_MAX_TOOL_TIMEOUT_S, max(0.001, rem_for_tool))
             res = await toolbox.call(action.tool, tool_args, timeout_s=tool_timeout)
             tool_seconds = max(0.0, clock() - tool_t0)
+
+            if res.calc is not None:
+                calcs.append(res.calc)
+
+            step_tool_log = dict(res.log)
+            if res.status == "ok" and action.tool in ("range_from_last", "count_from_totals"):
+                lookup_texts = [n.text for n in notes if n.tool in _LOOKUP_TOOLS]
+                if action.tool == "range_from_last":
+                    input_nums = [float(tool_args["value"])]
+                else:
+                    input_nums = [float(pair[1]) for pair in tool_args["totals"]]
+                step_tool_log["inputs_in_notes"] = inputs_found(input_nums, lookup_texts)
 
             scrubbed_text, text_sha, hint_withheld = _process_tool_result(
                 action.tool,
@@ -1207,13 +1382,13 @@ async def _run_agent(
 
             _emit_step(
                 tool=action.tool,
-                args=_sanitize_args_for_log(tool_args, clean),
+                args=_logged_tool_args(action.tool, tool_args),
                 status=res.status,
                 seconds=tool_seconds,
                 ask_seconds=ask_seconds,
                 chars=len(scrubbed_text),
                 text_sha256=text_sha,
-                log=res.log,
+                log=step_tool_log,
                 cut_actions=cut_actions,
                 hints=res.hint_names if res.hint else None,
                 hint_withheld=hint_withheld,
@@ -1335,5 +1510,9 @@ async def _run_agent(
                 "pages": usage_final.pages,
                 "outcomes": usage_final.outcomes,
                 "evidence": usage_final.evidence,
+                "calcs": len(calcs),
+                "number_problem_first": number_problem_first,
+                "number_problem_last": number_problem_last,
+                "number_check": number_check_state,
             },
         )

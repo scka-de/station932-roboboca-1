@@ -940,6 +940,284 @@ class TestTools(unittest.TestCase):
             reader.read("https://forecast.agenticlearning.ai/metaculus/12345")
         self.assertEqual(ctx.exception.reason, "blocked")
 
+    def test_all_six_calculators_set_calc_through_toolbox_call_and_none_on_error(self) -> None:
+        from agent.calc import KINDS
+
+        tb = build_toolbox(
+            TOOL_NAMES,
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: [],
+            fred=_FakeFred(),
+            today=date(2027, 1, 11),
+        )
+        desc = tb.describe()
+        self.assertLessEqual(len(desc), 4000)
+        self.assertIn("range_from_last", desc)
+        self.assertIn("count_from_totals", desc)
+        for kind_name, swing in KINDS.items():
+            self.assertIn(f"{kind_name} ({swing.note})", desc)
+
+        good_calls: list[tuple[str, dict[str, Any]]] = [
+            ("fred_series", {"series_id": "DGS10", "target_date": "2026-12-03"}),
+            ("range_from_values", {"values": [100.0 + (i % 5) for i in range(40)], "steps": 2}),
+            (
+                "range_from_last",
+                {
+                    "value": 90000,
+                    "value_date": "2027-01-11",
+                    "target_date": "2027-01-21",
+                    "kind": "coin_big",
+                    "threshold": 100000,
+                },
+            ),
+            ("summarize_values", {"values": [10, 20, 30, 40, 50]}),
+            ("count_range", {"history": [2, 4, 3, 5], "so_far": 10, "remaining_periods": 2}),
+            (
+                "count_from_totals",
+                {
+                    "totals": [["2027-01-01", 800], ["2027-01-08", 850]],
+                    "target_date": "2027-01-18",
+                    "threshold": 950,
+                },
+            ),
+        ]
+        for tool_name, good_args in good_calls:
+            res = asyncio.run(tb.call(tool_name, good_args, timeout_s=5.0))
+            self.assertEqual(res.status, "ok", tool_name)
+            self.assertIsNotNone(res.calc, tool_name)
+            assert res.calc is not None
+            self.assertEqual(res.calc.tool, tool_name)
+            self.assertLessEqual(res.calc.p5, res.calc.p10)
+            self.assertLessEqual(res.calc.p10, res.calc.p50)
+            self.assertLessEqual(res.calc.p50, res.calc.p90)
+            self.assertLessEqual(res.calc.p90, res.calc.p95)
+
+        # fred_series without target_date -> status ok, calc None
+        no_target = asyncio.run(tb.call("fred_series", {"series_id": "DGS10"}, timeout_s=5.0))
+        self.assertEqual(no_target.status, "ok")
+        self.assertIsNone(no_target.calc)
+
+        bad_calls: list[tuple[str, dict[str, Any]]] = [
+            ("fred_series", {"series_id": ""}),
+            ("range_from_values", {"values": [1.0, 2.0], "steps": 1}),
+            (
+                "range_from_last",
+                {
+                    "value": 0,
+                    "value_date": "2027-01-11",
+                    "target_date": "2027-01-21",
+                    "kind": "oil",
+                },
+            ),
+            ("summarize_values", {"values": [10, 20]}),
+            ("count_range", {"history": [1, 2], "so_far": 0, "remaining_periods": 1}),
+            (
+                "count_from_totals",
+                {"totals": [["2027-01-01", 800]], "target_date": "2027-01-18"},
+            ),
+        ]
+        for tool_name, bad_args in bad_calls:
+            err_res = asyncio.run(tb.call(tool_name, bad_args, timeout_s=5.0))
+            self.assertEqual(err_res.status, "error", tool_name)
+            self.assertIsNone(err_res.calc, tool_name)
+
+    def test_range_from_last_old_value_hint_and_once_per_run(self) -> None:
+        # Friday 2027-01-08, today Monday 2027-01-11 -> no whole weekday in between -> no hint
+        tb_mon = build_toolbox(
+            ("web_search", "calc"),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: [],
+            fred=None,
+            today=date(2027, 1, 11),
+        )
+        res_mon = asyncio.run(
+            tb_mon.call(
+                "range_from_last",
+                {
+                    "value": 150,
+                    "value_date": "2027-01-08",
+                    "target_date": "2027-01-21",
+                    "kind": "share",
+                },
+                timeout_s=5.0,
+            )
+        )
+        self.assertEqual(res_mon.status, "ok")
+        self.assertIsNone(res_mon.hint)
+        self.assertEqual(res_mon.hint_names, ())
+
+        # Friday 2027-01-08, today Tuesday 2027-01-12 -> Monday lies between -> hint once only
+        tb_tue = build_toolbox(
+            ("web_search", "calc"),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: [],
+            fred=None,
+            today=date(2027, 1, 12),
+        )
+        res_tue_first = asyncio.run(
+            tb_tue.call(
+                "range_from_last",
+                {
+                    "value": 150,
+                    "value_date": "2027-01-08",
+                    "target_date": "2027-01-21",
+                    "kind": "share",
+                },
+                timeout_s=5.0,
+            )
+        )
+        self.assertEqual(res_tue_first.hint_names, ("old_value",))
+        self.assertIn(
+            "This value is from 2027-01-08, and today is 2027-01-12.", res_tue_first.hint or ""
+        )
+        res_tue_second = asyncio.run(
+            tb_tue.call(
+                "range_from_last",
+                {
+                    "value": 151,
+                    "value_date": "2027-01-07",
+                    "target_date": "2027-01-21",
+                    "kind": "share",
+                },
+                timeout_s=5.0,
+            )
+        )
+        self.assertIsNone(res_tue_second.hint)
+        self.assertEqual(res_tue_second.hint_names, ())
+
+        # Coin two days old -> hint
+        tb_coin = build_toolbox(
+            ("open_page", "calc"),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=None,
+            fred=None,
+            today=date(2027, 1, 11),
+        )
+        res_coin = asyncio.run(
+            tb_coin.call(
+                "range_from_last",
+                {
+                    "value": 90000,
+                    "value_date": "2027-01-09",
+                    "target_date": "2027-01-21",
+                    "kind": "coin_big",
+                },
+                timeout_s=5.0,
+            )
+        )
+        self.assertEqual(res_coin.hint_names, ("old_value",))
+
+        # Nothing left to search or open -> no hint
+        tb_exhausted = build_toolbox(
+            ("web_search", "calc"),
+            self._limits(max_searches=1),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=lambda q, recent_days=None: [],
+            fred=None,
+            today=date(2027, 1, 12),
+        )
+        asyncio.run(tb_exhausted.call("web_search", {"query": "spend"}, timeout_s=5.0))
+        res_exhausted = asyncio.run(
+            tb_exhausted.call(
+                "range_from_last",
+                {
+                    "value": 150,
+                    "value_date": "2027-01-08",
+                    "target_date": "2027-01-21",
+                    "kind": "share",
+                },
+                timeout_s=5.0,
+            )
+        )
+        self.assertIsNone(res_exhausted.hint)
+        self.assertEqual(res_exhausted.hint_names, ())
+
+    def test_new_calc_tools_bad_types_and_future_date_margin(self) -> None:
+        tb = build_toolbox(
+            ("calc",),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=None,
+            fred=None,
+            today=date(2027, 1, 11),
+        )
+        bad_last_cases: list[dict[str, Any]] = [
+            {"value": 100, "value_date": "2027-01-10", "target_date": "2027-01-20", "kind": 123},
+            {
+                "value": 100,
+                "value_date": "2027-01-10",
+                "target_date": "2027-01-20",
+                "kind": "made_up_kind_" * 50,
+            },
+            {"value": 100, "value_date": 20270110, "target_date": "2027-01-20", "kind": "oil"},
+            {
+                "value": "100",
+                "value_date": "2027-01-10",
+                "target_date": "2027-01-20",
+                "kind": "oil",
+            },
+            {
+                "value": 100,
+                "value_date": "2027-01-13",
+                "target_date": "2027-01-20",
+                "kind": "coin_big",
+            },
+        ]
+        for case in bad_last_cases:
+            res = asyncio.run(tb.call("range_from_last", case, timeout_s=5.0))
+            self.assertEqual(res.status, "error")
+            self.assertTrue(res.text)
+            if not isinstance(case["kind"], str) or "made_up_kind_" in case["kind"]:
+                self.assertIsNone(res.log.get("kind"))
+                self.assertNotIn("made_up_kind_", res.log.get("error", ""))
+
+        # One day after today (Asia tomorrow) is accepted
+        asia_last = asyncio.run(
+            tb.call(
+                "range_from_last",
+                {
+                    "value": 90000,
+                    "value_date": "2027-01-12",
+                    "target_date": "2027-01-22",
+                    "kind": "coin_big",
+                },
+                timeout_s=5.0,
+            )
+        )
+        self.assertEqual(asia_last.status, "ok")
+        self.assertTrue(asia_last.keep_text)
+
+        bad_totals_cases: list[dict[str, Any]] = [
+            {"totals": "not-a-list", "target_date": "2027-01-25"},
+            {"totals": [123, 456], "target_date": "2027-01-25"},
+            {"totals": [[20270101, 100], ["2027-01-10", 120]], "target_date": "2027-01-25"},
+            {"totals": [["2027-01-01", "100"], ["2027-01-10", 120]], "target_date": "2027-01-25"},
+            {"totals": [["2027-01-01", 100], ["2027-01-13", 120]], "target_date": "2027-01-25"},
+        ]
+        for case in bad_totals_cases:
+            res = asyncio.run(tb.call("count_from_totals", case, timeout_s=5.0))
+            self.assertEqual(res.status, "error")
+            self.assertTrue(res.text)
+
+        asia_totals = asyncio.run(
+            tb.call(
+                "count_from_totals",
+                {
+                    "totals": [["2027-01-01", 100], ["2027-01-12", 120]],
+                    "target_date": "2027-01-25",
+                },
+                timeout_s=5.0,
+            )
+        )
+        self.assertEqual(asia_totals.status, "ok")
+        self.assertTrue(asia_totals.keep_text)
+        self.assertEqual(asia_totals.log["start"], {"date": "2027-01-01", "total": 100})
+        self.assertEqual(asia_totals.log["end"], {"date": "2027-01-12", "total": 120})
+
 
 if __name__ == "__main__":
     unittest.main()

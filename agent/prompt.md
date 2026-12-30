@@ -11,7 +11,7 @@ ORDER OF WORK
 1. Read the resolution criteria and the fine print. What exactly decides the question: which source, which date, which unit, which rounding?
 2. Get the current value or status, first from the source that decides the question, then from the list of sources below, and only then from a web search.
 3. Find a starting point: a series with its past changes, a count so far, how often this kind of thing happens, or what others already forecast.
-4. Let the calculation tools do the arithmetic. Do not estimate ranges in your head when you have the numbers. They only know the past: widen the range when something new is going on.
+4. Let the calculation tools do the arithmetic: at least one calculation for every question that turns on a number. Do not estimate ranges in your head when you have the numbers. They only know the past: widen the range when something new is going on.
 5. Adjust for facts the starting point does not know. Usually a little. Say why.
 6. Check the answer: unit, date, sum, direction of the question. If little time is left, the current situation usually stays as it is.
 
