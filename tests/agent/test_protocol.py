@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 
 from agent.protocol import Action, BadAction, cut_after_first_action, parse_action
@@ -126,6 +127,50 @@ class TestProtocol(unittest.TestCase):
         raw_list_est = '{"tool":"open_page","estimate":[1,2],"args":{"url":"https://e.org"}}'
         act_list = parse_action(raw_list_est)
         self.assertEqual(act_list.estimate, [1, 2])
+
+    def test_one_missing_last_brace_is_forgiven(self) -> None:
+        finish = (
+            '{"thought": "t", "tool": "finish", "args": {"reasoning": "r", "probability": 0.38}}'
+        )
+        self.assertEqual(parse_action(finish[:-1]), parse_action(finish))
+        self.assertEqual(parse_action(f"```json\n{finish[:-1]}\n```"), parse_action(finish))
+
+        # Two missing braces may hide a number that was cut short, and the others are not whole.
+        for bad in (
+            finish[:-2],
+            finish[:-3],
+            f"Here it is: {finish[:-1]}",
+            '{"tool": "finish", "probability": 0.38',
+            '{"reasoning": "r", "probability": 0.3',
+        ):
+            with self.subTest(bad=bad), self.assertRaises(BadAction):
+                parse_action(bad)
+
+    def test_final_answer_without_the_name_finish_is_read_as_finish(self) -> None:
+        answer = {"class": "COUNT", "reasoning": "r", "percentiles": {"5": 1}}
+        flat = parse_action(json.dumps({"thought": "t", "estimate": 0.2, **answer}))
+        self.assertEqual(flat, Action(thought="t", tool="finish", args=answer, estimate=0.2))
+        nested = parse_action(json.dumps({"thought": "t", "args": answer}))
+        self.assertEqual(nested, Action(thought="t", tool="finish", args=answer))
+
+        for bad in (
+            {"thought": "t", "probability": 0.4},
+            {"reasoning": " ", "probability": 0.4},
+            {"reasoning": "r", "estimate": {"probability": 0.4}},
+            {"reasoning": "r", "probability": 0.4, "percentiles": {"5": 1}},
+            {"tool": "", "reasoning": "r", "probability": 0.4},
+            {"tool": None, "reasoning": "r", "probability": 0.4},
+            {"args": "x", "reasoning": "r", "probability": 0.4},
+            {"args": {"reasoning": "r", "probability": 0.4}, "probability": 0.9},
+            {"action": "web_search", "query": "q", "reasoning": "r", "probability": 0.4},
+            {"name": "web_search", "args": {"reasoning": "r", "probability": 0.4}},
+            {"args": {"query": "q", "reasoning": "r", "probability": 0.4}},
+        ):
+            with self.subTest(bad=bad), self.assertRaises(BadAction):
+                parse_action(json.dumps(bad))
+        # Inside other text it may be a draft, so it stays refused.
+        with self.assertRaises(BadAction):
+            parse_action("My draft: " + json.dumps(answer))
 
     def test_invalid_backslashes_are_read_instead_of_refused(self) -> None:
         cases = (

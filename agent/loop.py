@@ -915,7 +915,7 @@ async def _run_agent(
                     seconds=0.0,
                     ask_seconds=ask_seconds,
                     chars=0,
-                    text_sha256=None,
+                    text_sha256=archive(clean(reply)),
                     log={"error": err_msg[:_MAX_LOG_ERROR_CHARS]},
                     cut_actions=cut_actions,
                 )

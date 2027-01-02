@@ -4,7 +4,8 @@ Called by `agent.loop` on every assistant turn. Accepts either a bare JSON
 object, a single fenced JSON block, or prose containing a JSON action object,
 reads replies with invalid backslashes such as `\\$`, rejects multi-action
 replies starting with `finish` or non-finite JSON numbers, and provides `cut_after_first_action` to trim replies that continue past their
-first action.
+first action. Two slips of the form are forgiven when the whole reply is otherwise one
+valid object: a missing last brace, and a final answer that does not name `finish`.
 """
 
 from __future__ import annotations
@@ -15,6 +16,9 @@ from dataclasses import dataclass
 from typing import Any
 
 _FENCE_RE = re.compile(r"^```[A-Za-z0-9_-]*\s*\n(.*?)\n```\s*$", re.DOTALL)
+_FORECAST_KEYS = frozenset({"probability", "percentiles", "probabilities"})
+_OUTER_KEYS = frozenset({"thought", "estimate"})
+_ANSWER_KEYS = _FORECAST_KEYS | {"reasoning", "class", "start"}
 _ESCAPE_RE = re.compile(r'\\(?:(?P<valid>["\\/bfnrt]|u[0-9a-fA-F]{4})|(?P<letter>[A-Za-z0-9])|)')
 
 
@@ -124,6 +128,45 @@ def _validate_action_dict(obj: dict[str, Any]) -> Action:
     return Action(thought=thought, tool=tool, args=args, estimate=obj.get("estimate"))
 
 
+def _close_last_brace(text: str, decoder: json.JSONDecoder) -> dict[str, Any] | None:
+    """Return the action in `text` when one missing `}` at the very end is its only fault.
+
+    Accepts only an object with both `tool` and a complete `args` object. One brace then
+    always closes the outer object, so no value inside `args` can have been cut short.
+    """
+    if not text.startswith("{"):
+        return None
+    try:
+        whole = decoder.decode(text + "}")
+    except ValueError:
+        return None
+    if isinstance(whole, dict) and "tool" in whole and isinstance(whole.get("args"), dict):
+        return whole
+    return None
+
+
+def _name_finish(whole: dict[str, Any]) -> dict[str, Any]:
+    """Return `whole` as a `finish` action when it is a final answer without a `tool`.
+
+    That is an object with a written `reasoning` and exactly one kind of forecast, either
+    at the top or inside `args`, and with no key that a final answer does not have. An
+    unknown key such as `action` may mean a lookup in the wrong form, so anything else
+    comes back unchanged and is refused later.
+    """
+    if "tool" in whole:
+        return whole
+    outer = {key: value for key, value in whole.items() if key in _OUTER_KEYS}
+    answer = {key: value for key, value in whole.items() if key not in _OUTER_KEYS}
+    if set(answer) == {"args"} and isinstance(answer["args"], dict):
+        answer = answer["args"]
+    reasoning = answer.get("reasoning")
+    if not isinstance(reasoning, str) or not reasoning.strip():
+        return whole
+    if not _ANSWER_KEYS.issuperset(answer) or len(_FORECAST_KEYS.intersection(answer)) != 1:
+        return whole
+    return {**outer, "tool": "finish", "args": answer}
+
+
 def parse_action(reply: str) -> Action:
     """Extract and validate one `Action` from `reply`, or raise `BadAction`.
 
@@ -132,7 +175,8 @@ def parse_action(reply: str) -> Action:
     otherwise scans left-to-right for JSON objects containing a string `tool`
     field. Rejects non-finite constants (`NaN`, `Infinity`) and refuses
     multi-object replies when the first object is `finish` so a draft can never
-    be submitted by accident.
+    be submitted by accident. Only when the whole reply is one object does it
+    forgive a missing last brace or a final answer that does not name `finish`.
     """
     if not isinstance(reply, str) or not reply.strip():
         raise BadAction("empty reply; send exactly one JSON object")
@@ -146,12 +190,15 @@ def parse_action(reply: str) -> Action:
         whole = None
     else:
         if isinstance(whole, dict):
-            return _validate_action_dict(whole)
+            return _validate_action_dict(_name_finish(whole))
         raise BadAction("reply must be a JSON object, not a list or primitive")
 
     candidates = _scan_actions(text, decoder)
 
     if not candidates:
+        closed = _close_last_brace(text, decoder)
+        if closed is not None:
+            return _validate_action_dict(closed)
         raise BadAction("no valid JSON action object found; send one JSON object with 'tool'")
 
     if len(candidates) > 1 and candidates[0][0]["tool"].strip() == "finish":

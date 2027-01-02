@@ -2000,6 +2000,49 @@ class TestLoop(unittest.TestCase):
         )
         self.assertEqual(r_fail.notes, ())
 
+    def test_unreadable_reply_is_kept_and_named_in_its_step(self) -> None:
+        """The step of an unreadable reply names the saved, cleaned text of that reply."""
+        lim = self._limits()
+        tb = build_toolbox(
+            ("web_search",),
+            lim,
+            read_page=lambda u: Page(u, "ok", False, 1),
+            search=lambda q, recent_days=None: [SearchHit("Hit", "https://e.org/1", None, "Fact.")],
+            fred=None,
+        )
+        search = '{"tool": "web_search", "args": {"query": "a"}}'
+        broken = '{"tool": "web_search", "args": {"query": "KEY-1"'
+        replies = iter([search, broken, _finish_reply(0.35)])
+        saved: dict[str, str] = {}
+        events: list[tuple[str, dict[str, Any]]] = []
+
+        async def _ask(_messages: list[dict[str, str]], _timeout_s: float) -> str:
+            return next(replies)
+
+        def _archive(text: str) -> str:
+            name = f"sha-{len(saved)}"
+            saved[name] = text
+            return name
+
+        asyncio.run(
+            run_agent(
+                _binary_q(),
+                ask=_ask,
+                toolbox=tb,
+                limits=lim,
+                texts=_small_texts(),
+                now=datetime(2027, 1, 5, 12, 0, tzinfo=UTC),
+                clock=lambda: 0.0,
+                time_left=lambda: 1200.0,
+                record=lambda ev, d: events.append((ev, d)),
+                clean=lambda s: s.replace("KEY-1", "[hidden]"),
+                archive=_archive,
+            )
+        )
+        bad = [d for e, d in events if e == "agent_step" and d["status"] == "bad_reply"]
+        self.assertEqual(len(bad), 1)
+        self.assertEqual(saved[bad[0]["text_sha256"]], broken.replace("KEY-1", "[hidden]"))
+
     def test_cut_after_first_action_loop_flows_and_elect_prompt_text(self) -> None:
         s = '{"tool":"web_search","args":{"query":"a"}}'
         f1 = json.dumps(

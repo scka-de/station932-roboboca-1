@@ -15,6 +15,7 @@ import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
+from itertools import pairwise
 from typing import Any
 
 import numpy as np
@@ -47,6 +48,23 @@ _OPEN_PAGE_HINT = (
     "question, then an official or major news page, never a page with forecasts of this question. "
     'Use "find" for the key word.'
 )
+_NO_TREND_NOTE = (
+    "A recent rise or fall of a market price says little about its next move. "
+    "Do not move the centre because of it: only a newer value or a named, dated event is a reason."
+)
+_TREND_REMOVED_NOTE = "The past trend is left out of this range."
+_ASK_FREQUENCY_NOTE = (
+    "You did not say how often these values were taken. If they are monthly or slower, call again "
+    'with that "frequency".'
+)
+_TREND_KEPT_NOTE = (
+    "The past trend is carried on in this range, because you said the values are monthly or slower."
+)
+_TOTAL_NOTE = (
+    "These values never fall, so they are read as a running total and the past trend is carried on."
+)
+_FAST_RE = re.compile(r"da(?:y|i)|week|hour|minute")
+_SLOW_RE = re.compile(r"month|quarter|year|annual")
 _FRED_HINT_NO_TARGET_DATE = (
     "No range or chance was calculated, because target_date was left out. "
     "If the question asks about this series on or before a date, call fred_series again "
@@ -189,6 +207,13 @@ def _format_percentiles(pcts: Mapping[float, float | int]) -> str:
         label = f"p{round(lv * 100)}"
         parts.append(f"{label}={_fmt_num(val)}")
     return ", ".join(parts)
+
+
+def _never_falls(values: Sequence[Any]) -> bool:
+    """Return True when every value is a number at least as large as the one before, and one is larger."""
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in values):
+        return False
+    return values[-1:] != values[:1] and all(a <= b for a, b in pairwise(values))
 
 
 def _make_calc_range(tool_name: str, pcts: Mapping[float, float | int]) -> CalcRange:
@@ -494,6 +519,8 @@ def _build_fred_tools(
                     hint_names.append("no_threshold")
                 if sr.independent_windows < 10:
                     lines.append("Few independent past windows: widen the range.")
+                if not keep_trend:
+                    lines.append(_NO_TREND_NOTE)
                 lines.append(
                     "The range is already computed: do not copy the values into another tool."
                 )
@@ -832,6 +859,16 @@ def _build_calc_tools(
         )
 
     async def run_range_from_values(args: Mapping[str, Any]) -> ToolResult:
+        """Calculate a range from a list of values, with its past trend only for slow data.
+
+        The recent trend of a daily or weekly price says little about the next days,
+        while monthly figures such as debt or consumer prices do drift. So `frequency`
+        decides: the trend stays only for monthly or slower values, and a model cannot
+        switch it on for anything else. A missing or unknown frequency is no error; the
+        trend is then left out. Values that never fall keep their trend at any frequency:
+        the list has more than 20 of them, so it is a running total, not a price.
+        `keep_trend` false still removes the trend.
+        """
         values = args.get("values")
         steps = args.get("steps")
         if not isinstance(values, list):
@@ -843,14 +880,20 @@ def _build_calc_tools(
             )
         threshold = args.get("threshold")
         scale = args.get("scale", "auto")
-        keep_trend = args.get("keep_trend", True)
-        if not isinstance(keep_trend, bool):
+        wants_trend = args.get("keep_trend", True)
+        if not isinstance(wants_trend, bool):
             return ToolResult(
                 status="error",
                 text="'keep_trend' must be a boolean",
                 log={"error": "invalid keep_trend"},
                 keep_text=False,
             )
+        raw_frequency = args.get("frequency")
+        frequency = raw_frequency.strip().lower() if isinstance(raw_frequency, str) else ""
+        is_fast = bool(_FAST_RE.search(frequency))
+        is_slow = not is_fast and bool(_SLOW_RE.search(frequency))
+        is_total = _never_falls(values[-_MAX_SERIES_TAIL:])
+        keep_trend = wants_trend and (is_slow or is_total)
         try:
             sr = series_range(
                 values[-_MAX_SERIES_TAIL:],
@@ -865,7 +908,8 @@ def _build_calc_tools(
             )
 
         lines = [
-            f"Series range (scale={sr.scale}, windows={sr.windows}, independent={sr.independent_windows}):",
+            f"Series range (scale={sr.scale}, trend={'kept' if keep_trend else 'removed'}, "
+            f"windows={sr.windows}, independent={sr.independent_windows}):",
             f"Percentiles: {_format_percentiles(sr.percentiles)}",
         ]
         if threshold is not None:
@@ -875,6 +919,13 @@ def _build_calc_tools(
             )
         if sr.independent_windows < 10:
             lines.append("Few independent past windows: widen the range.")
+        if keep_trend:
+            lines.append(_TREND_KEPT_NOTE if is_slow else _TOTAL_NOTE)
+        else:
+            lines.append(_TREND_REMOVED_NOTE)
+            if not is_fast and not is_slow:
+                lines.append(_ASK_FREQUENCY_NOTE)
+            lines.append(_NO_TREND_NOTE)
         return ToolResult(
             status="ok",
             text="\n".join(lines),
@@ -976,6 +1027,7 @@ def _build_calc_tools(
             "Widen it if an announced event falls into this time (earnings, a decision, a launch). "
             "More than about 30 steps: widen it too."
         )
+        lines.append(_NO_TREND_NOTE)
 
         hint: str | None = None
         hint_names: tuple[str, ...] = ()
@@ -1213,7 +1265,10 @@ def _build_calc_tools(
             name="range_from_values",
             usage=(
                 'Empirical range from a chronological list of values. Args: {"values": [...], '
-                '"steps": 5, "threshold": 100.0, "scale": "auto", "keep_trend": true}.'
+                '"steps": 5, "frequency": "daily", "threshold": 100.0, "scale": "auto"}. '
+                "frequency says how often the values were taken: daily, weekly, monthly, quarterly "
+                "or yearly. The past trend is carried on only for monthly or slower values and for "
+                "running totals."
             ),
             run=run_range_from_values,
         ),

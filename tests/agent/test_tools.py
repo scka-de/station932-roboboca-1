@@ -348,6 +348,7 @@ class TestTools(unittest.TestCase):
         )
         self.assertEqual(r_wk.status, "ok")
         self.assertIn("trend=removed", r_wk.text)
+        self.assertIn("Do not move the centre because of it", r_wk.text)
 
         tb_mo = build_toolbox(
             ("fred",),
@@ -363,6 +364,7 @@ class TestTools(unittest.TestCase):
         )
         self.assertEqual(r_mo.status, "ok")
         self.assertIn("trend=kept", r_mo.text)
+        self.assertNotIn("Do not move the centre because of it", r_mo.text)
 
         # 3. "Few independent past windows" appears under 10 windows (9) and not at 10+
         tb_calc = build_toolbox(
@@ -1021,6 +1023,91 @@ class TestTools(unittest.TestCase):
             err_res = asyncio.run(tb.call(tool_name, bad_args, timeout_s=5.0))
             self.assertEqual(err_res.status, "error", tool_name)
             self.assertIsNone(err_res.calc, tool_name)
+
+    def test_past_trend_is_kept_only_for_slow_values(self) -> None:
+        """Values that drift up with small falls in between: only slow ones keep the trend."""
+        tb = build_toolbox(
+            ("calc",),
+            self._limits(),
+            read_page=lambda u: Page(url=u, text="ok", truncated=False, attempts=1),
+            search=None,
+            fred=None,
+        )
+        no_reason = "Do not move the centre because of it"
+        values = [100.0]
+        for i in range(59):
+            values.append(values[-1] * (0.99 if i % 2 else 1.03))
+        last = values[-1]
+        # Up 3% and down 1% in turn. 60 values, 2 steps: 58 windows, 29 independent. Every past
+        # 2-step change is 1.03 * 0.99 = 1.0197, so with the trend all results are above the
+        # threshold, and without it none is: (29 + 0.5) / 30 = 0.9833 and (0 + 0.5) / 30 = 0.0167.
+        args = {"values": values, "steps": 2, "threshold": last * 1.01}
+
+        for extra in (
+            {},
+            {"keep_trend": True},
+            {"frequency": "daily", "keep_trend": True},
+            {"frequency": "Weekly"},
+            {"frequency": "monthly closes sampled daily"},
+            {"frequency": "every now and then"},
+            {"frequency": 7},
+            {"frequency": "monthly", "keep_trend": False},
+        ):
+            res = asyncio.run(tb.call("range_from_values", {**args, **extra}, timeout_s=5.0))
+            self.assertEqual(res.status, "ok")
+            assert res.calc is not None
+            self.assertAlmostEqual(res.calc.p50, last, places=6)
+            self.assertIn("trend=removed", res.text)
+            self.assertIn("prob_above=0.0167", res.text)
+            self.assertIn(no_reason, res.text)
+            # Only a list of unknown frequency is told how to get the other calculation.
+            unknown = extra.get("frequency") in (None, 7, "every now and then")
+            self.assertEqual("You did not say how often" in res.text, unknown, extra)
+
+        for frequency in ("monthly", " Quarterly ", "yearly", "semiannual", "per month"):
+            kept = asyncio.run(
+                tb.call("range_from_values", {**args, "frequency": frequency}, timeout_s=5.0)
+            )
+            assert kept.calc is not None
+            self.assertAlmostEqual(kept.calc.p50, last * 1.0197, places=6)
+            self.assertIn("trend=kept", kept.text)
+            self.assertIn("prob_above=0.9833", kept.text)
+            self.assertIn("because you said the values are monthly or slower", kept.text)
+            self.assertNotIn(no_reason, kept.text)
+
+        # A running total of 10 more each week: after 5 weeks 590 + 50 = 640, with a level scale.
+        total = {
+            "values": [200.0 + 10.0 * i for i in range(40)],
+            "steps": 5,
+            "scale": "level",
+            "frequency": "weekly",
+        }
+        grown = asyncio.run(tb.call("range_from_values", total, timeout_s=5.0))
+        assert grown.calc is not None
+        self.assertAlmostEqual(grown.calc.p50, 640.0, places=6)
+        self.assertIn("read as a running total", grown.text)
+        self.assertNotIn(no_reason, grown.text)
+        # One fall, or values that never move, are not a running total.
+        for other in ([*total["values"][:-1], 570.0], [5.0] * 40):
+            res = asyncio.run(
+                tb.call("range_from_values", {**total, "values": other}, timeout_s=5.0)
+            )
+            self.assertIn("trend=removed", res.text)
+        for bad in ([], ["1"] * 40, [True] * 40):
+            res = asyncio.run(tb.call("range_from_values", {**total, "values": bad}, timeout_s=5.0))
+            self.assertEqual(res.status, "error")
+            self.assertNotIn("tool failed", res.text)
+
+        one = {
+            "value": 1.16,
+            "value_date": "2027-01-08",
+            "target_date": "2027-01-22",
+            "kind": "currency",
+        }
+        self.assertIn(no_reason, asyncio.run(tb.call("range_from_last", one, timeout_s=5.0)).text)
+        # The example in the description is what models copy.
+        self.assertIn('"frequency": "daily"', tb.describe())
+        self.assertNotIn("keep_trend", tb.describe())
 
     def test_range_from_last_old_value_hint_and_once_per_run(self) -> None:
         # Friday 2027-01-08, today Monday 2027-01-11 -> no whole weekday in between -> no hint
